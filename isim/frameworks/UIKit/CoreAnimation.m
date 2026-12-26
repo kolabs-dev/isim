@@ -18,7 +18,7 @@
 static double ca_fixed_time = NAN;
 static double ca_render_now(void) { return isnan(ca_fixed_time) ? CACurrentMediaTime() : ca_fixed_time; }
 /* layers under a geometry-flipped layer an odd number of times draw their own content upright (issue #381) */
-static int ca_flip_parity;
+static __thread int ca_flip_parity;
 
 /* ================= CATransform3D ================= */
 const CATransform3D CATransform3DIdentity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -363,13 +363,17 @@ void ca_corners_path(CGRect r, const double *c) {
     isim_path_begin();
     isim_path_corners(r.origin.x, r.origin.y, r.size.width, r.size.height, c);
 }
-/* draws the layer's rounded shapes with its cornerCurve until ca_end_corner_curve (circular unless .continuous,
-   like Core Animation); returns the previous curve */
+/* draws the layer's rounded shapes with its cornerCurve until ca_end_corner_curve; returns the previous curve. Up to iOS 18
+   corners are circular unless .continuous is asked for; with Liquid Glass the phone eases the default ones as well
+   (measured on plain views of radius 12 and 14), but not a visual effect view's clip. */
 int ca_begin_corner_curve(CALayer *l) {
     NSString *c = l.cornerCurve;
-    return isim_gfx_corner_curve(c == kCACornerCurveContinuous || [c isEqualToString:kCACornerCurveContinuous]);
+    int on = (isim_ui_glass() && ![l.delegate isKindOfClass:UIVisualEffectView.class]) || c == kCACornerCurveContinuous || [c isEqualToString:kCACornerCurveContinuous];
+    double room[2]; [l _isim_corner:room];
+    isim_gfx_corner_room(room[0], room[1]);
+    return isim_gfx_corner_curve(on && [l _isim_panelCurve] ? 2 : on);
 }
-void ca_end_corner_curve(int was) { isim_gfx_corner_curve(was); }
+void ca_end_corner_curve(int was) { isim_gfx_corner_curve(was); isim_gfx_corner_room(0, 0); }
 
 /* ================= CALayer ================= */
 CALayerCornerCurve const kCACornerCurveCircular = @"circular", kCACornerCurveContinuous = @"continuous";
@@ -396,10 +400,20 @@ static int key_counter;
     __weak CALayer *_isimSuper;
     __weak UIView *_ownerView;
     NSMutableArray<__IsimCAEntry *> *_entries;
+    BOOL _panelCurve; double _cornerRoom[2];
     CALayer *_model;                     /* set on presentation copies */
     NSMutableDictionary *_extra;         /* KVC values for undeclared keys */
     BOOL _needsDisplayFlag, _needsLayoutFlag, _rendered, _has3D;
     CGAffineTransform _affineAt3D;       /* a view's layer: the view transform when its 3D transform was set */
+}
+- (BOOL)_isim_panelCurve { return _panelCurve; }
+- (void)_isim_setPanelCurve:(BOOL)on { _panelCurve = on; }
+- (void)_isim_corner:(double *)room { room[0] = _cornerRoom[0]; room[1] = _cornerRoom[1]; }
+- (void)_isim_setCornerRooms:(NSArray<NSNumber *> *)rooms {
+    double upper = rooms.firstObject.doubleValue, lower = rooms.lastObject.doubleValue;
+    if (upper == _cornerRoom[0] && lower == _cornerRoom[1]) return;
+    _cornerRoom[0] = upper; _cornerRoom[1] = lower;
+    isim_ui_set_needs_display();
 }
 @synthesize transform = _transform, sublayerTransform = _sublayerTransform, anchorPoint = _anchorPoint, zPosition = _zPosition,
     cornerRadius = _cornerRadius, borderWidth = _borderWidth, borderColor = _borderColor, backgroundColor = _backgroundColor,
@@ -430,7 +444,7 @@ static int key_counter;
     if (![o isKindOfClass:[CALayer class]]) return self;
     _bounds = o.bounds; _position = o.position; _anchorPoint = o->_anchorPoint; _zPosition = o->_zPosition; _anchorPointZ = o->_anchorPointZ;
     _transform = o.transform; _sublayerTransform = o->_sublayerTransform;
-    _cornerRadius = o->_cornerRadius; _borderWidth = o->_borderWidth; _maskedCorners = o->_maskedCorners; _cornerCurve = o->_cornerCurve;
+    _cornerRadius = o->_cornerRadius; _borderWidth = o->_borderWidth; _maskedCorners = o->_maskedCorners; _cornerCurve = o->_cornerCurve; _panelCurve = o->_panelCurve; memcpy(_cornerRoom, o->_cornerRoom, sizeof _cornerRoom);
     self.borderColor = o->_borderColor; self.backgroundColor = o->_backgroundColor; self.shadowColor = o->_shadowColor; self.shadowPath = o->_shadowPath;
     _opacity = o->_opacity; _shadowOpacity = o->_shadowOpacity; _shadowRadius = o->_shadowRadius; _shadowOffset = o->_shadowOffset;
     _masksToBounds = o->_masksToBounds; _hidden = o->_hidden; _opaque = o->_opaque; _mask = o->_mask;
@@ -754,6 +768,24 @@ static CATransform3D to_root(CALayer *l) {
 - (void)_isim_markRendered { _rendered = YES; }
 /* renders the layer's content and sublayers (not its own position/transform) into ctx's current state */
 - (void)renderInContext:(CGContextRef)ctx {
+    if (!ctx) return;
+    if (ctx != UIGraphicsGetCurrentContext()) {        /* drawing goes to the current context: a bitmap of the app's own need not be it */
+        isim_cg_push_current(ctx);
+        if (ctx != UIGraphicsGetCurrentContext()) return;     /* too many are pushed */
+        CGContextSaveGState(ctx);
+        [self renderInContext:ctx];
+        CGContextRestoreGState(ctx);
+        isim_cg_pop_current();
+        return;
+    }
+    int flipped = ca_flip_parity;
+    ca_flip_parity = 0;          /* an image of its own, also from within a flipped layer's drawing */
+    UIView *v = _ownerView;
+    if (v) { UIView *flat = isim_ca_flat_view; isim_ca_flat_view = v; [v _isim_render]; isim_ca_flat_view = flat; }       /* a view's own layer: the view and its subviews */
+    else [self _isim_renderTree];
+    ca_flip_parity = flipped;
+}
+- (void)_isim_renderTree {
     CALayer *p = [self _isim_presentationAt:ca_render_now()];
     CGRect b = p.bounds;
     isim_gfx_save();
@@ -1135,11 +1167,11 @@ static void render_body(CALayer *m, CALayer *p, BOOL silhouette) {
     if (!silhouette && p.shadowOpacity > 0 && p.shadowColor) {
         double sc[4]; ca_rgba(p.shadowColor, sc); sc[3] *= p.shadowOpacity;
         if (sc[3] > 0) {
-            isim_gfx_push_group();
+            isim_gfx_push_shadow_group(2 * p.shadowRadius, p.shadowOffset.width, p.shadowOffset.height);
             double black[4] = { 0, 0, 0, 1 };
             if (p.shadowPath) { ca_emit_path(p.shadowPath); isim_path_fill(black); }
             else render_body(m, p, YES);
-            isim_gfx_pop_group_shadow(sc, p.shadowRadius, p.shadowOffset.width, p.shadowOffset.height);
+            isim_gfx_pop_shadow_group(sc, 2 * p.shadowRadius, p.shadowOffset.width, p.shadowOffset.height);
         }
     }
     int curve = ca_begin_corner_curve(p);
@@ -1354,27 +1386,28 @@ void isim_ca_render_view_3d(UIView *view, CGRect f, CATransform3D t) {
     isim_image_draw_quad(img, quad, 1);
     isim_image_free(img);
 }
-/* a view's drop shadow: the shadow path, else its background shape; blurred like Core Animation's */
+/* a view's drop shadow: the shadow path, else its background shape; blurred like Core Animation's, by a Gaussian whose sigma
+   is the shadow radius (measured on a phone: radius 8 has a sigma of 23 to 24 px at 3x), half of a Core Graphics blur */
 /* a view's drop shadow with a radius per corner (UIView corner configuration / masked corners) */
 void isim_ca_view_shadow_corners(CALayer *layer, CGSize sz, const double *corners, double opacity, double blur, CGSize off) {
     double sc[4]; ca_rgba(layer.shadowColor, sc); sc[3] *= opacity;
     if (sc[3] <= 0) return;
     double black[4] = { 0, 0, 0, 1 };
-    isim_gfx_push_group();
+    isim_gfx_push_shadow_group(2 * blur, off.width, off.height);
     if (layer.shadowPath) ca_emit_path(layer.shadowPath);
     else { int curve = ca_begin_corner_curve(layer); ca_corners_path(CGRectMake(0, 0, sz.width, sz.height), corners); ca_end_corner_curve(curve); }
     isim_path_fill(black);
-    isim_gfx_pop_group_shadow(sc, blur, off.width, off.height);
+    isim_gfx_pop_shadow_group(sc, 2 * blur, off.width, off.height);
 }
 void isim_ca_view_shadow(CALayer *layer, CGSize sz, double radius, double opacity, double blur, CGSize off) {
     double sc[4]; ca_rgba(layer.shadowColor, sc); sc[3] *= opacity;
     if (sc[3] <= 0) return;
     double black[4] = { 0, 0, 0, 1 };
-    isim_gfx_push_group();
+    isim_gfx_push_shadow_group(2 * blur, off.width, off.height);
     if (layer.shadowPath) ca_emit_path(layer.shadowPath);
     else { int curve = ca_begin_corner_curve(layer); ca_rounded_path(CGRectMake(0, 0, sz.width, sz.height), radius, layer.maskedCorners); ca_end_corner_curve(curve); }
     isim_path_fill(black);
-    isim_gfx_pop_group_shadow(sc, blur, off.width, off.height);
+    isim_gfx_pop_shadow_group(sc, 2 * blur, off.width, off.height);
 }
 static tr_state view_tr[32]; static int view_tr_depth;
 BOOL isim_ca_view_transition_begin(CALayer *layer, CGSize sz) {

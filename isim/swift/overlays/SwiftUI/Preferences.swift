@@ -197,8 +197,7 @@ final class _PreferenceHostNode<K: PreferenceKey>: _WrapperNode {
         let n = _resolve(make(value), ctx)
         extra = n
         children = [child, n]
-        let s = n.sizeThatFits(_Proposal(width: rect.width, height: rect.height))
-        n.place(_align(CGSize(width: min(s.width, rect.width), height: min(s.height, rect.height)), in: CGRect(origin: .zero, size: rect.size), alignment))
+        n.place(_align(_sizeIn(rect.size, n), in: CGRect(origin: .zero, size: rect.size), alignment))
     }
     override func mountChildren(_ g: _Graph, in view: UIView) {
         if background, let e = extra { g.mount(e, in: view, order: 0) }

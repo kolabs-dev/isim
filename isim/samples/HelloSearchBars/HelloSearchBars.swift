@@ -48,6 +48,13 @@ final class FruitsViewController: UITableViewController, UISearchResultsUpdating
         }
         print("hsb placement preferred \(navigationItem.preferredSearchBarPlacement.rawValue) effective \(navigationItem.searchBarPlacement.rawValue)")
     }
+    override func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard navigationItem.preferredSearchBarPlacement == .stacked, let nav = navigationController?.navigationBar else { return }
+        // Record the partial layout before the bar starts snapping to its resting height.
+        search.searchBar.layoutIfNeeded()
+        let field = search.searchBar.searchTextField
+        print("hsb release nav \(nav.frame.height) field \(field.convert(CGPoint.zero, to: nil).y) \(field.frame.height)")
+    }
     func updateSearchResults(for searchController: UISearchController) {
         let q = searchController.searchBar.text ?? ""
         shown = q.isEmpty ? fruits : fruits.filter { $0.localizedCaseInsensitiveContains(q) }

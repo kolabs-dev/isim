@@ -64,6 +64,8 @@ def test_voiceover_and_dynamic_type(launch):
     app.wait_tap_id("bigger")
     app.wait_log(r"^changed to UICTContentSizeCategoryAccessibilityXL: category UICTContentSizeCategoryAccessibilityXL "
                  r"accessibility 1 body 40 pt scaled10 23\.5")                 # Dynamic Type change: UIKit font + metrics
+    large = int(app.wait_log(r"^mixed fonts (\d+) 11$")[1])
+    assert large > 34, f"each part of an attributed label scales by its own font, a fixed one not: {large}"
     app.wait_until(lambda: (swiftui_body_height(app.view_dump()) or 0) >= 45, what="Dynamic Type change: SwiftUI text grows")
     assert app.quit() == 0
 

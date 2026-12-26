@@ -239,20 +239,20 @@ NSNotificationName const UITableViewSelectionDidChangeNotification = @"UITableVi
     if (img) x += imgW + 16;
     NSInteger tl = cfg ? cfg.textProperties.numberOfLines : (_text ? _text.numberOfLines : 1);
     CGFloat avail = fmax(10, right - x);
-    CGSize ts = isim_ui_list_measure(cfg.attributedText, text, tf, side && detail.length ? avail * 0.6 : avail, tl);
-    CGSize ds = isim_ui_list_measure(cfg.secondaryAttributedText, detail, df, side ? fmax(10, avail - ts.width - (cfg ? cfg.textToSecondaryTextHorizontalPadding : 8)) : avail, side ? 1 : 0);
+    CGSize ts = isim_ui_list_measure(cfg ? cfg.attributedText : _text._isim_ownAttributedText, text, tf, side && detail.length ? avail * 0.6 : avail, tl);
+    CGSize ds = isim_ui_list_measure(cfg ? cfg.secondaryAttributedText : _detail._isim_ownAttributedText, detail, df, side ? fmax(10, avail - ts.width - (cfg ? cfg.textToSecondaryTextHorizontalPadding : 8)) : avail, side ? 1 : 0);
     CGFloat h = side || !detail.length ? fmax(ts.height, ds.height) : ts.height + (detail.length ? (cfg ? cfg.textToSecondaryTextVerticalPadding : 3) + ds.height : 0);
     CGFloat height = fmax(44, h + 22);
     if (apply) {
         CGFloat H = self.contentView.bounds.size.height, y = (H - h) / 2;
         UILabel *tl2 = text.length || _usedText ? self.textLabel : nil;
-        tl2.text = text; tl2.font = tf; tl2.numberOfLines = tl;
-        if (cfg) { isim_ui_list_label(tl2, cfg.attributedText, text, cfg.textProperties); tl2.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment); }
+        tl2.numberOfLines = tl;                        /* (without a configuration the label has its text and font already) */
+        if (cfg) { tl2.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment); isim_ui_list_label(tl2, cfg.attributedText, text, cfg.textProperties); }
         else if (!tl2.textColor) tl2.textColor = UIColor.labelColor;
         tl2.frame = CGRectMake(x, side ? (H - ts.height) / 2 : y, ts.width, ts.height);
         if (detail.length || _usedDetail) {
             UILabel *dl = _cellStyle != UITableViewCellStyleDefault || cfg ? (_detail ?: ({ _detail = [UILabel new]; [_content addSubview:_detail]; _detail; })) : nil;
-            dl.text = detail; dl.font = df; dl.numberOfLines = side ? 1 : 0;
+            dl.numberOfLines = side ? 1 : 0;
             if (cfg) isim_ui_list_label(dl, cfg.secondaryAttributedText, detail, cfg.secondaryTextProperties);
             dl.frame = side ? CGRectMake(right - ds.width, (H - ds.height) / 2, ds.width, ds.height)
                             : CGRectMake(x, y + ts.height + (cfg ? cfg.textToSecondaryTextVerticalPadding : 3), ds.width, ds.height);
@@ -334,8 +334,13 @@ NSNotificationName const UITableViewSelectionDidChangeNotification = @"UITableVi
     if (![self _isim_shownAccessoryView] && at != UITableViewCellAccessoryNone) {
         if (at == UITableViewCellAccessoryDisclosureIndicator || at == UITableViewCellAccessoryDetailDisclosureButton) {
             UIImage *chev = [UIImage systemImageNamed:@"chevron.right"]; CGSize i = chev.size; double k = 13 / fmax(1, i.height);
+            CGRect at = CGRectMake(s.width - m - i.width * k + off, (s.height - 13) / 2, i.width * k, 13);
+            if (isim_ui_glass()) {                         /* iOS 26: a small semibold symbol 5/3 pt inside the margin, on whole pixels */
+                chev = [UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold scale:UIImageSymbolScaleSmall]];
+                i = chev.size; CGFloat u = isim_ui_device()->scale; at = CGRectMake(s.width - m - 5 / 3. - i.width + off, ceil((s.height - i.height) / 2 * u - .51) / u, i.width, i.height);
+            }
             if (rtl) chev = [chev imageWithHorizontallyFlippedOrientation];
-            [chev _isim_drawInRect:MX(CGRectMake(s.width - m - i.width * k + off, (s.height - 13) / 2, i.width * k, 13)) tint:UIColor.tertiaryLabelColor alpha:1];
+            [chev _isim_drawInRect:MX(at) tint:UIColor.tertiaryLabelColor alpha:1];
         }
         if (at == UITableViewCellAccessoryCheckmark) {
             UIImage *ck = [UIImage systemImageNamed:@"checkmark"]; CGSize i = ck.size; double k = 15 / fmax(1, i.height);

@@ -82,13 +82,15 @@ final class _ScrollTargetLayoutNode: _WrapperNode {
     v.isScrollEnabled = !o.disabled
     v.keyboardDismissMode = _keyboardDismissMode(o.keyboard)
     if o.bounceBasedOnSize {
-        v.alwaysBounceVertical = n.axes.contains(.vertical) && n.contentSize.height > n.frame.height
+        v.alwaysBounceVertical = n.axes.contains(.vertical) && n.contentSize.height > n.frame.height - n.barInsets.top - n.barInsets.bottom
         v.alwaysBounceHorizontal = n.axes.contains(.horizontal) && n.contentSize.width > n.frame.width
     }
-    v.isPagingEnabled = o.paging
+    // UIKit's pages are as tall as the scroll view: under the bars, page by the visible part instead
+    let pagesInBars = o.paging && (n.barInsets.top > 0 || n.barInsets.bottom > 0)
+    v.isPagingEnabled = o.paging && !pagesInBars
     v.clipsToBounds = !o.clipDisabled
     _applyScrollAnchorAndFlash(n, v, g)
-    guard o.viewAligned || o.position != nil || o.custom != nil || o.refresh != nil || o.scrollPosition != nil || o.phase != nil
+    guard o.viewAligned || o.position != nil || o.custom != nil || o.refresh != nil || o.scrollPosition != nil || o.phase != nil || pagesInBars
     else { v.behavior = nil; v.delegate = nil; return }
     let b = v.behavior ?? _ScrollBehavior()
     v.behavior = b; v.delegate = b
@@ -96,13 +98,13 @@ final class _ScrollTargetLayoutNode: _WrapperNode {
     // targets are measured relative to the scroll view's content (its child is at the origin)
     b.targets = _scrollTargets(n.child)
     b.horizontal = n.axes.contains(.horizontal) && !n.axes.contains(.vertical)
-    b.snap = o.viewAligned
+    b.snap = o.viewAligned; b.pages = pagesInBars
     b.custom = o.custom
     b.position = o.position
     if let pos = o.position, let want = pos.get(), want != b.reported, let t = b.targets.first(where: { $0.1 == want }) {
         b.reported = want
-        let target = b.clamp(b.horizontal ? CGPoint(x: t.0.minX, y: v.contentOffset.y) : CGPoint(x: v.contentOffset.x, y: t.0.minY), v)
-        g.postRender.append { [weak v] in v?.contentOffset = target }
+        let want = b.horizontal ? CGPoint(x: t.0.minX, y: v._visibleOrigin.y) : CGPoint(x: v._visibleOrigin.x, y: t.0.minY)
+        g.postRender.append { [weak v] in if let v { v.contentOffset = v._offset(showing: want) } }
     }
     b.phaseAction = o.phase
     b.scrollPosition = o.scrollPosition
@@ -111,6 +113,8 @@ final class _ScrollTargetLayoutNode: _WrapperNode {
 
 /// Delegate of a SwiftUI scroll view with targets: snapping and position reporting.
 final class _ScrollBehavior: NSObject, UIScrollViewDelegate {
+    /// .paging under the bars (UIKit's isPagingEnabled otherwise)
+    var pages = false
     var targets: [(CGRect, AnyHashable?)] = []
     var horizontal = false, snap = false
     var custom: ((inout ScrollTarget, ScrollTargetBehaviorContext) -> Void)?
@@ -129,29 +133,39 @@ final class _ScrollBehavior: NSObject, UIScrollViewDelegate {
         if #available(iOS 17.4, *), phase == _ScrollPhaseCode.idle, !s.isDragging, s.isScrollAnimating { setPhase(_ScrollPhaseCode.animating, s) }
     }
     func scrollViewWillBeginDragging(_ s: UIScrollView) { velocity = nil; setPhase(_ScrollPhaseCode.interacting, s) }
-    func clamp(_ p: CGPoint, _ s: UIScrollView) -> CGPoint {
-        CGPoint(x: min(max(0, p.x), max(0, s.contentSize.width - s.bounds.width)), y: min(max(0, p.y), max(0, s.contentSize.height - s.bounds.height)))
-    }
     func scrollViewWillEndDragging(_ s: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset t: UnsafeMutablePointer<CGPoint>) {
         self.velocity = CGVector(dx: velocity.x * 1000, dy: velocity.y * 1000)     // (UIKit's is in points per millisecond)
         if let custom {
-            var target = ScrollTarget(rect: CGRect(origin: t.pointee, size: s.bounds.size))
+            let shown = s._visibleSize
+            var target = ScrollTarget(rect: CGRect(origin: s._origin(at: t.pointee), size: shown))
             let ctx = ScrollTargetBehaviorContext(originalTarget: target, velocity: CGVector(dx: velocity.x, dy: velocity.y), contentSize: s.contentSize,
-                                                  containerSize: s.bounds.size, axes: horizontal ? .horizontal : .vertical)
+                                                  containerSize: shown, axes: horizontal ? .horizontal : .vertical)
             custom(&target, ctx)
-            t.pointee = clamp(target.rect.origin, s)
+            t.pointee = s._offset(showing: target.rect.origin)
+            return
+        }
+        if pages {
+            func destination(_ origin: CGFloat, _ length: CGFloat, _ speed: CGFloat) -> CGFloat {
+                let stride = max(1, length), page = origin / stride
+                let next = speed > 0.2 ? page.rounded(.down) + 1 : speed < -0.2 ? page.rounded(.up) - 1 : page.rounded()
+                return next * stride
+            }
+            let origin = s._visibleOrigin, size = s._visibleSize
+            t.pointee = s._offset(showing: CGPoint(x: destination(origin.x, size.width, velocity.x),
+                                                  y: destination(origin.y, size.height, velocity.y)))
             return
         }
         guard snap, !targets.isEmpty else { return }
         // the child edge nearest the natural target; a flick moves at least one child
-        let cur = horizontal ? s.contentOffset.x : s.contentOffset.y
-        let want = horizontal ? t.pointee.x : t.pointee.y
+        let natural = s._origin(at: t.pointee)
+        let cur = horizontal ? s._visibleOrigin.x : s._visibleOrigin.y
+        let want = horizontal ? natural.x : natural.y
         let v = horizontal ? velocity.x : velocity.y
         let edges = targets.map { horizontal ? $0.0.minX : $0.0.minY }
         var best = edges.min { abs($0 - want) < abs($1 - want) } ?? want
         if v > 0.2, best <= cur + 0.5, let next = edges.first(where: { $0 > cur + 0.5 }) { best = next }
         if v < -0.2, best >= cur - 0.5, let prev = edges.last(where: { $0 < cur - 0.5 }) { best = prev }
-        t.pointee = clamp(horizontal ? CGPoint(x: best, y: t.pointee.y) : CGPoint(x: t.pointee.x, y: best), s)
+        t.pointee = s._offset(showing: horizontal ? CGPoint(x: best, y: natural.y) : CGPoint(x: natural.x, y: best))
     }
     func scrollViewDidEndDragging(_ s: UIScrollView, willDecelerate d: Bool) {
         refresher?.endDragging(s)
@@ -169,7 +183,7 @@ final class _ScrollBehavior: NSObject, UIScrollViewDelegate {
     /// scrollPosition(id:) gets the first target whose frame reaches past the top/leading edge.
     func report(_ s: UIScrollView) {
         guard let position else { return }
-        let off = horizontal ? s.contentOffset.x : s.contentOffset.y
+        let off = horizontal ? s._visibleOrigin.x : s._visibleOrigin.y
         guard let t = targets.first(where: { (horizontal ? $0.0.maxX : $0.0.maxY) > off + 1 }), let id = t.1 else { return }
         if id != reported { reported = id; position.set(id) }
     }

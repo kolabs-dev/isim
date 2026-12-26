@@ -8,11 +8,11 @@ import re
 
 import pytest
 
-from isimtest import close, count_px, rgb
+from isimtest import close, count_px, ios_major, rgb
 
 
 @pytest.mark.os_matrix
-def test_quartz(launch):
+def test_quartz(launch, ios):
     app = launch("HelloQuartz")
     for line in ("header %PDF-", "cgpdfcontext ", "ctframe lines", "color spaces", "context ctm", "cgfont named",
                  "pattern uncolored", "masking left", "cgpdf objects", "cg extras", "background drawing"):
@@ -71,7 +71,8 @@ def test_quartz(launch):
         count_px(shot, (70, 350, 120, 60), lambda c: c[0] < 102) > 0.03 * 120 * 60, "Core Text frame wraps"
     assert has("header %PDF-"), "UIGraphicsPDFRenderer writes a PDF"
     assert has("cgpdfcontext true bytes, %PDF %PDF"), "CGPDFContext writes a PDF"
-    assert not has("CGPDFDocument unavailable") and has("pdf read pages 2 box 200x100") and close(shot, 170, 165, (48, 176, 199)), \
+    teal = (0, 195, 208) if ios_major(ios) >= 26 else (48, 176, 199)
+    assert not has("CGPDFDocument unavailable") and has("pdf read pages 2 box 200x100") and close(shot, 170, 165, teal), \
         "CGPDFDocument reads and draws pages through the packaged poppler runtime"
     m = re.search(r"cgpdf roundtrip fill \[(\d+), (\d+), (\d+), (\d+)\] shadow \[(\d+), (\d+), (\d+), (\d+)\] fade \[(\d+), (\d+), (\d+), (\d+)\] clear \[(\d+), (\d+), (\d+), (\d+)\] page 1 rotation 0 transform 0.5", log)
     assert m and int(m.group(3)) > 200 and int(m.group(4)) > 200 and int(m.group(8)) > int(m.group(12)) > int(m.group(16)), \

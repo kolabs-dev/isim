@@ -1,7 +1,7 @@
 """HelloCounter (Objective-C) and HelloCounterSwift: taps reach the button, app/scene delegate callbacks, the light and
 dark backgrounds and tint colours by pixels. Port of tests/ui/hellocounter.sh."""
 import pytest
-from isimtest import rgb
+from isimtest import ios_major, rgb
 
 
 def run_counter(launch, name, blue, darkblue):
@@ -26,8 +26,14 @@ def run_counter(launch, name, blue, darkblue):
 
 @pytest.mark.os_matrix
 def test_hellocounter(launch, ios):
-    run_counter(launch, "HelloCounter", (0, 122, 255), (10, 132, 255))
+    if ios_major(ios) >= 26:
+        run_counter(launch, "HelloCounter", (0, 136, 255), (0, 145, 255))
+    else:
+        run_counter(launch, "HelloCounter", (0, 122, 255), (10, 132, 255))
 
 
-def test_hellocounter_swift(launch):
-    run_counter(launch, "HelloCounterSwift", (255, 149, 0), (255, 159, 10))
+def test_hellocounter_swift(launch, ios):
+    if ios_major(ios) >= 26:
+        run_counter(launch, "HelloCounterSwift", (255, 141, 40), (255, 146, 48))
+    else:
+        run_counter(launch, "HelloCounterSwift", (255, 149, 0), (255, 159, 10))

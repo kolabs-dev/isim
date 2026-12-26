@@ -199,6 +199,7 @@ ANCHORS(UILayoutGuide)
     @public struct anim_state *_anim;                            /* running property animations (presentation values) */
     UITraitCollection *_traitCache, *_traitReported; unsigned _traitGen;   /* traits (UITraits.m) */
     UIViewTintAdjustmentMode _tintMode;
+    NSInteger _dimmingSheets;      /* a replacement may arrive while its predecessor is leaving */
     id<UITraitOverrides> _traitOverrides;
     double *_vfx;                                                /* SwiftUI visual effects (_isim_setVisualEffect:), 32 values */
     void (*_shade)(void *, uint32_t *, int, int, int, double, double, double);   /* SwiftUI shader effects (_isim_setPixelShader:...) */
@@ -274,10 +275,15 @@ static void cg_rgba(CGColorRef c, double out[4]) {
 @end
 
 CGRect isim_ui_space_convert_rect(id<UICoordinateSpace> space, CGRect r, id<UICoordinateSpace> other, BOOL to) {
-    CGPoint a = r.origin, b = CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r));
-    a = to ? [space convertPoint:a toCoordinateSpace:other] : [space convertPoint:a fromCoordinateSpace:other];
-    b = to ? [space convertPoint:b toCoordinateSpace:other] : [space convertPoint:b fromCoordinateSpace:other];
-    return CGRectMake(fmin(a.x, b.x), fmin(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y));
+    if (CGRectIsNull(r) || CGRectIsInfinite(r)) return r;
+    CGFloat x0 = CGRectGetMinX(r), x1 = CGRectGetMaxX(r), y0 = CGRectGetMinY(r), y1 = CGRectGetMaxY(r);
+    CGPoint points[] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}};
+    for (int i = 0; i < 4; i++) {
+        CGPoint p = to ? [space convertPoint:points[i] toCoordinateSpace:other] : [space convertPoint:points[i] fromCoordinateSpace:other];
+        if (!i) { x0 = x1 = p.x; y0 = y1 = p.y; }
+        else { x0 = fmin(x0, p.x); x1 = fmax(x1, p.x); y0 = fmin(y0, p.y); y1 = fmax(y1, p.y); }
+    }
+    return CGRectMake(x0, y0, x1 - x0, y1 - y0);
 }
 @implementation UIView
 @synthesize layer = _layer;
@@ -510,7 +516,10 @@ void (*isim_ui_appearance_hook)(UIView *v);          /* UIAppearance.m: proxies 
 - (void)setTintColor:(UIColor *)c { _tint = c; [self _isim_tintChanged]; }
 - (void)_isim_tintChanged { [self tintColorDidChange]; for (UIView *s in _subs) if (!s->_tint || s->_tintMode == UIViewTintAdjustmentModeAutomatic) [s _isim_tintChanged]; isim_ui_set_needs_display(); }
 - (UIViewTintAdjustmentMode)tintAdjustmentMode {
-    for (UIView *v = self; v; v = v->_superview) if (v->_tintMode != UIViewTintAdjustmentModeAutomatic) return v->_tintMode;
+    for (UIView *v = self; v; v = v->_superview) {
+        if (v->_dimmingSheets) return UIViewTintAdjustmentModeDimmed;
+        if (v->_tintMode != UIViewTintAdjustmentModeAutomatic) return v->_tintMode;
+    }
     return UIViewTintAdjustmentModeNormal;
 }
 - (void)setTintAdjustmentMode:(UIViewTintAdjustmentMode)m {
@@ -518,6 +527,17 @@ void (*isim_ui_appearance_hook)(UIView *v);          /* UIAppearance.m: proxies 
     UIViewTintAdjustmentMode before = self.tintAdjustmentMode;
     _tintMode = m;
     if (self.tintAdjustmentMode != before) [self _isim_tintChanged];
+}
+/* Sheet dimming temporarily overrides the presenter's own tint mode. */
+- (void)_isim_dimForSheet:(BOOL)on {
+    UIViewTintAdjustmentMode before = self.tintAdjustmentMode;
+    _dimmingSheets += on ? 1 : -1;
+    if (self.tintAdjustmentMode != before) [self _isim_tintChanged];
+    isim_ui_set_needs_display();
+}
+BOOL isim_ui_behind_sheet(UIView *v) {
+    for (; v; v = v->_superview) if (v->_dimmingSheets) return YES;
+    return NO;
 }
 - (void)tintColorDidChange {}
 /* traits: the parent's (a presented controller's view: the presenter's; a window: its scene's, sized by the window),
@@ -605,8 +625,8 @@ static inline CGPoint from_superview(UIView *v, CGPoint p, CGRect frame, CGPoint
 }
 - (CGPoint)convertPoint:(CGPoint)p toView:(UIView *)v { CGPoint w = [self _isim_toWindow:p]; return v ? [v _isim_fromWindow:w] : w; }
 - (CGPoint)convertPoint:(CGPoint)p fromView:(UIView *)v { CGPoint w = v ? [v _isim_toWindow:p] : p; return [self _isim_fromWindow:w]; }
-- (CGRect)convertRect:(CGRect)r toView:(UIView *)v { r.origin = [self convertPoint:r.origin toView:v]; return r; }
-- (CGRect)convertRect:(CGRect)r fromView:(UIView *)v { r.origin = [self convertPoint:r.origin fromView:v]; return r; }
+- (CGRect)convertRect:(CGRect)r toView:(UIView *)v { return isim_ui_space_convert_rect(self, r, v, YES); }
+- (CGRect)convertRect:(CGRect)r fromView:(UIView *)v { return isim_ui_space_convert_rect(self, r, v, NO); }
 - (CGPoint)convertPoint:(CGPoint)p toCoordinateSpace:(id<UICoordinateSpace>)s { return [s isKindOfClass:[UIView class]] ? [self convertPoint:p toView:(UIView *)s] : [self _isim_toWindow:p]; }
 - (CGPoint)convertPoint:(CGPoint)p fromCoordinateSpace:(id<UICoordinateSpace>)s { return [s isKindOfClass:[UIView class]] ? [self convertPoint:p fromView:(UIView *)s] : [self _isim_fromWindow:p]; }
 - (CGRect)convertRect:(CGRect)r toCoordinateSpace:(id<UICoordinateSpace>)s { return [s isKindOfClass:[UIView class]] ? [self convertRect:r toView:(UIView *)s] : isim_ui_space_convert_rect(self, r, s, YES); }
@@ -627,16 +647,19 @@ CGRect isim_ui_safe_rect(UIView *v) {
         if (!vc) continue;
         UIEdgeInsets add = vc.additionalSafeAreaInsets;
         if (UIEdgeInsetsEqualToEdgeInsets(add, UIEdgeInsetsZero)) continue;
-        CGRect af = a.superview ? [a.superview convertRect:a.frame toView:nil] : a.frame;
+        CGRect af = [a convertRect:a.bounds toView:nil];
         CGRect inner = CGRectIntersection(r, af);
         if (CGRectIsNull(inner)) inner = af;
-        r = UIEdgeInsetsInsetRect(inner, add);
+        r = [a convertRect:UIEdgeInsetsInsetRect([a convertRect:inner fromView:nil], add) toView:nil];
     }
     return r;
 }
 UIEdgeInsets isim_ui_safe_insets_for_rect(UIView *v, CGRect inWin) {
     CGRect r = isim_ui_safe_rect(v);
     if (CGRectIsNull(r)) return UIEdgeInsetsZero;
+    // A floating sheet can be scaled. Layout consumes insets in local points.
+    r = [v convertRect:r fromView:nil];
+    inWin = [v convertRect:inWin fromView:nil];
     CGFloat top = MAX(0, CGRectGetMinY(r) - inWin.origin.y), bottom = MAX(0, CGRectGetMaxY(inWin) - CGRectGetMaxY(r));
     CGFloat left = MAX(0, CGRectGetMinX(r) - inWin.origin.x), right = MAX(0, CGRectGetMaxX(inWin) - CGRectGetMaxX(r));
     return UIEdgeInsetsMake(MIN(top, inWin.size.height), MIN(left, inWin.size.width), MIN(bottom, inWin.size.height), MIN(right, inWin.size.width));
@@ -1201,6 +1224,7 @@ static double concentric_radius(UIView *v, int corner, double minimum) {
     return f;
 }
 static IMP base_drawRect;
+- (BOOL)_isim_contentCastsShadow { return NO; }
 - (void)_isim_render {
     /* presentation values: model values, or the in-flight value of a running animation */
     CGRect frame = _frame; CGFloat alpha = _alpha; CGAffineTransform xf = _transform;
@@ -1280,14 +1304,15 @@ static IMP base_drawRect;
         [pattern drawAsPatternInRect:CGRectMake(0, 0, sz.width, sz.height)];
         isim_gfx_restore();
     }
-    BOOL clip = _clipsToBounds || _layer.masksToBounds;
+    BOOL clip = _clipsToBounds || _layer.masksToBounds, floats = clip && [self _isim_contentCastsShadow];
+    if (floats) [self _isim_drawContent];     /* glass has the view's shape already; its shadow falls outside it */
     if (clip) {
         isim_gfx_save();
         if (corners) { ca_corners_path(CGRectMake(0, 0, sz.width, sz.height), cr); isim_gfx_clip_path(); }
         else isim_gfx_clip_rounded(0, 0, sz.width, sz.height, radius);
     }
     ca_end_corner_curve(curve);
-    [self _isim_drawContent];
+    if (!floats) [self _isim_drawContent];
     [_layer _isim_renderLayerContents];      /* drawInContext: overrides (AVPlayerLayer) and sublayers */
     if (!base_drawRect) base_drawRect = class_getMethodImplementation([UIView class], @selector(drawRect:));
     if (class_getMethodImplementation(object_getClass(self), @selector(drawRect:)) != base_drawRect && ![self _isim_skipsDrawRect]) {
@@ -1305,7 +1330,7 @@ static IMP base_drawRect;
         if (corners) {
             double in[4]; for (int i = 0; i < 4; i++) in[i] = fmax(0, cr[i] - borderW / 2);
             ca_corners_path(CGRectMake(borderW / 2, borderW / 2, sz.width - borderW, sz.height - borderW), in); isim_path_stroke(borderW, bc);
-        } else isim_gfx_stroke_rounded(borderW / 2, borderW / 2, sz.width - borderW, sz.height - borderW, fmax(0, radius - borderW / 2), borderW, bc);
+        } else isim_gfx_stroke_rounded(0, 0, sz.width, sz.height, radius, borderW, bc);        /* inside the edge */
         ca_end_corner_curve(curve);
     }
     if (caTransition) isim_ca_view_transition_end(_layer, sz);

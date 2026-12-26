@@ -98,7 +98,7 @@ static void tooltip_show(NSString *text, CGPoint screenPoint) {
     UIView *box = [[UIView alloc] initWithFrame:CGRectMake(x, y, sz.width, sz.height)];
     box.backgroundColor = UIColor.secondarySystemBackgroundColor; box.layer.cornerRadius = 6; box.layer.cornerCurve = kCACornerCurveContinuous;
     box.layer.borderWidth = 0.5; box.layer.borderColor = UIColor.separatorColor.CGColor;
-    box.layer.shadowOpacity = 0.15; box.layer.shadowRadius = 6; box.layer.shadowOffset = CGSizeMake(0, 2);
+    box.layer.shadowOpacity = 0.15; box.layer.shadowRadius = 3; box.layer.shadowOffset = CGSizeMake(0, 2);
     box.accessibilityIdentifier = @"isim-tooltip";
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(8, 5, ceil(ts.width), ceil(ts.height))];
     l.text = text; l.font = f; l.textColor = UIColor.labelColor; l.numberOfLines = 0;
@@ -457,7 +457,7 @@ static void apply_effect(UIView *target, UIPointerStyle *style) {
     if ([e isKindOfClass:[UIPointerLiftEffect class]]) {
         lifted_view = v; lifted_from = v.transform;
         v.transform = CGAffineTransformScale(lifted_from, 1.08, 1.08);
-        v.layer.shadowColor = UIColor.blackColor.CGColor; v.layer.shadowOpacity = 0.25; v.layer.shadowRadius = 8; v.layer.shadowOffset = CGSizeMake(0, 4);
+        v.layer.shadowColor = UIColor.blackColor.CGColor; v.layer.shadowOpacity = 0.25; v.layer.shadowRadius = 4; v.layer.shadowOffset = CGSizeMake(0, 4);
     } else if ([e isKindOfClass:[UIPointerHoverEffect class]]) {
         lifted_view = v; lifted_from = v.transform;
         if (((UIPointerHoverEffect *)e).prefersScaledContent) v.transform = CGAffineTransformScale(lifted_from, 1.04, 1.04);

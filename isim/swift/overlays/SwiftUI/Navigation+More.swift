@@ -200,7 +200,7 @@ final class _SplitNode: _Node {
                 sep.backgroundColor = .separator
                 if sep.superview !== view { view.addSubview(sep) } else { view.bringSubviewToFront(sep) }
                 sep.frame = CGRect(x: frames[i].maxX - 0.5, y: 0, width: 0.5, height: view.bounds.height)
-                if overlaySidebar && c.kind == 0 { host.layer.shadowColor = UIColor.black.cgColor; host.layer.shadowOpacity = 0.15; host.layer.shadowRadius = 10 }
+                if overlaySidebar && c.kind == 0 { host.layer.shadowColor = UIColor.black.cgColor; host.layer.shadowOpacity = 0.15; host.layer.shadowRadius = 5 }
             } else if let sep = g.views[path + "|sep\(i)"] { sep.removeFromSuperview(); g.views[path + "|sep\(i)"] = nil }
         }
     }
@@ -229,7 +229,7 @@ extension View {
     func _toolbarVisibility(_ visibility: Visibility, _ bars: [ToolbarPlacement]) -> some View {
         _modify { ctx, c in
             let nav = bars.isEmpty || bars.contains { $0.id == 0 || $0.id == 1 }
-            if nav { ctx.nav?.barHidden = visibility == .hidden }
+            if nav { ctx.nav?.barVisibility = visibility }
             if bars.contains(where: { $0.id == 3 }) { ctx.nav?.bottomBarHidden = visibility == .hidden }
             let node = _resolve(c, ctx.child("tbv"))
             if bars.contains(where: { $0.id == 2 }) { return _TabBarVisibilityNode(path: ctx.path, hidden: visibility == .hidden, child: node) }
@@ -387,29 +387,32 @@ struct _DetentSheet: View, _PrimitiveView {
         let cfg = config, close = dismiss
         let showGrabber = config.indicator == .visible || (config.indicator == .automatic && detents.count > 1)
         let redraw = { [weak g] in g?.invalidate() }
-        let card = VStack(spacing: 0) {
-            ZStack {
-                Color.clear
-                if showGrabber { Capsule().fill(Color("grabber") { .tertiaryLabel }).frame(width: 36, height: 5) }
-            }
-            .frame(height: 20)
-            .overlay {
-                _SheetGrabberArea(changed: { dy in drag.value = dy; redraw() }, ended: { dy in
-                    let target = base - dy
-                    drag.value = 0
-                    if !cfg.dismissDisabled, target < (heights.first?.1 ?? 0) * 0.6 { redraw(); close(); return }
-                    let best = heights.min { abs($0.1 - target) < abs($1.1 - target) }
-                    st.value = best?.1
-                    if let d = best?.0 { cfg.selection?.wrappedValue = d }
-                    withAnimation(.easeOut(duration: 0.25)) { redraw() }
-                })
-            }
-            .accessibilityIdentifier("sheet-grabber")
-            content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        let glass = _isimGlassLook                                       // iOS 26: rounder, the grabber over the content
+        let handle = ZStack {
+            Color.clear
+            if showGrabber { Capsule().fill(Color("grabber") { .tertiaryLabel }).frame(width: 36, height: 5) }
         }
+        .frame(height: 20)
+        .overlay {
+            _SheetGrabberArea(changed: { dy in drag.value = dy; redraw() }, ended: { dy in
+                let target = base - dy
+                drag.value = 0
+                if !cfg.dismissDisabled, target < (heights.first?.1 ?? 0) * 0.6 { redraw(); close(); return }
+                let best = heights.min { abs($0.1 - target) < abs($1.1 - target) }
+                st.value = best?.1
+                if let d = best?.0 { cfg.selection?.wrappedValue = d }
+                withAnimation(.easeOut(duration: 0.25)) { redraw() }
+            })
+        }
+        .accessibilityIdentifier("sheet-grabber")
+        let card = VStack(spacing: 0) {
+            if !glass { handle }
+            _SheetContent(content: content, topInset: glass ? 16 : nil).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .overlay(alignment: .top) { if glass { handle } }
         .frame(height: h)
         .background(config.background ?? Color("sheet-bg") { .systemBackground })
-        .clipShape(RoundedRectangle(cornerRadius: config.cornerRadius ?? 10))
+        .clipShape(RoundedRectangle(cornerRadius: config.cornerRadius ?? (glass ? 34 : 10)))
         // .presentationBackgroundInteraction(.enabled): no dimming, touches outside the card reach the presenter
         let limit = config.undimmedUpThrough.map { d in _detentHeight(d, full: full, safeTop: safeTop, safeBottom: safeBottom) }
         let undimmed = config.backgroundInteraction && h <= (limit ?? .infinity) + 0.5
@@ -421,6 +424,23 @@ struct _DetentSheet: View, _PrimitiveView {
         }
         .ignoresSafeArea()
         return _resolve(page, ctx.child("detent"))
+    }
+}
+
+/// A card's content. `topInset`: the safe area above its bars, instead of the screen's (the card starts further down).
+struct _SheetContent: View, _PrimitiveView {
+    let content: () -> AnyView, topInset: CGFloat?
+    var body: Never { fatalError() }
+    func _makeNode(_ ctx: _Context) -> _Node {
+        guard let topInset else { return _resolve(content(), ctx) }
+        let saved = ctx.graph.safeArea
+        defer { ctx.graph.safeArea = saved }
+        ctx.graph.safeArea.top = topInset
+        let body = _resolve(content(), ctx)
+        // Bars consume the local safe area. Ordinary content needs actual space below the drag target,
+        // which handles touches even when its indicator is hidden.
+        if body.ignoresSafeArea { return body }
+        return _PaddingNode(path: ctx.path + "/handleInset", insets: EdgeInsets(top: 20), child: body)
     }
 }
 

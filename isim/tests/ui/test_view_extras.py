@@ -5,6 +5,8 @@ button, attributed titles, a button menu on a long press, event handler enumerat
 segment actions, stepper images, switch styles, a progress view following a Progress, page controls (a timer
 progress, scrubbing, indicator images); a calendar view (single, multiple and week selection, decorations, months) in
 a scroll view that scrolls to the top from the status bar and to the end with the keyboard."""
+import plistlib
+
 import pytest
 
 
@@ -13,7 +15,11 @@ def major(ios):
 
 
 @pytest.mark.os_matrix
-def test_view_extras(launch, ios):
+def test_view_extras(launch, ios, device_data):
+    # HelloViews measures March to April as elapsed 24-hour days. Avoid a host DST transition.
+    prefs = device_data / "Library/Preferences/.GlobalPreferences.plist"
+    prefs.parent.mkdir(parents=True, exist_ok=True)
+    prefs.write_bytes(plistlib.dumps({"TimeZone": "UTC"}))
     v = major(ios)
     app = launch("HelloViews", args=["-extras"])
     app.wait_log(r"^vx deleted true$")

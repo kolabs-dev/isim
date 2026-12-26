@@ -21,6 +21,7 @@ struct _TextExtras {
     var kerning: CGFloat? = nil
     var baseline: CGFloat? = nil
     var design: Font.Design? = nil
+    var tabularDigits = false
     var link: URL? = nil
     var markdown = true
     var image: Image? = nil          // Text(Image(...)): an inline image (SF Symbols scale with the font)
@@ -41,6 +42,7 @@ final class _LiveText {
 struct _TextEnvStyle {
     var weight: Font.Weight? = nil
     var italic = false
+    var tabularDigits = false
     var underline: _TextLine? = nil
     var strike: _TextLine? = nil
     var kerning: CGFloat? = nil
@@ -88,7 +90,7 @@ extension Text {
     var _flatParts: [Text] {
         // a plain sum (no styling of its own) splices its parts; a styled one stays a group
         if let p = _x.parts, font == nil, color == nil, weight == nil, !italicFlag, _x.underline == nil, _x.strike == nil,
-           _x.kerning == nil, _x.baseline == nil, _x.design == nil { return p }
+           _x.kerning == nil, _x.baseline == nil, _x.design == nil, !_x.tabularDigits { return p }
         return [self]
     }
 
@@ -100,7 +102,7 @@ extension Text {
     public func tracking(_ tracking: CGFloat) -> Text { var t = self; t._x.kerning = tracking; return t }
     public func baselineOffset(_ offset: CGFloat) -> Text { var t = self; t._x.baseline = offset; return t }
     public func monospaced(_ isActive: Bool = true) -> Text { var t = self; t._x.design = isActive ? .monospaced : .default; return t }
-    public func monospacedDigit() -> Text { self }
+    public func monospacedDigit() -> Text { var t = self; t._x.tabularDigits = true; return t }
     public func fontDesign(_ design: Font.Design?) -> Text { var t = self; t._x.design = design; return t }
     public func fontWidth(_ width: Font.Width?) -> Text { self }
     public func textScale(_ scale: Text.Scale, isEnabled: Bool = true) -> Text { self }
@@ -187,7 +189,8 @@ extension LocalizedStringKey.StringInterpolation {
     public mutating func appendInterpolation<Subject: NSObject>(_ subject: Subject, formatter: Formatter) {
         key += "%@"; arguments.append(formatter.string(for: subject) ?? "")
     }
-    public mutating func appendInterpolation(_ text: Text) { key += "%@"; arguments.append(text.string) }
+    public mutating func appendInterpolation(_ text: Text) { key += "%@"; texts[arguments.count] = _KeyText(text); arguments.append(text.string) }
+    public mutating func appendInterpolation(_ image: Image) { appendInterpolation(Text(image)) }
 }
 
 /// Re-renders the graph every second while a live text is shown (released with the text's position).
@@ -308,7 +311,7 @@ struct _TextRun {
 /// Inherited text attributes (outer Text, then the view environment).
 struct _TextInherit {
     var font: Font?, color: Color?, weight: Font.Weight?, italic = false
-    var underline: _TextLine?, strike: _TextLine?, kerning: CGFloat?, baseline: CGFloat?, design: Font.Design?
+    var underline: _TextLine?, strike: _TextLine?, kerning: CGFloat?, baseline: CGFloat?, design: Font.Design?, tabularDigits = false
     var custom: [ObjectIdentifier: AnyHashable] = [:]
     func merged(with t: Text) -> _TextInherit {
         var m = self
@@ -322,6 +325,7 @@ struct _TextInherit {
         if let k = t._x.kerning { m.kerning = k }
         if let b = t._x.baseline { m.baseline = b }
         if let d = t._x.design { m.design = d }
+        if t._x.tabularDigits { m.tabularDigits = true }
         return m
     }
 }
@@ -342,23 +346,46 @@ extension Text {
             return _parseMarkdown(s).map { $0.map(\.0).joined() } ?? s
         }
     }
-    var _hasLive: Bool { _x.live?.ticks == true || (_x.parts?.contains { $0._hasLive } ?? false) }
+    var _hasLive: Bool {
+        if case .localized(let k, _, _) = storage, k.texts.values.contains(where: { $0.text._hasLive }) { return true }
+        return _x.live?.ticks == true || (_x.parts?.contains { $0._hasLive } ?? false)
+    }
 }
 
+/// iOS 26: `.secondary` text in a list row is the row's own label colour at half strength, not secondaryLabel.
+private let _listSecondary = Color("list-secondary") { UIColor { UIColor(white: $0.userInterfaceStyle == .dark ? 1 : 0, alpha: 0.5) } }
+@MainActor private func _rowColor(_ c: Color, _ env: EnvironmentValues) -> Color {
+    _isimGlassLook && env._inList && c == HierarchicalShapeStyle.secondaryStyle ? _listSecondary : c
+}
 @MainActor func _textRuns(_ t: Text, _ inherit: _TextInherit, _ env: EnvironmentValues) -> [_TextRun] {
     let a = inherit.merged(with: t)
     if let parts = t._x.parts { return parts.flatMap { _textRuns($0, a, env) } }
     if let img = t._x.image {
         var f = a.font ?? env.font ?? .body
-        if let w = a.weight ?? env._textStyle.weight { f.weight = w }
+        if let w = a.weight ?? env._textStyle.weight { f = f.weight(w) }
         var e = env; e.font = f
         if let c = a.color { e._foreground = c }
-        let color = a.color ?? env._foreground ?? .primary
-        var run = _TextRun(text: "", font: f.uiFont, color: color.uiColor)
+        let color = a.color ?? env._ink
+        var run = _TextRun(text: "", font: f.uiFont(env.dynamicTypeSize), color: color.uiColor)
         run.image = _uiImage(img, e)
         run.baseline = a.baseline ?? env._textStyle.baseline ?? 0
         run.custom = a.custom
         return [run]
+    }
+    if t._x.live == nil, case .localized(let k, let b, let table) = t.storage, !k.texts.isEmpty {
+        // the words around the Text go through the same path as a text of their own
+        let s = k.marked(b, table: table)
+        let segments = (t._x.markdown ? _parseMarkdown(s) : nil) ?? [(s, _MDStyle())]
+        return segments.flatMap { text, md in
+            _splitMarks(text).flatMap { piece, number -> [_TextRun] in
+                guard let number else { return _styledRuns([(piece, md)], t, a, env) }
+                guard let inner = k.texts[number]?.text else { return [] }
+                var around = a
+                if md.bold { around.weight = .bold }
+                if md.italic { around.italic = true }
+                return _textRuns(inner, around, env)
+            }
+        }
     }
     var segments: [(String, _MDStyle)]
     if let l = t._x.live { segments = [(l.make(Date()), _MDStyle())] }
@@ -373,17 +400,26 @@ extension Text {
             segments = (t._x.markdown ? _parseMarkdown(s) : nil) ?? [(s, _MDStyle())]
         }
     }
+    return _styledRuns(segments, t, a, env)
+}
+@MainActor func _styledRuns(_ segments: [(String, _MDStyle)], _ t: Text, _ a: _TextInherit, _ env: EnvironmentValues) -> [_TextRun] {
     let tint = env._tint ?? .accentColor
     return segments.map { text, md in
         var f = a.font ?? env.font ?? .body
-        if let w = a.weight ?? env._textStyle.weight { f.weight = w }
-        if md.bold { f.weight = f.weight.value >= Font.Weight.bold.value ? .heavy : .bold }
+        if let w = a.weight ?? env._textStyle.weight { f = f.weight(w) }
+        if md.bold { f = f.weight(f.weight.value >= Font.Weight.bold.value ? .heavy : .emphasized) }
         if let d = a.design ?? env._textStyle.design { f.design = d }
         if md.code { f.design = .monospaced }
+        if a.tabularDigits || env._textStyle.tabularDigits { f.tabularDigits = true }
+        let italic = a.italic || f.isItalic || env._textStyle.italic || md.italic
+        // from iOS 26 the italic face draws the text; the older look slants the upright one
+        let italicFace = italic && _isimGlassLook && f.platform == nil && f.customName == nil && f.design != .monospaced && f.design != .serif
+        if italicFace { f.isItalic = true }
         let link = md.link ?? t._x.link
-        let color = link != nil ? tint : (a.color ?? env._foreground ?? .primary)
-        var run = _TextRun(text: text, font: f.uiFont, color: color.uiColor)
-        run.italic = a.italic || f.isItalic || env._textStyle.italic || md.italic
+        let color = link != nil ? tint : _rowColor(a.color ?? env._ink, env)
+        var run = _TextRun(text: text, font: f.uiFont(env.dynamicTypeSize), color: color.uiColor)
+        run.italic = italic && !italicFace
+        if _isimGlassLook, env.lineSpacing > 0 { run.font = run.font._isim_font(withExtraLeading: env.lineSpacing) }
         func line(_ l: _TextLine?) -> UIColor? { l.flatMap { $0.active ? ($0.color ?? color).uiColor : nil } }
         run.underline = line(a.underline ?? env._textStyle.underline)
         run.strike = md.strike ? color.uiColor : line(a.strike ?? env._textStyle.strike)
@@ -413,6 +449,7 @@ final class _PaintedTextNode: _Node {
     let text: _Node, fill: _Node
     init(path: String, text: _Node, fill: _Node) { self.text = text; self.fill = fill; super.init(path: path, children: [fill]) }
     override var layoutPriority: Double { text.layoutPriority }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? { text.textHeight(fitting: height) }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { text.sizeThatFits(p) }
     override func place(_ rect: CGRect) {
         frame = rect
@@ -439,6 +476,10 @@ final class _PaintedTextNode: _Node {
     if let c = textCase { for i in runs.indices { runs[i].text = c == .uppercase ? runs[i].text.uppercased() : runs[i].text.lowercased() } }
     let lines = env._lineRange
     let style = env._textStyle
+    if runs.count > 1 {                                     // an empty part has no say in how the rest is drawn
+        let filled = runs.filter { !$0.text.isEmpty || $0.image != nil }
+        runs = filled.isEmpty ? [runs[0]] : filled
+    }
     if env._redactsContent, let first = runs.first {       // .redacted(reason: .placeholder) (Styles.swift)
         let n = _TextNode(path: ctx.path + "/redacted", text: runs.map(\.text).joined(), font: first.font, color: first.color, minLines: lines.0, maxLines: lines.1,
                           alignment: env.multilineTextAlignment)
@@ -456,7 +497,7 @@ final class _PaintedTextNode: _Node {
         n.contentTransition = env._contentTransition
         return n
     }
-    if runs.isEmpty { return _TextNode(path: ctx.path, text: "", font: (env.font ?? .body).uiFont, color: UIColor.label, minLines: lines.0, maxLines: lines.1, alignment: env.multilineTextAlignment) }
+    if runs.isEmpty { return _TextNode(path: ctx.path, text: "", font: (env.font ?? .body).uiFont(env.dynamicTypeSize), color: UIColor.label, minLines: lines.0, maxLines: lines.1, alignment: env.multilineTextAlignment) }
     let open = env.openURL
     return _RichTextNode(path: ctx.path, runs: runs, maxLines: lines.1, minLines: lines.0, alignment: env.multilineTextAlignment, open: { open($0) })
 }
@@ -493,7 +534,7 @@ final class _RichTextNode: _Node {
     var pieces: [Piece] = []
     var placed: [Placed] = []
     var placedLines: [PlacedLine] = []
-    var truncated = false
+    var truncated = false, shown = 0            // the pieces on the lines there is room for
     var plain: String { runs.map(\.text).joined() }
     init(path: String, runs: [_TextRun], maxLines: Int?, minLines: Int?, alignment: TextAlignment, open: @escaping (URL) -> Void) {
         self.runs = runs; self.maxLines = maxLines; self.minLines = minLines; self.alignment = alignment; self.open = open
@@ -503,6 +544,7 @@ final class _RichTextNode: _Node {
     static func width(_ s: String, _ r: _TextRun) -> CGFloat {
         if s.isEmpty { return 0 }
         let l = _measureLabel
+        if _isimGlassLook, r.code || r.font.familyName.hasPrefix(".") { return r.font._isim_advance(ofText: s) + r.kerning * CGFloat(s.count) }
         l.font = r.font; l.numberOfLines = 1; l.text = s
         return l.sizeThatFits(CGSize(width: 0, height: 1e6)).width + r.kerning * CGFloat(s.count)
     }
@@ -531,7 +573,16 @@ final class _RichTextNode: _Node {
         }
         return out
     }
-    func lineHeight(_ r: _TextRun) -> CGFloat { ceil(r.font.lineHeight) }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? {
+        guard let line = runs.map(lineHeight).max() else { return nil }
+        guard _isimGlassLook else { return max(height, line) }
+        let n = _linesFitting(height, line, leading)
+        return Self.up(n * line + (n - 1) * leading)
+    }
+    func lineHeight(_ r: _TextRun) -> CGFloat { _isimGlassLook ? r.font.lineHeight : ceil(r.font.lineHeight) }
+    /// the space between two lines: the text style's leading and lineSpacing
+    var leading: CGFloat { _isimGlassLook ? runs.map(\.font.leading).max() ?? 0 : 0 }
+    static func up(_ v: CGFloat) -> CGFloat { _isimGlassLook ? (v * _pixels - 0.02).rounded(.up) * (1 / _pixels) : ceil(v) }
     /// Breaks the pieces into lines no wider than `maxWidth`.
     func layout(_ maxWidth: CGFloat?) -> (lines: [[Int]], widths: [CGFloat], heights: [CGFloat]) {
         var lines: [[Int]] = [[]], widths: [CGFloat] = [0], ends: [CGFloat] = [0]
@@ -553,21 +604,35 @@ final class _RichTextNode: _Node {
     }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         let mw = p.width.flatMap { $0 >= 1e6 ? nil : $0 }
-        let (_, widths, heights) = layout(mw)
+        let (lines, widths, heights) = layout(mw)
         var h = heights.reduce(0, +)
         if let mn = minLines, heights.count < mn { h += CGFloat(mn - heights.count) * (heights.last ?? 20) }
-        let w = ceil(widths.max() ?? 0)
-        return CGSize(width: mw.map { min(w, $0) } ?? w, height: ceil(h))
+        h += leading * CGFloat(max(0, max(heights.count, minLines ?? 0) - 1))
+        // text that ends in an ellipsis takes all of the width, as in a label
+        let w = _isimGlassLook && mw != nil && lines.reduce(0, { $0 + $1.count }) < pieces.count ? mw! : Self.up(widths.max() ?? 0)
+        return CGSize(width: mw.map { min(w, $0) } ?? w, height: Self.up(h))
     }
     override func place(_ rect: CGRect) {
         frame = rect
-        let (lines, widths, heights) = layout(rect.width)
+        var (lines, widths, heights) = layout(rect.width)
+        // like a label, only the lines there is room for, at least one
+        var fits = 1, bottom = heights[0]
+        let gap = leading
+        while fits < lines.count, bottom + gap + heights[fits] <= rect.height + 0.5 {
+            bottom += gap + heights[fits]
+            fits += 1
+        }
+        lines.removeSubrange(fits...); widths.removeSubrange(fits...); heights.removeSubrange(fits...)
         placed = []
+        shown = lines.reduce(0) { $0 + $1.count }
+        truncated = shown < pieces.count
         placedLines = []
         var y: CGFloat = 0
         for (li, line) in lines.enumerated() {
-            let lw = widths[li]
-            var x: CGFloat = alignment == .center ? (rect.width - lw) / 2 : alignment == .trailing ? rect.width - lw : 0
+            // a line cut short fills the width up to its ellipsis; a word wider than the line starts where the line does
+            let cut = truncated && li == lines.count - 1
+            let lw = cut ? rect.width : min(widths[li], rect.width)
+            var x: CGFloat = alignment == .center ? (rect.width - lw) / 2 : (alignment == .trailing) != isRTL ? rect.width - lw : 0
             let asc = line.map { runs[pieces[$0].run].font.ascender }.max() ?? (runs.first?.font.ascender ?? 0)
             let desc = line.map { -runs[pieces[$0].run].font.descender }.max() ?? 0
             let first = placed.count
@@ -575,13 +640,12 @@ final class _RichTextNode: _Node {
                 let p = pieces[pi], r = runs[p.run]
                 let lh = lineHeight(r)
                 let top = y + (asc - r.font.ascender) - r.baseline
-                placed.append(Placed(run: p.run, text: p.text, frame: CGRect(x: x, y: top, width: ceil(p.width), height: lh), start: p.start))
+                placed.append(Placed(run: p.run, text: p.text, frame: CGRect(x: x, y: top, width: Self.up(p.width), height: Self.up(lh)), start: p.start))
                 x += p.width + (k == line.count - 1 ? 0 : p.trailingSpace)
             }
             placedLines.append(PlacedLine(pieces: first..<placed.count, baseline: y + asc, ascent: asc, descent: desc))
-            y += heights[li]
+            y += heights[li] + leading
         }
-        truncated = lines.reduce(0) { $0 + $1.count } < pieces.count
     }
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { _SUIRichLabel(frame: .zero) }
@@ -589,6 +653,7 @@ final class _RichTextNode: _Node {
         v.node = self
         v.isUserInteractionEnabled = runs.contains { $0.link != nil }
         v.rebuild(placed, runs)
+        v.clipsToBounds = frame.width <= 0
         return v
     }
 }
@@ -601,12 +666,16 @@ final class _SUIRichLabel: UILabel {
     func rebuild(_ placed: [_RichTextNode.Placed], _ runs: [_TextRun]) {
         for s in subviews { s.removeFromSuperview() }
         let hair = 1 / max(1, UIScreen.main.scale)
+        // iOS draws the line as a whole: its letters go to whole pixels from where the line starts, not from each word
+        var strings: [(text: NSMutableAttributedString, first: _RichTextNode.Placed, last: _RichTextNode.Placed, end: Int)] = []
+        var apart = true                    // a separately drawn piece came after the last of them
         for p in placed where !p.text.isEmpty {
             let r = runs[p.run]
             if let im = r.image {
                 let iv = UIImageView(frame: CGRect(x: p.frame.minX, y: p.frame.midY - im.size.height / 2, width: im.size.width, height: im.size.height))
                 iv.image = im
                 addSubview(iv)
+                apart = true
                 continue
             }
             var f = p.frame
@@ -615,8 +684,20 @@ final class _SUIRichLabel: UILabel {
                 let bg = UIView(frame: f)
                 bg.backgroundColor = .tertiarySystemFill; bg.layer.cornerRadius = 3
                 addSubview(bg)
+                apart = true
             }
-            if r.kerning != 0 {
+            if r.italic { apart = true }
+            if _isimGlassLook, !r.code, !r.italic {
+                // drawn along with the words before it (see below)
+                if !apart, let last = strings.indices.last, joins(strings[last].last, p, runs) {
+                    strings[last].text.append(NSAttributedString(string: String(repeating: " ", count: max(0, p.start - strings[last].end)), attributes: attributes(runs[strings[last].last.run])))
+                    strings[last].text.append(NSAttributedString(string: p.text, attributes: attributes(r)))
+                    strings[last].last = p; strings[last].end = p.start + p.text.count
+                } else {
+                    strings.append((NSMutableAttributedString(string: p.text, attributes: attributes(r)), p, p, p.start + p.text.count))
+                }
+                apart = false
+            } else if r.kerning != 0 {
                 // characters one by one, spaced by the kerning
                 var x = p.frame.minX
                 for ch in p.text {
@@ -649,6 +730,28 @@ final class _SUIRichLabel: UILabel {
                 addSubview(c)
             }
         }
+        for (i, s) in strings.enumerated() {
+            let l = UILabel(frame: CGRect(x: s.first.frame.minX, y: s.first.frame.minY, width: s.last.frame.maxX - s.first.frame.minX + 1, height: s.first.frame.height))
+            l.font = runs[s.first.run].font; l.textColor = runs[s.first.run].color
+            l.lineBreakMode = .byClipping
+            if i == strings.count - 1, !apart, let node, node.truncated {       // the rest of the text, for the ellipsis
+                for p in node.pieces.dropFirst(node.shown) where !p.text.isEmpty && runs[p.run].image == nil {
+                    s.text.append(NSAttributedString(string: " " + p.text, attributes: attributes(runs[p.run])))
+                }
+                l.frame.size.width = node.frame.width - s.first.frame.minX
+                l.lineBreakMode = _tailMode(l.frame.width, l.font)
+            }
+            l.attributedText = s.text
+            insertSubview(l, at: i)
+        }
+    }
+    private func attributes(_ r: _TextRun) -> [NSAttributedString.Key: Any] {
+        r.kerning == 0 ? [.font: r.font, .foregroundColor: r.color] : [.font: r.font, .foregroundColor: r.color, .kern: r.kerning]
+    }
+    /// Whether two placed words are next to each other on a line with the same baseline and height.
+    private func joins(_ a: _RichTextNode.Placed, _ b: _RichTextNode.Placed, _ runs: [_TextRun]) -> Bool {
+        a.frame.minY == b.frame.minY && a.frame.height == b.frame.height && b.frame.minX >= a.frame.minX && b.start >= a.start + a.text.count
+            && runs[a.run].baseline == runs[b.run].baseline
     }
 }
 
@@ -659,7 +762,7 @@ extension View {
     public func truncationMode(_ mode: Text.TruncationMode) -> some View { _env { $0._textStyle.truncation = mode } }
     public func minimumScaleFactor(_ factor: CGFloat) -> some View { _env { $0._textStyle.minimumScale = factor } }
     public func allowsTightening(_ flag: Bool) -> some View { _env { $0._textStyle.tightening = flag } }
-    public func bold(_ isActive: Bool = true) -> some View { _env { if isActive { $0._textStyle.weight = .bold } } }
+    public func bold(_ isActive: Bool = true) -> some View { _env { if isActive { $0._textStyle.weight = .emphasized } } }
     public func italic(_ isActive: Bool = true) -> some View { _env { if isActive { $0._textStyle.italic = true } } }
     public func fontWeight(_ weight: Font.Weight?) -> some View { _env { $0._textStyle.weight = weight } }
     public func fontDesign(_ design: Font.Design?) -> some View { _env { $0._textStyle.design = design } }
@@ -755,11 +858,12 @@ extension View {
         }
     }
 }
-/// A symbol configuration with the rendering mode; true when the symbol carries its own colours (not a template).
+/// A symbol configuration and whether it supplies all colours without a foreground tint.
 @MainActor func _symbolRendering(_ base: UIImage.SymbolConfiguration, _ mode: SymbolRenderingMode?, _ env: EnvironmentValues) -> (UIImage.SymbolConfiguration, Bool) {
-    let fg = (env._foreground ?? .primary).uiColor
+    let fg = (env._ink).uiColor
     switch mode?.id {
-    case 1: return (base.applying(UIImage.SymbolConfiguration.preferringMulticolor()), true)
+    // UIKit uses the foreground tint when the symbol has no multicolor variant.
+    case 1: return (base.applying(UIImage.SymbolConfiguration.preferringMulticolor()), false)
     case 2: return (base.applying(UIImage.SymbolConfiguration(hierarchicalColor: fg)), true)
     case 3:
         // palette: the foreground styles' colours (one style: its colour for every layer)
@@ -768,15 +872,19 @@ extension View {
     default: return (base, false)
     }
 }
+let _unfilledSymbols: Set<String> = ["calendar", "gear", "magnifyingglass", "plus", "minus", "xmark", "checkmark", "ellipsis", "waveform",
+                                     "list.bullet", "list.dash", "sidebar.left", "sidebar.right", "line.3.horizontal", "arrow.clockwise", "arrow.counterclockwise"]
 /// The symbol name with the environment's variants ("heart" + .fill -> "heart.fill") when such a symbol exists.
 @MainActor func _symbolName(_ name: String, _ env: EnvironmentValues) -> String {
     let v = env.symbolVariants.suffixes
-    if v.isEmpty { return name }
+    // symbols that SF Symbols has no filled drawing of stay as they are
+    if v.isEmpty || (_isimGlassLook && v == ["fill"] && _unfilledSymbols.contains(name)) { return name }
     let full = ([name] + v.filter { !name.split(separator: ".").contains(Substring($0)) }).joined(separator: ".")
     return UIImage(systemName: full) != nil ? full : name
 }
 @MainActor func _symbolConfig(_ font: UIFont, _ env: EnvironmentValues) -> UIImage.SymbolConfiguration {
-    let base = UIImage.SymbolConfiguration(font: font)
+    var base = UIImage.SymbolConfiguration(font: font)
+    if _isimGlassLook && env._inToolbar { base = UIImage.SymbolConfiguration(weight: .medium).applying(base) }      // iOS 26 bars draw heavier symbols
     switch env.imageScale {
     case .small: return base.applying(UIImage.SymbolConfiguration(scale: .small))
     case .large: return base.applying(UIImage.SymbolConfiguration(scale: .large))

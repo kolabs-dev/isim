@@ -20,7 +20,8 @@ struct _PinnedView {
     for p in pins {
         guard let v = p.view, let host = p.host else { continue }
         let o = host === s ? .zero : host.convert(CGPoint.zero, to: s)
-        let inset = s.adjustedContentInset
+        var inset = s.adjustedContentInset
+        inset.top -= min(s._titleExtent, max(0, s._scrolledY))          // below the bar once the large title is scrolled away
         let off = horizontal ? s.contentOffset.x - o.x : s.contentOffset.y - o.y
         var pos = p.natural
         if p.footer {
@@ -33,6 +34,8 @@ struct _PinnedView {
         let d = pos - p.natural
         let origin = horizontal ? CGPoint(x: p.rest.x + d, y: p.rest.y) : CGPoint(x: p.rest.x, y: p.rest.y + d)
         if v.frame.origin != origin { UIView.performWithoutAnimation { v.frame.origin = origin } }
+        // (iOS 26: a plain list's header has a backdrop only while it is pinned)
+        if let c = v as? _SUIControl, let color = c.pinnedColor { c.backgroundColor = d != 0 ? color : .clear }
         if d != 0 { v.superview?.bringSubviewToFront(v) }
     }
 }

@@ -210,7 +210,7 @@ func _concentricRectangle(_ s: Any) -> Any? {
     if let cs, let cv = g?.views[cs.viewKey] {
         rect = view.convert(view.bounds, to: cv); size = cv.bounds.size
         switch cs.kind {
-        case .rounded(let r)?: radius = r
+        case .rounded(let r, _)?: radius = min(r, min(size.width, size.height) / 2)
         case .circle?, .capsule?: radius = min(size.width, size.height) / 2
         default: radius = 0
         }

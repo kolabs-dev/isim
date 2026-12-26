@@ -81,11 +81,25 @@ final class _PopoverAdaptation: NSObject, UIPopoverPresentationControllerDelegat
     UIView.animate(withDuration: 0.35, delay: 0, options: [.curveEaseOut], animations: { v.transform = .identity; v.layer.cornerRadius = 0; v.alpha = 1 },
                    completion: { _ in v.clipsToBounds = false })
 }
-@MainActor func _zoomOut(_ v: UIView, to src: CGRect, completion: @escaping () -> Void) {
-    v.clipsToBounds = true
-    UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseIn], animations: {
-        v.transform = _zoomTransform(from: v.frame, to: src); v.layer.cornerRadius = 40; v.alpha = 0
-    }, completion: { _ in completion() })
+/// Closes the cover, shrinking it into `src`. It leaves as a UIKit transition: UIKit takes it off its presenter at once,
+/// so what is presented meanwhile goes on the presenter and does not close with the cover.
+@MainActor func _zoomOut(_ cover: UIViewController, to src: CGRect) {
+    let transition = _ZoomOutTransition(to: src)
+    cover.transitioningDelegate = transition                      // weak; UIKit keeps the animator while it runs
+    withExtendedLifetime(transition) { cover.presentingViewController?.dismiss(animated: true, completion: nil) }
+}
+final class _ZoomOutTransition: NSObject, UIViewControllerTransitioningDelegate, UIViewControllerAnimatedTransitioning {
+    let src: CGRect
+    init(to src: CGRect) { self.src = src }
+    func animationController(forDismissed dismissed: UIViewController) -> UIViewControllerAnimatedTransitioning? { self }
+    func transitionDuration(using ctx: UIViewControllerContextTransitioning?) -> TimeInterval { 0.3 }
+    func animateTransition(using ctx: UIViewControllerContextTransitioning) {
+        guard let v = ctx.view(forKey: .from) else { ctx.completeTransition(true); return }
+        v.clipsToBounds = true
+        UIView.animate(withDuration: transitionDuration(using: ctx), delay: 0, options: [.curveEaseIn], animations: {
+            v.transform = _zoomTransform(from: v.frame, to: self.src); v.layer.cornerRadius = 40; v.alpha = 0
+        }, completion: { _ in ctx.completeTransition(true) })
+    }
 }
 
 // MARK: - presentationSizing (iOS 18)

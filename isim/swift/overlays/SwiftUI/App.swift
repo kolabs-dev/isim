@@ -54,12 +54,36 @@ public struct SceneBuilder {
 
 /// the first WindowGroup of App.body (Scenes.swift collects every scene)
 @MainActor func _rootView<A: App>(_ app: A) -> AnyView {
-    let c = _collectScenes(app)
+    _SUIAppState.install(app)
+    let c = _SUIAppState.collectScenes(app)
     _SUIWindows.groups = c.groups
     _SUIWindows.collectedState = _currentScenePhase()
-    _SUIWindows.recollect = { _collectScenes(app).groups }
+    _SUIWindows.recollect = { _SUIAppState.collectScenes(app).groups }
     _SUIWindows.stack = [c.groups.first?.id ?? nil]
     return c.groups.first?.make() ?? AnyView(EmptyView())
+}
+
+/// The App struct's own dynamic properties (@State, @StateObject, @AppStorage, ...). They belong to the app, not to a
+/// window, so they live in a graph of their own that is never rendered: a change re-reads App.body and re-renders
+/// every window.
+@MainActor enum _SUIAppState {
+    static var graph: _Graph?
+    /// Once, when the first scene connects; values set before (App.init, a background launch) are kept.
+    static func install<A: App>(_ app: A) {
+        guard graph == nil else { return }
+        let g = _Graph(root: { EmptyView() }, observesApplication: false)
+        g.onInvalidate = { _SUIWindows.appStateChanged() }
+        graph = g
+        let ctx = _Context(graph: g, path: "app", environment: EnvironmentValues(), nav: nil)
+        for child in Mirror(reflecting: app).children {
+            // @Environment stays uninstalled: it reads the current system values (_uninstalledEnvironment)
+            if let d = child.value as? _DynamicProperty, !(d is _EnvironmentProperty) { d._install(ctx, label: child.label ?? "?") }
+        }
+    }
+    /// App.body's scenes; a change of an @Observable property it reads counts as a change of the app's state.
+    static func collectScenes<A: App>(_ app: A) -> _SceneCollector {
+        withObservationTracking { _collectScenes(app) } onChange: { [weak graph] in graph?.invalidate() }
+    }
 }
 
 final class _SUIAppRoot {

@@ -12,10 +12,45 @@ enum _Paint {
     case color(UIColor)
     case linear([_Stop], CGPoint, CGPoint, extend: Int)
     case radial([_Stop], CGPoint, CGFloat, CGFloat, matrix: CGAffineTransform?, extend: Int)
-    case conic([_Stop], CGPoint, Double, Double)
+    case conic([_Stop], CGPoint, Double, Double, stretch: CGFloat = 1)      // stretch: down, from the center
     case image(UIImage, origin: CGPoint, source: CGRect, scale: CGFloat)
 }
 
+/// SwiftUI blends premultiplied colors: towards a clear stop a color only fades, whatever color the clear one has.
+/// The renderer blends the components on their own, so stops of different opacity get the colors between them.
+func _premultiplied(_ s: [_Stop]) -> [_Stop] {
+    var out: [_Stop] = []
+    for (i, stop) in s.enumerated() {
+        if i > 0 {
+            let a = _rgbaOf(s[i - 1].color), b = _rgbaOf(stop.color)
+            func at(_ t: Double) -> _Stop {
+                let alpha = a[3] + (b[3] - a[3]) * t
+                func c(_ k: Int) -> CGFloat { alpha > 0 ? (a[k] * a[3] * (1 - t) + b[k] * b[3] * t) / alpha : a[k] }
+                return _Stop(color: UIColor(red: c(0), green: c(1), blue: c(2), alpha: alpha), location: s[i - 1].location + (stop.location - s[i - 1].location) * t)
+            }
+            if a[3] != b[3], a[0] != b[0] || a[1] != b[1] || a[2] != b[2] {
+                if b[3] == 0 { out.append(_Stop(color: UIColor(red: a[0], green: a[1], blue: a[2], alpha: 0), location: stop.location)) }
+                else if a[3] == 0 { out.append(_Stop(color: UIColor(red: b[0], green: b[1], blue: b[2], alpha: 0), location: s[i - 1].location)) }
+                else {
+                    // A straight blend misses the premultiplied channel by at most |Δalpha Δchannel|/4.
+                    // The color fraction u(t) changes fastest near a nearly clear stop.
+                    let delta = max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
+                    func subdivide(_ t0: Double, _ u0: Double, _ t1: Double, _ u1: Double, _ depth: Int) {
+                        let da = abs(a[3] - b[3]) * (t1 - t0)
+                        guard depth > 0, da > 1.0 / 255, da * delta * (u1 - u0) > 1.0 / 255 else { return }
+                        let t = (t0 + t1) / 2, u = b[3] * t / (a[3] * (1 - t) + b[3] * t)
+                        subdivide(t0, u0, t, u, depth - 1)
+                        out.append(at(t))
+                        subdivide(t, u, t1, u1, depth - 1)
+                    }
+                    subdivide(0, 0, 1, 1, 8)
+                }
+            }
+        }
+        out.append(stop)
+    }
+    return out
+}
 /// Shape styles that paint more than a color (gradients, image paint).
 protocol _PaintStyle {
     @MainActor func _paint(in rect: CGRect, _ env: EnvironmentValues) -> _Paint
@@ -63,7 +98,7 @@ extension EnvironmentValues {
 }
 @MainActor func _foregroundStyle(_ env: EnvironmentValues) -> any ShapeStyle {
     if let b = env._foregroundPaint, b.fallback == env._foreground { return b.style }
-    return env._foreground ?? .primary
+    return env._ink
 }
 
 @MainActor func _unwrapStyle(_ style: any ShapeStyle, _ env: EnvironmentValues) -> any ShapeStyle {
@@ -268,7 +303,7 @@ func _paintCurrentPath(_ paint: _Paint, mode: Int, lineWidth: CGFloat, alpha: Do
         return (locs, rgba)
     }
     func gradient(_ kind: Int32, _ geom: [Double], _ s: [_Stop], extend: Int32, matrix: CGAffineTransform?) {
-        let (locs, rgba) = stops(s)
+        let (locs, rgba) = stops(_premultiplied(s))
         let m: [Double]? = matrix.map { [$0.a, $0.b, $0.c, $0.d, $0.tx, $0.ty] }
         geom.withUnsafeBufferPointer { g in locs.withUnsafeBufferPointer { l in rgba.withUnsafeBufferPointer { c in
             if let m {
@@ -291,7 +326,8 @@ func _paintCurrentPath(_ paint: _Paint, mode: Int, lineWidth: CGFloat, alpha: Do
         }
     case .linear(let s, let a, let b, let ext): gradient(0, [a.x, a.y, b.x, b.y], s, extend: Int32(ext), matrix: nil)
     case .radial(let s, let c, let r0, let r1, let m, let ext): gradient(1, [c.x, c.y, r0, c.x, c.y, r1], s, extend: Int32(ext), matrix: m)
-    case .conic(let s, let c, let a0, let a1): gradient(2, [c.x, c.y, a0, a1], s, extend: 1, matrix: nil)
+    case .conic(let s, let c, let a0, let a1, let k):
+        gradient(2, [c.x, c.y, a0, a1], s, extend: 1, matrix: k == 1 ? nil : CGAffineTransform(a: 1, b: 0, c: 0, d: k, tx: 0, ty: c.y * (1 - k)))
     case .image(let img, let origin, let source, let scale):
         // tiles of the image (or of its source rect, in unit coordinates) clipped to the path; strokes are not drawn
         let size = img.size

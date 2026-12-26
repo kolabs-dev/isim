@@ -107,6 +107,7 @@ final class _RowEditNode: _WrapperNode {
         guard standalone, (leading?.isEmpty == false || trailing?.isEmpty == false) else { return g.view(viewKey) { _PassthroughView() } }
         let v = g.view(viewKey + "|swipe") { _SUISwipeHost(frame: .zero) }
         v.leading = leading ?? []; v.trailing = trailing ?? []; v.fullLeading = fullLeading; v.fullTrailing = fullTrailing; v.container = container
+        v.rtl = isRTL
         return v
     }
 }
@@ -399,7 +400,7 @@ struct _ListExtras {
     guard let row = row as? _SUIListRow else { return }
     let x = list.extras
     let info = _rowInfo(node)
-    row.list = list
+    row.list = list; row.rtl = list.isRTL
     row.leadingActions = x.editing ? [] : info.leading
     row.trailingActions = x.editing ? [] : info.trailing
     row.fullLeading = info.fullLeading; row.fullTrailing = info.fullTrailing
@@ -435,7 +436,7 @@ struct _ListExtras {
         }
         if c.superview !== row { row.addSubview(c) }
         let s = iv.image?.size ?? CGSize(width: 22, height: 22)
-        c.frame = CGRect(x: 14, y: (rowHeight - 30) / 2, width: 30, height: 30)
+        c.frame = CGRect(x: 14, y: (rowHeight - 30) / 2, width: 30, height: 30)._mirrored(list.isRTL, in: row.bounds.width)
         iv.frame = CGRect(x: (30 - s.width) / 2, y: (30 - s.height) / 2, width: s.width, height: s.height)
     } else { g.views[leadKey]?.removeFromSuperview(); g.views[leadKey] = nil }
     // reorder handle
@@ -445,7 +446,7 @@ struct _ListExtras {
         h.row = row
         h.accessibilityIdentifier = "row-move-\(index)"
         if h.superview !== row { row.addSubview(h) }
-        h.frame = CGRect(x: row.bounds.width - 44, y: 0, width: 44, height: rowHeight)
+        h.frame = CGRect(x: row.bounds.width - 44, y: 0, width: 44, height: rowHeight)._mirrored(list.isRTL, in: row.bounds.width)
     } else { g.views[moveKey]?.removeFromSuperview(); g.views[moveKey] = nil }
     // badge (trailing, before the accessory)
     let badgeKey = list.path + "|badge\(index)"
@@ -464,7 +465,7 @@ struct _ListExtras {
         l.layer.cornerRadius = prominent ? 12 : 0
         l.clipsToBounds = prominent
         let right = row.bounds.width - (node.rowAccessory != nil ? 36 : 20)
-        l.frame = CGRect(x: right - s.width, y: (rowHeight - s.height) / 2, width: s.width, height: s.height)
+        l.frame = CGRect(x: right - s.width, y: (rowHeight - s.height) / 2, width: s.width, height: s.height)._mirrored(list.isRTL, in: row.bounds.width)
     } else { g.views[badgeKey]?.removeFromSuperview(); g.views[badgeKey] = nil }
     // long press menu on rows that are buttons / links (other rows use the context host inside them)
     row.contextMenu = row.action != nil ? info.contextMenu : nil
@@ -479,6 +480,7 @@ final class _SUIListRow: _SUIRowControl {
     weak var list: _ListNode?
     var leadingActions: [_SwipeAction] = [], trailingActions: [_SwipeAction] = []
     var fullLeading = true, fullTrailing = true
+    var rtl = false                            // the trailing actions are on the left
     var moveInfo: (index: Int, group: String, action: (IndexSet, Int) -> Void)?
     var selectionAction = false, persistentHighlight = false
     var contextMenu: (() -> UIMenu)? { didSet { updateLongPress() } }
@@ -490,6 +492,7 @@ final class _SUIListRow: _SUIRowControl {
     private var start: CGPoint?
     private var swiping = false
     private var openActions: [_SwipeAction] = []
+    private var openTrailing = true            // the side they belong to: the row only slides that way
     override var isHighlighted: Bool { didSet { if persistentHighlight { backgroundColor = .systemGray4 } } }
     func updateLongPress() {
         if contextMenu != nil, longPress == nil {
@@ -510,10 +513,10 @@ final class _SUIListRow: _SUIRowControl {
     }
     /// Shows action buttons on one side (swipe, or the delete button in edit mode).
     func open(trailing: Bool, actions: [_SwipeAction]) {
-        openActions = actions
+        openActions = actions; openTrailing = trailing
         layoutActions(trailing: trailing)
         let w = actionsView.bounds.width
-        UIView.animate(withDuration: 0.25) { self.setOffset(trailing ? -w : w) }
+        UIView.animate(withDuration: 0.25) { self.setOffset(trailing != self.rtl ? -w : w) }
     }
     func close() {
         UIView.animate(withDuration: 0.25, animations: { self.setOffset(0) }, completion: { _ in if self.offset == 0 { self.actionsView.removeFromSuperview() } })
@@ -541,7 +544,8 @@ final class _SUIListRow: _SUIRowControl {
             x += w
             _ = i
         }
-        actionsView.frame = CGRect(x: trailing ? bounds.width - x : 0, y: 0, width: x, height: bounds.height)
+        for b in actionsView.subviews { b.frame = b.frame._mirrored(rtl, in: x) }
+        actionsView.frame = CGRect(x: trailing != rtl ? bounds.width - x : 0, y: 0, width: x, height: bounds.height)
         if actionsView.superview !== self { insertSubview(actionsView, at: 0) }
     }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -551,18 +555,16 @@ final class _SUIListRow: _SUIRowControl {
     }
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let s = start, let p = touches.first?.location(in: superview) else { return }
-        let dx = p.x - s.x, dy = p.y - s.y
-        if !swiping, abs(dx) > 10, abs(dx) > abs(dy), !(dx < 0 ? trailingActions : leadingActions).isEmpty {
+        let dx = p.x - s.x, dy = p.y - s.y, trailing = (dx < 0) != rtl
+        if !swiping, abs(dx) > 10, abs(dx) > abs(dy), !(trailing ? trailingActions : leadingActions).isEmpty {
             swiping = true
             super.touchesCancelled(touches, with: event)
-            openActions = dx < 0 ? trailingActions : leadingActions
-            layoutActions(trailing: dx < 0)
+            openActions = trailing ? trailingActions : leadingActions; openTrailing = trailing
+            layoutActions(trailing: trailing)
         }
         if swiping, !openActions.isEmpty {
-            let max = actionsView.bounds.width
-            let x = dx < 0 ? Swift.max(dx, -bounds.width) : Swift.min(dx, bounds.width)
-            setOffset(abs(x) > max ? x : x)
-            _ = max
+            // a finger that turns back past the start closes the row; it does not reach the other side's actions
+            setOffset(trailing == openTrailing ? max(-bounds.width, min(dx, bounds.width)) : 0)
             return
         }
         if !swiping { super.touchesMoved(touches, with: event) }
@@ -571,18 +573,21 @@ final class _SUIListRow: _SUIRowControl {
         defer { start = nil }
         guard swiping else { super.touchesEnded(touches, with: event); return }
         swiping = false
-        if openActions.isEmpty || abs(offset) < 30 { close(); return }
-        let trailing = offset < 0
-        let full = trailing ? fullTrailing : fullLeading
-        if full, abs(offset) > bounds.width * 0.6, let first = (trailing ? openActions.first : openActions.first) {
+        // A tap on an open row has no travel, even when the revealed buttons span most of the row.
+        // The lift may also be back across the start without a final move event.
+        guard let s = start, let p = touches.first?.location(in: superview) else { close(); return }
+        let travel = (p.x - s.x) * (openTrailing != rtl ? -1 : 1)
+        if openActions.isEmpty || travel < 30 { close(); return }
+        let full = openTrailing ? fullTrailing : fullLeading
+        if full, travel > bounds.width * 0.6, let first = openActions.first {
             setOffset(0); actionsView.removeFromSuperview(); first.action(); return
         }
         let w = actionsView.bounds.width
-        UIView.animate(withDuration: 0.2) { self.setOffset(trailing ? -w : w) }
+        UIView.animate(withDuration: 0.2) { self.setOffset(self.openTrailing != self.rtl ? -w : w) }
     }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         start = nil
-        if swiping { swiping = false; if abs(offset) < 30 { close() } ; return }
+        if swiping { swiping = false; close(); return }
         super.touchesCancelled(touches, with: event)
     }
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -616,7 +621,7 @@ final class _SUIMoveHandle: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         _SUIMoveHandle.active = true
         startY = touches.first?.location(in: row?.superview).y ?? 0
-        if let r = row { r.superview?.bringSubviewToFront(r); r.layer.shadowOpacity = 0.2; r.layer.shadowRadius = 6 }
+        if let r = row { r.superview?.bringSubviewToFront(r); r.layer.shadowOpacity = 0.2; r.layer.shadowRadius = 3 }
     }
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let r = row, let p = touches.first?.location(in: r.superview) else { return }
@@ -693,10 +698,10 @@ final class _RefreshDriver {
     }
     func scrolled(_ s: UIScrollView) {
         guard action != nil, !refreshing else { return }
-        spinner.alpha = min(1, max(0, -(s.contentOffset.y) / 60))
+        spinner.alpha = min(1, max(0, -s._scrolledY / 60))
     }
     func endDragging(_ s: UIScrollView) {
-        guard let a = action, !refreshing, s.contentOffset.y < -60 else { return }
+        guard let a = action, !refreshing, s._scrolledY < -60 else { return }
         refreshing = true
         spinner.alpha = 1; spinner.startAnimating()
         var inset = s.contentInset; inset.top += 50; s.contentInset = inset
@@ -706,7 +711,7 @@ final class _RefreshDriver {
             self.refreshing = false
             self.spinner.stopAnimating(); self.spinner.alpha = 0
             var i = s.contentInset; i.top = max(0, i.top - 50); s.contentInset = i
-            s.setContentOffset(CGPoint(x: s.contentOffset.x, y: 0), animated: true)
+            s.setContentOffset(CGPoint(x: s.contentOffset.x, y: -s.adjustedContentInset.top), animated: true)
         }
     }
 }
@@ -736,9 +741,13 @@ extension EnvironmentValues { var _swipeContainer: _SwipeContainerBox? { get { s
 final class _SUISwipeHost: _PassthroughViewBase, UIGestureRecognizerDelegate {
     var leading: [_SwipeAction] = [], trailing: [_SwipeAction] = []
     var fullLeading = true, fullTrailing = true
+    var rtl = false                            // the trailing actions are on the left
+    /// the open side (`side` < 0: the right) is the trailing one
+    private var opensTrailing: Bool { (side < 0) != rtl }
     weak var container: _SwipeContainerBox?
     private let actionsView = UIView()
     private var offset: CGFloat = 0, start: CGFloat = 0, side = 0
+    private var widths: [CGFloat] = []
     private var pan: UIPanGestureRecognizer?
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -757,21 +766,22 @@ final class _SUISwipeHost: _PassthroughViewBase, UIGestureRecognizerDelegate {
         return super.hitTest(point, with: event) ?? self                  // the whole view takes the drag
     }
     var content: [UIView] { subviews.filter { $0 !== actionsView } }
-    var actions: [_SwipeAction] { side < 0 ? trailing : leading }
+    var actions: [_SwipeAction] { opensTrailing ? trailing : leading }
     func setOffset(_ x: CGFloat) {
         offset = x
         for v in content { v.transform = CGAffineTransform(translationX: x, y: 0) }
         let w = abs(x)
         actionsView.frame = side < 0 ? CGRect(x: bounds.width - w, y: 0, width: w, height: bounds.height) : CGRect(x: 0, y: 0, width: w, height: bounds.height)
         var bx: CGFloat = 0
-        let widths = actionsView.subviews.map { $0.bounds.width }, total = max(1, widths.reduce(0, +))
+        let total = max(1, actionsWidth)
         for (i, b) in actionsView.subviews.enumerated() {          // the buttons share the revealed width
             let bw = widths[i] / total * w
-            b.frame = CGRect(x: bx, y: 0, width: bw, height: bounds.height); bx += bw
+            b.frame = CGRect(x: bx, y: 0, width: bw, height: bounds.height)._mirrored(rtl, in: w); bx += bw
             b.subviews.first?.frame = b.bounds
         }
     }
     func buildActions() {
+        widths.removeAll(keepingCapacity: true)
         for s in actionsView.subviews { s.removeFromSuperview() }
         for a in actions {
             let b = _SUIControl(frame: .zero)
@@ -779,14 +789,14 @@ final class _SUISwipeHost: _PassthroughViewBase, UIGestureRecognizerDelegate {
             b.accessibilityIdentifier = "swipe-\(a.title)"
             let l = UILabel(); l.text = a.title; l.textColor = .white; l.font = .systemFont(ofSize: 15, weight: .medium); l.textAlignment = .center
             b.addSubview(l)
-            b.bounds.size.width = max(74, ceil(l.sizeThatFits(CGSize(width: 300, height: 40)).width) + 24)
+            widths.append(max(74, ceil(l.sizeThatFits(CGSize(width: 300, height: 40)).width) + 24))
             let action = a.action
             b.action = { [weak self] in self?.close(); action() }
             actionsView.addSubview(b)
         }
         if actionsView.superview !== self { addSubview(actionsView) } else { bringSubviewToFront(actionsView) }
     }
-    var actionsWidth: CGFloat { actionsView.subviews.reduce(0) { $0 + $1.bounds.width } }
+    var actionsWidth: CGFloat { widths.reduce(0, +) }
     @objc func panned(_ g: UIPanGestureRecognizer) {
         let dx = g.translation(in: self).x
         switch g.state {
@@ -796,12 +806,16 @@ final class _SUISwipeHost: _PassthroughViewBase, UIGestureRecognizerDelegate {
             if let c = container, c.open !== self { c.open?.close() }
         case .changed:
             var x = start + dx
-            if side < 0 { x = trailing.isEmpty ? 0 : min(0, x) } else { x = leading.isEmpty ? 0 : max(0, x) }
+            x = actions.isEmpty ? 0 : side < 0 ? min(0, x) : max(0, x)
             UIView.performWithoutAnimation { setOffset(x) }
         case .ended, .cancelled:
-            let w = actionsWidth, full = side < 0 ? fullTrailing : fullLeading
-            if full, let first = (side < 0 ? trailing.first : leading.first), abs(offset) > bounds.width * 0.6 { close(); first.action() }
-            else if abs(offset) > w / 2 { UIView.animate(withDuration: 0.25) { self.setOffset(CGFloat(self.side) * w) }; container?.open = self }
+            // a cancelled drag never acts: the view goes back to how the drag found it
+            let ended = g.state == .ended, w = actionsWidth, full = opensTrailing ? fullTrailing : fullLeading
+            // An already open view may expose more than the full-swipe threshold.
+            // Count only the new gesture towards an action, even when it starts on a button.
+            let travel = dx * CGFloat(side)
+            if ended, full, let first = actions.first, travel > bounds.width * 0.6 { close(); first.action() }
+            else if w > 0, ended ? start * CGFloat(side) + travel > w / 2 : start != 0 { UIView.animate(withDuration: 0.25) { self.setOffset(CGFloat(self.side) * w) }; container?.open = self }
             else { close() }
         default: break
         }

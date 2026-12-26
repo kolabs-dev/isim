@@ -155,40 +155,68 @@ FIXED(cyanColor, [UIColor colorWithRed:0 green:1 blue:1 alpha:1]) FIXED(yellowCo
 FIXED(magentaColor, [UIColor colorWithRed:1 green:0 blue:1 alpha:1]) FIXED(orangeColor, [UIColor colorWithRed:1 green:0.5 blue:0 alpha:1])
 FIXED(purpleColor, [UIColor colorWithRed:0.5 green:0 blue:0.5 alpha:1]) FIXED(brownColor, [UIColor colorWithRed:0.6 green:0.4 blue:0.2 alpha:1])
 FIXED(clearColor, [UIColor colorWithWhite:0 alpha:0])
-/* system palette (light / dark), per Apple's Human Interface Guidelines color values */
-FIXED(systemRedColor, dyn4(rgb255(255, 59, 48, 1), rgb255(255, 69, 58, 1), rgb255(215, 0, 21, 1), rgb255(255, 105, 97, 1)))
-FIXED(systemGreenColor, dyn4(rgb255(52, 199, 89, 1), rgb255(48, 209, 88, 1), rgb255(36, 138, 61, 1), rgb255(48, 219, 91, 1)))
-FIXED(systemBlueColor, dyn4(rgb255(0, 122, 255, 1), rgb255(10, 132, 255, 1), rgb255(0, 64, 221, 1), rgb255(64, 156, 255, 1)))
-FIXED(systemOrangeColor, dyn4(rgb255(255, 149, 0, 1), rgb255(255, 159, 10, 1), rgb255(201, 52, 0, 1), rgb255(255, 179, 64, 1)))
-FIXED(systemYellowColor, dyn4(rgb255(255, 204, 0, 1), rgb255(255, 214, 10, 1), rgb255(178, 80, 0, 1), rgb255(255, 212, 38, 1)))
-FIXED(systemPinkColor, dyn4(rgb255(255, 45, 85, 1), rgb255(255, 55, 95, 1), rgb255(211, 15, 69, 1), rgb255(255, 100, 130, 1)))
-FIXED(systemPurpleColor, dyn4(rgb255(175, 82, 222, 1), rgb255(191, 90, 242, 1), rgb255(137, 68, 171, 1), rgb255(218, 143, 255, 1)))
-FIXED(systemTealColor, dyn4(rgb255(48, 176, 199, 1), rgb255(64, 200, 224, 1), rgb255(0, 130, 153, 1), rgb255(93, 230, 255, 1)))
-FIXED(systemIndigoColor, dyn4(rgb255(88, 86, 214, 1), rgb255(94, 92, 230, 1), rgb255(54, 52, 163, 1), rgb255(125, 122, 255, 1)))
-FIXED(systemMintColor, dyn4(rgb255(0, 199, 190, 1), rgb255(99, 230, 226, 1), rgb255(12, 129, 123, 1), rgb255(102, 212, 207, 1)))
-FIXED(systemCyanColor, dyn4(rgb255(50, 173, 230, 1), rgb255(100, 210, 255, 1), rgb255(0, 113, 164, 1), rgb255(112, 215, 255, 1)))
-FIXED(systemBrownColor, dyn4(rgb255(162, 132, 94, 1), rgb255(172, 142, 104, 1), rgb255(127, 101, 69, 1), rgb255(181, 148, 105, 1)))
+/* system palette (light, dark, and both with increased contrast), per Apple's Human Interface Guidelines color values:
+   iOS 26 and later, else iOS 18 */
+FIXED(systemRedColor, isim_ui_glass()
+    ? dyn4(rgb255(255, 56, 60, 1), rgb255(255, 66, 69, 1), rgb255(233, 21, 45, 1), rgb255(255, 97, 101, 1))
+    : dyn4(rgb255(255, 59, 48, 1), rgb255(255, 69, 58, 1), rgb255(215, 0, 21, 1), rgb255(255, 105, 97, 1)))
+FIXED(systemGreenColor, isim_ui_glass()
+    ? dyn4(rgb255(52, 199, 89, 1), rgb255(48, 209, 88, 1), rgb255(0, 137, 50, 1), rgb255(74, 217, 104, 1))
+    : dyn4(rgb255(52, 199, 89, 1), rgb255(48, 209, 88, 1), rgb255(36, 138, 61, 1), rgb255(48, 219, 91, 1)))
+FIXED(systemBlueColor, isim_ui_glass()
+    ? dyn4(rgb255(0, 136, 255, 1), rgb255(0, 145, 255, 1), rgb255(30, 110, 244, 1), rgb255(92, 184, 255, 1))
+    : dyn4(rgb255(0, 122, 255, 1), rgb255(10, 132, 255, 1), rgb255(0, 64, 221, 1), rgb255(64, 156, 255, 1)))
+FIXED(systemOrangeColor, isim_ui_glass()
+    ? dyn4(rgb255(255, 141, 40, 1), rgb255(255, 146, 48, 1), rgb255(197, 83, 0, 1), rgb255(255, 160, 86, 1))
+    : dyn4(rgb255(255, 149, 0, 1), rgb255(255, 159, 10, 1), rgb255(201, 52, 0, 1), rgb255(255, 179, 64, 1)))
+FIXED(systemYellowColor, isim_ui_glass()
+    ? dyn4(rgb255(255, 204, 0, 1), rgb255(255, 214, 0, 1), rgb255(161, 106, 0, 1), rgb255(254, 223, 67, 1))
+    : dyn4(rgb255(255, 204, 0, 1), rgb255(255, 214, 10, 1), rgb255(178, 80, 0, 1), rgb255(255, 212, 38, 1)))
+FIXED(systemPinkColor, isim_ui_glass()
+    ? dyn4(rgb255(255, 45, 85, 1), rgb255(255, 55, 95, 1), rgb255(231, 18, 77, 1), rgb255(255, 138, 196, 1))
+    : dyn4(rgb255(255, 45, 85, 1), rgb255(255, 55, 95, 1), rgb255(211, 15, 69, 1), rgb255(255, 100, 130, 1)))
+FIXED(systemPurpleColor, isim_ui_glass()
+    ? dyn4(rgb255(203, 48, 224, 1), rgb255(219, 52, 242, 1), rgb255(176, 47, 194, 1), rgb255(234, 141, 255, 1))
+    : dyn4(rgb255(175, 82, 222, 1), rgb255(191, 90, 242, 1), rgb255(137, 68, 171, 1), rgb255(218, 143, 255, 1)))
+FIXED(systemTealColor, isim_ui_glass()
+    ? dyn4(rgb255(0, 195, 208, 1), rgb255(0, 210, 224, 1), rgb255(0, 129, 152, 1), rgb255(59, 221, 236, 1))
+    : dyn4(rgb255(48, 176, 199, 1), rgb255(64, 200, 224, 1), rgb255(0, 130, 153, 1), rgb255(93, 230, 255, 1)))
+FIXED(systemIndigoColor, isim_ui_glass()
+    ? dyn4(rgb255(97, 85, 245, 1), rgb255(109, 124, 255, 1), rgb255(86, 74, 222, 1), rgb255(167, 170, 255, 1))
+    : dyn4(rgb255(88, 86, 214, 1), rgb255(94, 92, 230, 1), rgb255(54, 52, 163, 1), rgb255(125, 122, 255, 1)))
+FIXED(systemMintColor, isim_ui_glass()
+    ? dyn4(rgb255(0, 200, 179, 1), rgb255(0, 218, 195, 1), rgb255(0, 133, 117, 1), rgb255(84, 223, 203, 1))
+    : dyn4(rgb255(0, 199, 190, 1), rgb255(99, 230, 226, 1), rgb255(12, 129, 123, 1), rgb255(102, 212, 207, 1)))
+FIXED(systemCyanColor, isim_ui_glass()
+    ? dyn4(rgb255(0, 192, 232, 1), rgb255(60, 211, 254, 1), rgb255(0, 126, 174, 1), rgb255(109, 217, 255, 1))
+    : dyn4(rgb255(50, 173, 230, 1), rgb255(100, 210, 255, 1), rgb255(0, 113, 164, 1), rgb255(112, 215, 255, 1)))
+FIXED(systemBrownColor, isim_ui_glass()
+    ? dyn4(rgb255(172, 127, 94, 1), rgb255(183, 138, 102, 1), rgb255(149, 109, 81, 1), rgb255(219, 166, 121, 1))
+    : dyn4(rgb255(162, 132, 94, 1), rgb255(172, 142, 104, 1), rgb255(127, 101, 69, 1), rgb255(181, 148, 105, 1)))
 FIXED(systemGrayColor, dyn4(rgb255(142, 142, 147, 1), rgb255(142, 142, 147, 1), rgb255(108, 108, 112, 1), rgb255(174, 174, 178, 1)))
-FIXED(systemGray2Color, dyn(rgb255(174, 174, 178, 1), rgb255(99, 99, 102, 1)))
-FIXED(systemGray3Color, dyn(rgb255(199, 199, 204, 1), rgb255(72, 72, 74, 1)))
-FIXED(systemGray4Color, dyn(rgb255(209, 209, 214, 1), rgb255(58, 58, 60, 1)))
-FIXED(systemGray5Color, dyn(rgb255(229, 229, 234, 1), rgb255(44, 44, 46, 1)))
-FIXED(systemGray6Color, dyn(rgb255(242, 242, 247, 1), rgb255(28, 28, 30, 1)))
+FIXED(systemGray2Color, dyn4(rgb255(174, 174, 178, 1), rgb255(99, 99, 102, 1), rgb255(142, 142, 147, 1), rgb255(124, 124, 128, 1)))
+FIXED(systemGray3Color, dyn4(rgb255(199, 199, 204, 1), rgb255(72, 72, 74, 1), rgb255(174, 174, 178, 1), rgb255(84, 84, 86, 1)))
+FIXED(systemGray4Color, dyn4(rgb255(209, 209, 214, 1), rgb255(58, 58, 60, 1), rgb255(188, 188, 192, 1), rgb255(68, 68, 70, 1)))
+FIXED(systemGray5Color, dyn4(rgb255(229, 229, 234, 1), rgb255(44, 44, 46, 1), rgb255(216, 216, 220, 1), rgb255(54, 54, 56, 1)))
+FIXED(systemGray6Color, dyn4(rgb255(242, 242, 247, 1), rgb255(28, 28, 30, 1), rgb255(235, 235, 240, 1), rgb255(36, 36, 38, 1)))
 + (UIColor *)tintColor { extern UIColor *isim_ui_accent_color(void); return isim_ui_accent_color() ?: [self systemBlueColor]; }
 FIXED(labelColor, dyn(rgb255(0, 0, 0, 1), rgb255(255, 255, 255, 1)))
-FIXED(secondaryLabelColor, dyn(rgb255(60, 60, 67, 0.6), rgb255(235, 235, 245, 0.6)))
-FIXED(tertiaryLabelColor, dyn(rgb255(60, 60, 67, 0.3), rgb255(235, 235, 245, 0.3)))
-FIXED(quaternaryLabelColor, dyn(rgb255(60, 60, 67, 0.18), rgb255(235, 235, 245, 0.16)))
+FIXED(secondaryLabelColor, dyn4(rgb255(60, 60, 67, 0.6), rgb255(235, 235, 245, 0.6), rgb255(60, 60, 67, 0.8), rgb255(235, 235, 245, 0.7)))
+FIXED(tertiaryLabelColor, dyn4(rgb255(60, 60, 67, 0.3), rgb255(235, 235, 245, 0.3), rgb255(60, 60, 67, 0.7), rgb255(235, 235, 245, 0.55)))
+FIXED(quaternaryLabelColor, dyn4(rgb255(60, 60, 67, 45 / 255.), rgb255(235, 235, 245, 40 / 255.), rgb255(60, 60, 67, 0.55), rgb255(235, 235, 245, 0.4)))
 + (UIColor *)linkColor { return [self systemBlueColor]; }
-FIXED(placeholderTextColor, dyn(rgb255(60, 60, 67, 0.3), rgb255(235, 235, 245, 0.3)))
-FIXED(separatorColor, dyn(rgb255(60, 60, 67, 0.29), rgb255(84, 84, 88, 0.6)))
-FIXED(opaqueSeparatorColor, dyn(rgb255(198, 198, 200, 1), rgb255(56, 56, 58, 1)))
++ (UIColor *)placeholderTextColor { return [self tertiaryLabelColor]; }
+FIXED(separatorColor, isim_ui_glass() ? dyn(rgb255(60, 60, 67, 0.12), rgb255(84, 84, 88, 0.5)) : dyn(rgb255(60, 60, 67, 0.29), rgb255(84, 84, 88, 0.6)))
+FIXED(opaqueSeparatorColor, isim_ui_glass() ? dyn(rgb255(231, 231, 232, 1), rgb255(42, 42, 44, 1)) : dyn(rgb255(198, 198, 200, 1), rgb255(56, 56, 58, 1)))
 FIXED(systemBackgroundColor, dyn(rgb255(255, 255, 255, 1), rgb255(0, 0, 0, 1)))
-FIXED(secondarySystemBackgroundColor, dyn(rgb255(242, 242, 247, 1), rgb255(28, 28, 30, 1)))
-FIXED(tertiarySystemBackgroundColor, dyn(rgb255(255, 255, 255, 1), rgb255(44, 44, 46, 1)))
-FIXED(systemGroupedBackgroundColor, dyn(rgb255(242, 242, 247, 1), rgb255(0, 0, 0, 1)))
-FIXED(secondarySystemGroupedBackgroundColor, dyn(rgb255(255, 255, 255, 1), rgb255(28, 28, 30, 1)))
-FIXED(tertiarySystemGroupedBackgroundColor, dyn(rgb255(242, 242, 247, 1), rgb255(44, 44, 46, 1)))
++ (UIColor *)secondarySystemBackgroundColor { return [self systemGray6Color]; }
+FIXED(tertiarySystemBackgroundColor, dyn([self whiteColor], [self systemGray5Color]))
+FIXED(systemGroupedBackgroundColor, dyn([self systemGray6Color], [self blackColor]))
+FIXED(secondarySystemGroupedBackgroundColor, [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+    if (t.userInterfaceStyle != UIUserInterfaceStyleDark) return UIColor.whiteColor;
+    return t.userInterfaceLevel == UIUserInterfaceLevelElevated ? [self systemGray5Color] : [self systemGray6Color];
+}])
+FIXED(tertiarySystemGroupedBackgroundColor, dyn([self systemGray6Color], [self systemGray5Color]))
 FIXED(systemFillColor, dyn(rgb255(120, 120, 128, 0.2), rgb255(120, 120, 128, 0.36)))
 FIXED(secondarySystemFillColor, dyn(rgb255(120, 120, 128, 0.16), rgb255(120, 120, 128, 0.32)))
 FIXED(tertiarySystemFillColor, dyn(rgb255(118, 118, 128, 0.12), rgb255(118, 118, 128, 0.24)))
@@ -284,7 +312,7 @@ void isim_ui_register_app_fonts(void) {
     });
 }
 
-@implementation UIFont { CGFloat _size, _weight; BOOL _mono, _italic, _tabular; NSString *_name, *_family, *_design; }
+@implementation UIFont { CGFloat _size, _weight; BOOL _mono, _italic, _tabular; CGFloat _extraLeading, _leadingChange; NSString *_name, *_family, *_design; }
 + (UIFont *)_size:(CGFloat)s weight:(CGFloat)w mono:(BOOL)m name:(NSString *)n {
     UIFont *f = [UIFont new]; f->_size = s; f->_weight = w; f->_mono = m; f->_name = n; return f;
 }
@@ -402,13 +430,9 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
     return [s.array sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
 }
 + (UIFont *)preferredFontForTextStyle:(UIFontTextStyle)style {
-    NSDictionary *sizes = @{ UIFontTextStyleLargeTitle: @34, UIFontTextStyleTitle1: @28, UIFontTextStyleTitle2: @22, UIFontTextStyleTitle3: @20,
-                             UIFontTextStyleHeadline: @17, UIFontTextStyleBody: @17, UIFontTextStyleCallout: @16, UIFontTextStyleSubheadline: @15,
-                             UIFontTextStyleFootnote: @13, UIFontTextStyleCaption1: @12, UIFontTextStyleCaption2: @11,
-                             UIFontTextStyleExtraLargeTitle: @48, UIFontTextStyleExtraLargeTitle2: @40 };
-    extern CGFloat isim_ui_content_size_multiplier(void);    /* Dynamic Type (UIAccessibilityRuntime.m) */
+    extern CGFloat isim_ui_text_style_size(NSString *style, NSString *category);    /* Dynamic Type (UIAccessibilityRuntime.m) */
     extern void isim_ui_font_set_text_style(UIFont *f, NSString *style);
-    CGFloat s = round(([sizes[style] doubleValue] ?: 17) * isim_ui_content_size_multiplier());
+    CGFloat s = isim_ui_text_style_size(style, nil);
     BOOL xl = [style isEqualToString:UIFontTextStyleExtraLargeTitle] || [style isEqualToString:UIFontTextStyleExtraLargeTitle2];
     UIFont *f = [self systemFontOfSize:s weight:xl ? UIFontWeightBold : [style isEqualToString:UIFontTextStyleHeadline] ? UIFontWeightSemibold : UIFontWeightRegular];
     isim_ui_font_set_text_style(f, style);
@@ -421,7 +445,7 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
 - (UIFont *)fontWithSize:(CGFloat)s { UIFont *f = [self _isim_copy]; f->_size = s; return f; }
 - (UIFont *)_isim_copy {
     UIFont *f = [UIFont _size:_size weight:_weight mono:_mono name:_name];
-    f->_family = _family; f->_italic = _italic; f->_tabular = _tabular; f->_design = _design;
+    f->_family = _family; f->_italic = _italic; f->_tabular = _tabular; f->_design = _design; f->_extraLeading = _extraLeading; f->_leadingChange = _leadingChange;
     return f;
 }
 /* a variant of this font (UIFontDescriptor): weight, italic, monospaced, tabular digits, design */
@@ -446,51 +470,105 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
    Named, not the "serif" alias: fontconfig binds aliases weakly, so the system font after it would win */
 - (NSString *)_isim_family {
     if (_family) return _family;
-    return [_design isEqualToString:@"NSCTFontUIFontDesignSerif"] ? @"New York,Noto Serif,DejaVu Serif,Liberation Serif,Tinos,Times New Roman,serif" : nil;
+    return [_design isEqualToString:@"NSCTFontUIFontDesignSerif"] ? @"New York,Liberation Serif,Tinos,Times New Roman,Noto Serif,DejaVu Serif,serif" : nil;
 }
 - (NSString *)fontName { return _name; }
 - (CGFloat)pointSize { return _size; }
-- (CGFloat)ascender { return _size * 0.952; }
-- (CGFloat)descender { return -_size * 0.241; }
-- (CGFloat)capHeight { return _size * 0.705; }
-- (CGFloat)xHeight { return _size * 0.528; }
-- (CGFloat)lineHeight { return ceil(_size * 1.193 * 2) / 2; }
-- (CGFloat)leading { return 0; }
+/* the system font's metrics as iOS 26 reports them (units of 1/2048 em) */
+- (CGFloat)ascender { return isim_ui_glass() ? _size * 1950 / 2048 : _size * 0.952; }
+- (CGFloat)descender { return isim_ui_glass() ? -_size * 494 / 2048 : -_size * 0.241; }
+- (CGFloat)capHeight { return isim_ui_glass() ? _size * 1443 / 2048 : _size * 0.705; }
+- (CGFloat)xHeight { return isim_ui_glass() ? _size * 1078 / 2048 : _size * 0.528; }
+- (CGFloat)lineHeight { return isim_ui_glass() ? _size * 2444 / 2048 : ceil(_size * 1.193 * 2) / 2; }
+- (UIFont *)_isim_fontWithExtraLeading:(CGFloat)leading {
+    extern NSString *isim_ui_font_text_style(UIFont *f); extern void isim_ui_font_set_text_style(UIFont *f, NSString *style);
+    UIFont *f = [self _isim_copy];
+    NSString *style = isim_ui_font_text_style(self); if (style) isim_ui_font_set_text_style(f, style);
+    f->_extraLeading = leading;
+    return f;
+}
+/* the tight and loose leading traits: 2 pt less or more between the lines of a text style */
+- (UIFont *)_isim_fontWithLeadingChange:(CGFloat)change {
+    UIFont *f = [self _isim_fontWithExtraLeading:_extraLeading];
+    f->_leadingChange = change;
+    return f;
+}
+- (CGFloat)_isim_leadingChange { return _leadingChange; }
+- (CGFloat)_isim_advanceOfText:(NSString *)text { return isim_ui_text_end_point(text, self, 0).x; }
+- (CGFloat)leading {
+    extern NSString *isim_ui_font_text_style(UIFont *f);
+    extern CGFloat isim_ui_text_style_leading(NSString *style, CGFloat size, CGFloat line_height);
+    CGFloat style = _family || _mono ? 0 : isim_ui_text_style_leading(isim_ui_font_text_style(self), _size, self.lineHeight);
+    /* below zero at large sizes, where a text style's lines are closer together than the font's line height */
+    if (style) style += _leadingChange;
+    return _extraLeading > 0 ? fmax(_extraLeading, style) : style;
+}
 - (CGFloat)_isim_weight { return _weight; }
 - (BOOL)_isim_mono { return _mono; }
-- (int)_isim_style { return (_mono ? 1 : 0) | (_italic ? 2 : 0) | (_tabular ? 4 : 0); }
+- (int)_isim_style { return (_mono ? 1 : 0) | (_italic ? 2 : 0) | (_tabular ? 4 : 0) | (self._isim_rounded ? 32 : 0); }
+- (BOOL)_isim_rounded { return !_family && [_design isEqualToString:@"NSCTFontUIFontDesignRounded"]; }
 - (BOOL)_isim_italic { return _italic; }
 - (BOOL)_isim_tabular { return _tabular; }
 - (NSString *)_isim_design { return _design; }
 - (id)copyWithZone:(NSZone *)z { return self; }
-- (BOOL)isEqual:(UIFont *)o { return [o isKindOfClass:[UIFont class]] && o->_size == _size && o->_weight == _weight && o->_mono == _mono && o->_italic == _italic && o->_tabular == _tabular && (o->_family == _family || [o->_family isEqualToString:_family]); }
+- (BOOL)isEqual:(UIFont *)o { return [o isKindOfClass:[UIFont class]] && o->_size == _size && o->_weight == _weight && o->_mono == _mono && o->_italic == _italic && o->_tabular == _tabular && o->_extraLeading == _extraLeading && o->_leadingChange == _leadingChange && (o->_design == _design || [o->_design isEqualToString:_design]) && (o->_family == _family || [o->_family isEqualToString:_family]); }
 - (NSUInteger)hash { return (NSUInteger)(_size * 100) ^ (NSUInteger)(_weight * 1000); }
 - (NSString *)description { return [NSString stringWithFormat:@"<UICTFont: %p> font-family: \"%@\"; font-weight: %g; font-size: %.2fpt", self, self.familyName, _weight, _size]; }
 @end
 
 /* ================= text helpers ================= */
-CGSize isim_ui_measure(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines) {
+/* Private style bits shared with the host runtime. Keep legacy text
+   metrics for older systems and apps requesting design compatibility. */
+enum { OpticalSizing = 16 };
+static int text_style(UIFont *font) {
+    /* a text style's extra leading, which can be negative, goes above the flags, in 1/64 pt */
+    CGFloat leading = font.leading;
+    int units = isfinite(leading) ? (int)lround(fmin(65535, fmax(-65535, leading)) * 64) : 0;
+    return font._isim_style | (isim_ui_glass() ? OpticalSizing : 0) | units * 512;
+}
+static CGSize text_size(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines, int flags) {
     if (!text.length) return CGSizeZero;
     if (!font) font = [UIFont systemFontOfSize:17];
     double w, h;
-    isim_text_measure_f(text.UTF8String, font._isim_family.UTF8String, font.pointSize, font._isim_weight, font._isim_style, maxWidth, (int)lines, &w, &h);
+    isim_text_measure_f(text.UTF8String, font._isim_family.UTF8String, font.pointSize, font._isim_weight, text_style(font) | flags, maxWidth, (int)lines, &w, &h);
     return CGSizeMake(w, h);
+}
+CGSize isim_ui_measure(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines) {
+    return text_size(text, font, maxWidth, lines, 0);
+}
+CGFloat isim_ui_centered(CGFloat space, CGFloat length) {
+    CGFloat px = isim_ui_device()->scale;
+    return floor((space - length) / 2 * px + .5 + 1e-6) / px;
+}
+CGSize isim_ui_measure_label(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines, IsimLabelStyle style) {
+    return text_size(text, font, maxWidth, lines, style);
 }
 CGPoint isim_ui_text_end_point(NSString *text, UIFont *font, CGFloat maxWidth) {
     if (!font) font = [UIFont systemFontOfSize:17];
     double x = 0, y = 0;
-    if (text.length) isim_text_end_point_f(text.UTF8String, font._isim_family.UTF8String, font.pointSize, font._isim_weight, font._isim_style, maxWidth, &x, &y);
+    if (text.length) isim_text_end_point_f(text.UTF8String, font._isim_family.UTF8String, font.pointSize, font._isim_weight, text_style(font), maxWidth, &x, &y);
     return CGPointMake(x, y);
 }
-void isim_ui_draw_text(NSString *text, UIFont *font, UIColor *color, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha) {
+static void draw_text(NSString *text, UIFont *font, UIColor *color, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha, int flags) {
     if (!text.length) return;
     if (!font) font = [UIFont systemFontOfSize:17];
     double c[4]; isim_ui_rgba(color ?: UIColor.labelColor, c); c[3] *= alpha;
-    CGSize sz = isim_ui_measure(text, font, lines == 1 ? 0 : r.size.width, lines);
-    double y = r.origin.y + (r.size.height - MIN(sz.height, r.size.height)) / 2;
     if (align == NSTextAlignmentNatural) align = isim_ui_drawing_rtl ? NSTextAlignmentRight : NSTextAlignmentLeft;   /* natural follows the layout direction */
     int a = align == NSTextAlignmentCenter ? 1 : align == NSTextAlignmentRight ? 2 : 0;
-    isim_text_draw_f(text.UTF8String, font._isim_family.UTF8String, r.origin.x, y, r.size.width, font.pointSize, font._isim_weight, font._isim_style, a, (int)(lines == 1 ? 1 : lines), c);
+    if (isim_ui_glass() && !font._isim_family) {
+        double box[] = {r.origin.x, r.origin.y, r.size.width, r.size.height};
+        isim_text_draw_box(text.UTF8String, box, font.pointSize, font._isim_weight, text_style(font) | flags, a, (int)lines, c);
+        return;
+    }
+    CGSize sz = text_size(text, font, lines == 1 ? 0 : r.size.width, lines, flags);
+    double y = r.origin.y + (r.size.height - MIN(sz.height, r.size.height)) / 2;
+    isim_text_draw_f(text.UTF8String, font._isim_family.UTF8String, r.origin.x, y, r.size.width, font.pointSize, font._isim_weight, text_style(font) | flags, a, (int)lines, c);
+}
+void isim_ui_draw_text(NSString *text, UIFont *font, UIColor *color, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha) {
+    draw_text(text, font, color, r, align, lines, alpha, 0);
+}
+void isim_ui_draw_label(NSString *text, UIFont *font, UIColor *color, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha, IsimLabelStyle style) {
+    draw_text(text, font, color, r, align, lines, alpha, style);
 }
 
 /* CALayer: CoreAnimation.m */
@@ -517,7 +595,40 @@ void UIRectClip(CGRect r) { CGContextClipToRect(isim_cg_current_context(), r); }
 - (void)dealloc { CGPathRelease(_path); free(_dash); }
 + (instancetype)bezierPath { return [self new]; }
 + (instancetype)bezierPathWithRect:(CGRect)r { UIBezierPath *p = [self new]; CGPathAddRect(p->_path, NULL, r); return p; }
-+ (instancetype)bezierPathWithRoundedRect:(CGRect)r cornerRadius:(CGFloat)cr { UIBezierPath *p = [self new]; CGPathAddRoundedRect(p->_path, NULL, r, cr, cr); return p; }
+/* Since iOS 7 the corners ease into their edges, from 1.528665 radii away, as far as each edge has the room (unlike
+   CGPathAddRoundedRect's arcs). The same curve as the renderer's corner_to. */
++ (instancetype)bezierPathWithRoundedRect:(CGRect)rect cornerRadius:(CGFloat)cr {
+    static const double round_[6][2] = { { 1, 0 }, { .873986, 0 }, { .748665, .023890 }, { .669934, .056031 }, { .631494, .070396 }, { .374777, .171965 } };
+    static const double eased[6][2] = { { 1.528665, 0 }, { 1.516034, 0 }, { .880241, 0 }, { .743689, .047456 }, { .631494, .074911 }, { .372824, .169059 } };
+    CGRect b = CGRectStandardize(rect);
+    double w = b.size.width, h = b.size.height, r = fmin(cr, fmin(w, h) / 2);
+    if (!(r > 0) || CGRectIsInfinite(b)) return [self bezierPathWithRect:rect];
+    UIBezierPath *p = [self new];
+    double half[2][6][2];                                      /* half a corner along a horizontal edge, and along a vertical one */
+    for (int v = 0; v < 2; v++) {
+        double ease = fmax(0, fmin(1, ((v ? h : w) / 2 / r - 1) / .528665));
+        for (int i = 0; i < 6; i++) for (int k = 0; k < 2; k++) half[v][i][k] = r * (round_[i][k] + (eased[i][k] - round_[i][k]) * ease);
+    }
+    double x0 = b.origin.x, y0 = b.origin.y, x1 = x0 + w, y1 = y0 + h;
+    const struct { double x, y, ux, uy, vx, vy; } corner[4] = {        /* entered along u, left along v */
+        { x1, y0, 1, 0, 0, 1 }, { x1, y1, 0, 1, -1, 0 }, { x0, y1, -1, 0, 0, -1 }, { x0, y0, 0, -1, 1, 0 } };
+    CGPathMoveToPoint(p->_path, NULL, x0 + half[0][0][0], y0);
+    for (int i = 0; i < 4; i++) {
+        double (*in)[2] = half[i & 1], (*out)[2] = half[!(i & 1)];
+#define IN(n) corner[i].x - in[n][0] * corner[i].ux + in[n][1] * corner[i].vx, corner[i].y - in[n][0] * corner[i].uy + in[n][1] * corner[i].vy
+#define OUT(n) corner[i].x - out[n][1] * corner[i].ux + out[n][0] * corner[i].vx, corner[i].y - out[n][1] * corner[i].uy + out[n][0] * corner[i].vy
+        CGPathAddLineToPoint(p->_path, NULL, IN(0));
+        CGPathAddCurveToPoint(p->_path, NULL, IN(1), IN(2), IN(3));
+        CGPathAddLineToPoint(p->_path, NULL, IN(4));
+        CGPathAddCurveToPoint(p->_path, NULL, IN(5), OUT(5), OUT(4));
+        CGPathAddLineToPoint(p->_path, NULL, OUT(3));
+        CGPathAddCurveToPoint(p->_path, NULL, OUT(2), OUT(1), OUT(0));
+#undef IN
+#undef OUT
+    }
+    CGPathCloseSubpath(p->_path);
+    return p;
+}
 + (instancetype)bezierPathWithRoundedRect:(CGRect)r byRoundingCorners:(UIRectCorner)corners cornerRadii:(CGSize)radii {
     UIBezierPath *p = [self new];
     r = CGRectStandardize(r);

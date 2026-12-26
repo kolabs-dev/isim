@@ -21,7 +21,8 @@ def test_keyboard(launch):
         app.tap_id(f"key-{k}")
     app.wait_log(r'preview field text = "1233"')                     # keys insert through the proxy
     typed = app.screenshot("typed")
-    assert rgb(typed, 1, 780) == (209, 212, 217), "keyboard background drawn"   # x=1: clear of the keys' shadows
+    # x=1: only the faint end of the keys' shadows (radius 3, which is the sigma of their blur) is there
+    assert all(0 <= b - v <= 6 for v, b in zip(rgb(typed, 1, 780), (209, 212, 217))), "keyboard background drawn"
     assert rgb(typed, 40, 790) == (255, 255, 255), "keys drawn white"
 
     app.send("holdid key-delete 0.75")

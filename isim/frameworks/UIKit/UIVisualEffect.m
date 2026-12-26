@@ -112,9 +112,38 @@ void isim_ui_material(NSInteger style, BOOL dark, double *radius, double tint[4]
     case UIBlurEffectStyleSystemThinMaterial: g = dark ? 0.12 : 0.97; a = dark ? 0.58 : 0.56; break;
     case UIBlurEffectStyleSystemThickMaterial: g = dark ? 0.10 : 0.96; a = dark ? 0.86 : 0.88; break;
     case UIBlurEffectStyleSystemChromeMaterial: g = dark ? 0.15 : 0.96; a = dark ? 0.78 : 0.78; break;
-    default: g = dark ? 0.13 : 0.98; a = dark ? 0.72 : 0.74; break;      /* systemMaterial */
+    default: g = dark ? 0.155 : 1; a = dark ? 0.72 : 0.755; break;      /* systemMaterial */
     }
     tint[0] = tint[1] = tint[2] = g; tint[3] = a;
+}
+
+/* The system materials from iOS 26: a Gaussian blur (points) of the toned backdrop. All of them keep a constant share
+   of the backdrop's colour differences and bend its luma along a cubic. Fitted to screenshots of flat, striped and
+   photographic backdrops on a phone, light then dark. */
+struct material { double sigma, tone[5], share, more[6]; };         /* share: of a second, wider blur with its own tone */
+static const struct material *system_material(NSInteger style, BOOL dark) {
+    static const struct material m[5][2] = {
+        { { 22, { .345, .551,  .115, -.059,  .014 } }, { 22, { .118, .555, -.090,   .189, -.080 } } },   /* ultra thin */
+        { { 30, { .554, .543,  .049, -.338,  .154 } }, { 30, { .118, .546, -.133,  -.196,  .155 } } },   /* thin */
+        { { 30, { .774, .377, -.280,  .351, -.259 } }, { 30, { .119, .381,  .086,  -.567,  .306 } } },   /* regular */
+        { { 45, { .914, .181, -.161,  .176, -.149 } }, { 45, { .123, .181, -.009,  -.214,  .067 } } },   /* thick */
+        { { 22, { .704, .271,  .187,  .240, -.427 } }, { 22, { .075, .493,  .379, -1.145,  .541 } } },   /* chrome */
+    };
+    /* A navigation bar over scrolled content: the content stays readable as shapes, in a wide glow of its colours. Light is fitted to
+       a phone; dark has no measurement and takes the chrome's tone. */
+    static const struct material bar[2] = {
+        { 4, { .615, .476, -.104, 0, 0 }, .5, { 30, .761, .774, -.534, 0, 0 } },
+        { 4, { .075, .493, .379, -1.145, .541 }, .5, { 30, .075, .493, .379, -1.145, .541 } },
+    };
+    if (style == IsimBarMaterial) return &bar[dark];
+    switch (style) {
+    case UIBlurEffectStyleSystemUltraThinMaterial: case UIBlurEffectStyleSystemUltraThinMaterialLight: case UIBlurEffectStyleSystemUltraThinMaterialDark: return &m[0][dark];
+    case UIBlurEffectStyleSystemThinMaterial: case UIBlurEffectStyleSystemThinMaterialLight: case UIBlurEffectStyleSystemThinMaterialDark: return &m[1][dark];
+    case UIBlurEffectStyleRegular: case UIBlurEffectStyleSystemMaterial: case UIBlurEffectStyleSystemMaterialLight: case UIBlurEffectStyleSystemMaterialDark: return &m[2][dark];
+    case UIBlurEffectStyleProminent: case UIBlurEffectStyleSystemThickMaterial: case UIBlurEffectStyleSystemThickMaterialLight: case UIBlurEffectStyleSystemThickMaterialDark: return &m[3][dark];
+    case UIBlurEffectStyleSystemChromeMaterial: case UIBlurEffectStyleSystemChromeMaterialLight: case UIBlurEffectStyleSystemChromeMaterialDark: return &m[4][dark];
+    default: return NULL;
+    }
 }
 
 @interface __IsimEffectContentView : UIView
@@ -215,14 +244,16 @@ static void collect_glass(UIView *v, UIVisualEffectView *container, NSMutableArr
     if (k) isim_gfx_glass_shapes((int)k, shapes, tints, pressed, ((UIGlassContainerEffect *)_effect).spacing, flags);
     free(shapes); free(tints); free(pressed);
 }
+- (BOOL)_isim_contentCastsShadow { return [_effect isKindOfClass:[UIGlassEffect class]]; }
 - (void)_isim_drawContent {
     if ([_effect isKindOfClass:[UIGlassContainerEffect class]]) { [self _isim_drawGlassContainer]; return; }
     if ([_effect isKindOfClass:[UIGlassEffect class]]) {
         if ([self _isim_glassContainer]) return;                  /* drawn, merged, by its container */
         UIGlassEffect *g = (UIGlassEffect *)_effect; CGSize s = self.bounds.size;
         CGRect r = self.clipsToBounds ? CGRectMake(0, 0, s.width, s.height) : pressed_rect(CGRectMake(0, 0, s.width, s.height), _isim_pressed);
+        BOOL clear = g._isim_style == UIGlassEffectStyleClear;
         isim_ui_draw_glass(r, [self _isim_uniformRadius], g.tintColor,
-                           (g._isim_style == UIGlassEffectStyleClear ? 2 : 0) | (_isim_pressed ? 8 : 0) | (self.clipsToBounds ? 4 : 0));
+                           (clear ? 2 : 0) | (_isim_pressed ? 8 : 0));
         return;
     }
     if ([_effect isKindOfClass:[UIColorEffect class]]) {          /* a solid colour */
@@ -233,8 +264,29 @@ static void collect_glass(UIView *v, UIVisualEffectView *container, NSMutableArr
     }
     if (![_effect isKindOfClass:[UIBlurEffect class]]) return;
     double radius, tint[4];
-    isim_ui_material(((UIBlurEffect *)_effect)._isim_style, isim_ui_style() == UIUserInterfaceStyleDark, &radius, tint);
+    NSInteger style = ((UIBlurEffect *)_effect)._isim_style;
+    isim_ui_material(style, isim_ui_style() == UIUserInterfaceStyleDark, &radius, tint);
     CGSize s = self.bounds.size; double corner = self.layer.cornerRadius;
+    BOOL dark = tint[0] < .5;   /* includes explicit light and dark variants */
+    const struct material *m = isim_ui_glass() ? system_material(style, dark) : NULL;
+    if (m) {
+        double tone[5], more[6];
+        memcpy(tone, m->tone, sizeof tone); memcpy(more, m->more, sizeof more);
+        if (UIAccessibilityIsReduceTransparencyEnabled()) {
+            double base = dark ? .20 : 1, fill[] = {base, base, base, 1};
+            isim_gfx_fill_rounded(0, 0, s.width, s.height, corner, fill);
+            return;
+        }
+        if (UIAccessibilityIsDarkerSystemColorsEnabled()) {
+            for (int k = 0; k < 2; k++) {
+                double pass = 0, *of = k ? more + 1 : tone;
+                for (int i = 1; i < 5; i++) { pass += .4 * of[i]; of[i] *= .6; }
+                if (!dark) of[0] += pass;      /* white stays white; in dark black stays black */
+            }
+        }
+        if (isim_gfx_backdrop_tones(0, 0, s.width, s.height, corner, m->sigma, tone, m->share, more)) return;
+        /* without a backdrop to read, such as on a PDF page: the plain tint */
+    }
     isim_gfx_backdrop_blur(0, 0, s.width, s.height, corner, radius);
     isim_gfx_fill_rounded(0, 0, s.width, s.height, corner, tint);
 }

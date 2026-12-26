@@ -1,6 +1,7 @@
 """The HelloSwiftUI sample on isim's SwiftUI: state, onChange, task, Form layout, text input with @FocusState, toolbar
 items, NavigationLink push/pop. Port of tests/ui/swiftui.sh."""
 import pytest
+from isimtest import ios_major
 
 
 @pytest.mark.os_matrix
@@ -19,7 +20,8 @@ def test_swiftui(launch, ios):
     tree = app.wait_view(r'text="Ada" \(editing\)')                 # TextField + system keyboard
     assert "text=Loaded by .task" in tree, ".task updates the view"
     assert "text=2" in tree, "LabeledContent shows the count"
-    assert "text=COUNTER" in tree, "section headers uppercased"
+    heading = "Counter" if ios_major(ios) >= 26 else "COUNTER"
+    assert f"text={heading}" in tree, "grouped section header casing"
     assert "text=Hello, Ada!" in tree, "footer follows the binding"
     assert "id=done" in tree, "toolbar Done"
     assert app.has(r"editing true"), "@FocusState"

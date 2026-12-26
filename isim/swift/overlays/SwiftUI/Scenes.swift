@@ -215,10 +215,20 @@ final class _WindowValueBox { var data: Data?; var changed: (() -> Void)?; init(
     /// iOS, where App.body is re-evaluated when what it reads changes.
     static var recollect: (() -> [(id: String?, make: () -> AnyView)])?
     static var collectedState: ScenePhase?
+    /// the App's own state changed since App.body was last read (_SUIAppState)
+    static var appStateStale = false
+    static func appStateChanged() {
+        appStateStale = true
+        for scene in UIApplication.shared.connectedScenes {
+            let host = (scene.delegate as? _SUISceneDelegate)?.window?.rootViewController as? _SUIHostingController
+            host?.graph.invalidate()
+        }
+    }
     static func currentGroups() -> [(id: String?, make: () -> AnyView)] {
         let state = _currentScenePhase()
-        if let recollect, let last = collectedState, last != state {
+        if let recollect, let last = collectedState, last != state || appStateStale {
             collectedState = state
+            appStateStale = false
             groups = recollect()
         } else if collectedState == nil {
             collectedState = state

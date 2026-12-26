@@ -7,7 +7,7 @@ import plistlib
 import re
 import shutil
 
-from isimtest import APPS, rgb
+from isimtest import APPS, near, rgb, screen_frames
 
 
 def run(launch, tmp_path, device, os_version, bundle="HelloUITabs"):
@@ -75,6 +75,22 @@ def test_ipad_ios26(launch, tmp_path):
     assert min(rgb(pad, 500, 60)) > 250 and soft, "iOS 26 scroll edge effect: hard band, then soft fade"
     assert "automatic observation tracking on (iOS 26)" in log and "properties: 1" in log and \
         "layout: Changed" in log, "iOS 26 automatic observation tracking: layoutSubviews and updateProperties"
+
+
+def test_iphone_automatic_edge(launch):
+    """Scrolled content tints the default navigation bar up to a one-pixel divider."""
+    scale = 3
+    app = launch("HelloUITabs", device="iphone15", os_version="26", args=["-automatic-edge"],
+                 env={"ISIM_SHOT_SCALE": str(scale)})
+    tree = app.wait_view(r"id=scroll text=offset 200,")
+    left, top, width, height = screen_frames(tree)["nav-bar"]
+    x, edge = round((left + width / 4) * scale), round((top + height) * scale)
+    shot = app.wait_shot_still()
+    assert app.quit() == 0
+    bar, line, page = [rgb(shot, x, edge + dy) for dy in (-2, -1, 0)]
+    assert near(page, (255, 56, 60), 1), page                       # unmasked system red
+    assert near(bar, (255, 179, 181), 1), bar                       # still pink under the bar
+    assert near(line, tuple(round(.9 * c) for c in bar), 1), line
 
 
 def test_iphone(launch, ios, tmp_path):

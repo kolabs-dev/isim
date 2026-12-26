@@ -18,6 +18,9 @@
 NSNotificationName const UITextInputCurrentInputModeDidChangeNotification = @"UITextInputCurrentInputModeDidChangeNotification";
 
 /* ================= positions and ranges ================= */
+@interface UITextField (IsimClear)
+- (BOOL)_isim_clearsAt:(CGPoint)p;                            /* UITextField.m */
+@end
 @implementation UITextPosition @end
 @implementation UITextRange
 - (BOOL)isEmpty { return YES; }
@@ -612,7 +615,7 @@ void isim_ui_show_edit_menu(CGRect rect, NSArray<UIMenuElement *> *elements, voi
     p.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
         return t.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.17 alpha:0.98] : [UIColor colorWithWhite:0.99 alpha:0.98]; }];
     p.layer.cornerRadius = 8;
-    p.layer.shadowColor = UIColor.blackColor.CGColor; p.layer.shadowOpacity = 0.18; p.layer.shadowRadius = 10; p.layer.shadowOffset = CGSizeMake(0, 3);
+    p.layer.shadowColor = UIColor.blackColor.CGColor; p.layer.shadowOpacity = 0.18; p.layer.shadowRadius = 5; p.layer.shadowOffset = CGSizeMake(0, 3);
     p.accessibilityIdentifier = @"isim-edit-menu";
     menu_window.platter = p;
     [menu_window addSubview:p];
@@ -1024,6 +1027,7 @@ enum { TI_NONE, TI_PENDING, TI_LOUPE, TI_HANDLE_START, TI_HANDLE_END };
     BOOL editable = [v _isim_isEditable], selectable = editable || ([view respondsToSelector:@selector(isSelectable)] && [(id)view isSelectable]);
     if (!selectable) return;
     if (count == 1 && !editable && [view respondsToSelector:@selector(_isim_tapItemAt:)] && [(id)view _isim_tapItemAt:p]) return;   /* detected items */
+    if (editable && [view respondsToSelector:@selector(_isim_clearsAt:)] && [(UITextField *)view _isim_clearsAt:p]) return;      /* the clear button */
     NSString *s = text_of(v);
     BOOL wasEditing = view.isFirstResponder;
     if (editable && wasEditing) isim_ui_keyboard_responder_check();      /* (a finger tap after Scribble brings the keyboard back) */

@@ -20,9 +20,18 @@ static UIColor *field_bg(void) {
         return [UIColor colorWithRed:118 / 255.0 green:118 / 255.0 blue:128 / 255.0 alpha:t.userInterfaceStyle == UIUserInterfaceStyleDark ? 0.24 : 0.12]; }];
 }
 
+/* A bar in app content uses the glass field too, whatever its style. Stacked search
+   inside a navigation bar keeps its own height and background. */
+static BOOL inline_glass(UISearchBar *bar) { return isim_ui_glass() && !bar._isim_inNavigationBar; }
+
 /* ================= UISearchTextField ================= */
 @interface UITextField (IsimSearchPrivate)
+- (CGRect)_isim_mirror:(CGRect)r in:(CGRect)b;
 - (UIEdgeInsets)_insets;
+- (UIColor *)_isim_placeholderColor;
+- (UIColor *)_isim_clearColor;
+- (void)_isim_drawClearIn:(CGRect)r;
+- (void)_isim_drawClearAt:(CGPoint)at radius:(CGFloat)radius;
 @end
 @interface UISearchTextField (IsimTokens)
 - (CGFloat)_isim_tokensWidth;
@@ -30,46 +39,85 @@ static UIColor *field_bg(void) {
 - (UIImage *)_isim_searchIcon;
 - (void)_isim_drawTokensFrom:(CGFloat)x;
 @end
-@implementation UISearchTextField
+@implementation UISearchTextField { BOOL _onGlass; }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         self.borderStyle = UITextBorderStyleNone;
-        self.clearButtonMode = UITextFieldViewModeWhileEditing;
+        self.clearButtonMode = isim_ui_glass() ? UITextFieldViewModeAlways : UITextFieldViewModeWhileEditing;
         self.placeholder = @"Search";
         self.returnKeyType = UIReturnKeySearch;
-        self.font = [UIFont systemFontOfSize:17];
+        self.font = [UIFont systemFontOfSize:17 weight:isim_ui_glass() ? UIFontWeightMedium : UIFontWeightRegular];
         self.autocapitalizationType = UITextAutocapitalizationTypeNone;
     }
     return self;
 }
 - (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, 36); }
-- (BOOL)_isim_glassCapsule {       /* iOS 26 integrated search (toolbar, bar row): a glass capsule */
-    UIView *b = self.superview;
-    return isim_ui_glass() && [b isKindOfClass:[UISearchBar class]] && ((UISearchBar *)b)._isim_integrated;
+/* SwiftUI's field at the bottom of the screen, which is in no UISearchBar */
+- (void)_isim_setOnGlass:(NSNumber *)on { if (_onGlass != on.boolValue) { _onGlass = on.boolValue; [self setNeedsLayout]; isim_ui_set_needs_display(); } }
+- (BOOL)_isim_glassCapsule {
+    UISearchBar *bar = (UISearchBar *)self.superview;
+    return _onGlass || ([bar isKindOfClass:[UISearchBar class]] && ((isim_ui_glass() && bar._isim_integrated) || inline_glass(bar)));
 }
-- (UIEdgeInsets)_insets {
-    UIEdgeInsets i = [self _isim_glassCapsule] ? UIEdgeInsetsMake(7, 40, 7, 12) : UIEdgeInsetsMake(7, 34, 7, 8);
+- (UIColor *)_isim_placeholderColor {
+    if (![self _isim_glassCapsule]) return [super _isim_placeholderColor];
+    if (UIAccessibilityIsDarkerSystemColorsEnabled()) return UIColor.secondaryLabelColor;
+    BOOL dark = isim_ui_style() == UIUserInterfaceStyleDark;
+    UISearchBar *bar = (UISearchBar *)self.superview;
+    /* on a phone it is 159 over 255 and 108 over 32 in a toolbar or at the bottom of the screen; a loose bar's has a hue */
+    if (!_onGlass && !bar._isim_integrated) return [UIColor.secondaryLabelColor colorWithAlphaComponent:dark ? .38 : .53];
+    return [UIColor colorWithWhite:dark alpha:dark ? .342 : .378];
+}
+/* A field below a navigation bar's title loses its height as the content scrolls. What is in it is gone when half of that is. */
+- (CGFloat)_isim_contentAlpha {
+    UISearchBar *bar = (UISearchBar *)self.superview;
+    if (![bar isKindOfClass:[UISearchBar class]] || !bar._isim_inNavigationBar || bar._isim_integrated) return 1;
+    return fmin(1, fmax(0, self.bounds.size.height / 18 - 1));
+}
+- (UIEdgeInsets)_insets {                                     /* left is the leading side */
+    UISearchBar *bar = (UISearchBar *)self.superview;
+    CGFloat inBar = _onGlass || ([bar isKindOfClass:UISearchBar.class] && bar._isim_integrated);       /* a field in a bar keeps its text 8 pt from the icon, a loose search bar 7 */
+    UIEdgeInsets i = [self _isim_glassCapsule] ? UIEdgeInsetsMake(7, 39 + 2 / 3. + inBar, 7, 12) : UIEdgeInsetsMake(7, 34, 7, 8);
     i.left += [self _isim_tokensWidth];                       /* the tokens before the text (UISearchExtras) */
     i.right += [self _isim_trailingButtonWidth];
     return i;
 }
+- (CGRect)clearButtonRectForBounds:(CGRect)b {
+    if (![self _isim_glassCapsule]) return [super clearButtonRectForBounds:b];
+    return [self _isim_mirror:CGRectMake(CGRectGetMaxX(b) - [self _isim_trailingButtonWidth] - 34 - 1 / 3., CGRectGetMidY(b) - 10 - 1 / 3., 20, 20) in:b];
+}
+- (void)_isim_drawClearIn:(CGRect)r {
+    if (![self _isim_glassCapsule]) { [super _isim_drawClearIn:r]; return; }
+    [self _isim_drawClearAt:CGPointMake(CGRectGetMidX(r) - .09, CGRectGetMidY(r) + .09) radius:8.56];
+}
+- (UIColor *)_isim_clearColor { return [self _isim_glassCapsule] ? UIColor.labelColor : [super _isim_clearColor]; }
 - (void)_isim_drawContent {
     CGSize s = self.bounds.size;
     BOOL glass = [self _isim_glassCapsule];
     if (glass) isim_ui_draw_glass(CGRectMake(0, 0, s.width, s.height), s.height / 2, nil, 0);
-    else { double bg[4]; isim_ui_rgba(field_bg(), bg); isim_gfx_fill_rounded(0, 0, s.width, s.height, 10, bg); }
+    else { double bg[4]; isim_ui_rgba(field_bg(), bg); isim_gfx_fill_rounded(0, 0, s.width, s.height, fmin(10, s.height / 2), bg); }
+    CGFloat shown = [self _isim_contentAlpha];
+    if (shown <= 0) return;
+    if (shown < 1) { isim_gfx_save(); isim_gfx_clip_rounded(0, 0, s.width, s.height, fmin(10, s.height / 2)); isim_gfx_push_group(); }
     /* magnifying glass (or the bar's search icon image) */
     double c[4]; isim_ui_rgba(glass ? UIColor.labelColor : UIColor.secondaryLabelColor, c);
-    double cx = glass ? 21 : 16.5, cy = s.height / 2 - 1, r = 6;
+    double cx = 16.5, cy = s.height / 2 - 1, r = 6;
+    if (glass) cx = 22 + 1 / 3.;
+    BOOL rtl = [self _isim_isRTL];
+    if (rtl) cx = s.width - cx;
     UIImage *icon = [self _isim_searchIcon];
     if (icon) { CGSize is = icon.size; double k = fmin(1, 18 / fmax(1, fmax(is.width, is.height)));
-                [icon _isim_drawInRect:CGRectMake(cx - is.width * k / 2 + 1, cy + 1 - is.height * k / 2, is.width * k, is.height * k) tint:glass ? UIColor.labelColor : UIColor.secondaryLabelColor alpha:1]; }
-    else {
+                [icon _isim_drawInRect:CGRectMake(cx - is.width * k / 2 + (glass ? 0 : rtl ? -1 : 1), cy + 1 - is.height * k / 2, is.width * k, is.height * k) tint:glass ? UIColor.labelColor : UIColor.secondaryLabelColor alpha:1]; }
+    else if (glass) {
+        icon = [UIImage systemImageNamed:@"magnifyingglass" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium]];
+        CGSize is = icon.size;
+        [icon _isim_drawInRect:CGRectMake(cx - is.width / 2, cy + 2 / 3. - is.height / 2, is.width, is.height) tint:UIColor.labelColor alpha:1];
+    } else {
         isim_gfx_stroke_rounded(cx - r, cy - r, 2 * r, 2 * r, r, 2, c);
         isim_path_begin(); isim_path_move(cx + r * 0.75, cy + r * 0.75); isim_path_line(cx + r * 1.5, cy + r * 1.5); isim_path_stroke(2.4, c);
     }
     [self _isim_drawTokensFrom:(glass ? 40 : 34) - 4];
     [super _isim_drawContent];
+    if (shown < 1) { isim_gfx_pop_group(shown); isim_gfx_restore(); }
 }
 @end
 
@@ -175,14 +223,20 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
     [self._isim_controller _isim_barTextChanged];
 }
 - (void)setBarTintColor:(UIColor *)c { _barTintColor = c; isim_ui_set_needs_display(); }
-- (void)setSearchBarStyle:(UISearchBarStyle)s { _searchBarStyle = s; isim_ui_set_needs_display(); }
+- (void)setSearchBarStyle:(UISearchBarStyle)s { _searchBarStyle = s; [self setNeedsLayout]; isim_ui_set_needs_display(); }
 
 /* ---- layout ---- */
 - (CGFloat)_isim_scopeHeight { return _scope && _showsScopeBar ? 40 : 0; }
-- (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, (self._isim_inNavigationBar ? 52 : 56) + [self _isim_scopeHeight]); }
+- (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, (self._isim_inNavigationBar ? 52 : isim_ui_glass() ? 64 : 56) + [self _isim_scopeHeight]); }
 - (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(s.width > 0 && s.width < 1e5 ? s.width : 320, self.intrinsicContentSize.height); }
 - (void)layoutSubviews { [super layoutSubviews]; [self _isim_layoutBar]; }
 - (void)_isim_layoutBar {
+    if (self.semanticContentAttribute && _field.semanticContentAttribute != self.semanticContentAttribute) _field.semanticContentAttribute = self.semanticContentAttribute;
+    [self _isim_placeField];
+    if ([self _isim_isRTL]) for (UIView *v in @[_field, _cancel]) v.frame = isim_ui_mirror_rect(v.frame, self.bounds.size.width);      /* Cancel is on the left */
+    [self _isim_layoutFieldButtons];
+}
+- (void)_isim_placeField {
     CGSize b = self.bounds.size;
     if (self._isim_integrated) {            /* a compact field filling the bar; Cancel (iOS 26: a glass close button) beside it */
         BOOL glass = isim_ui_glass();
@@ -194,30 +248,41 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
         } else _cancel.frame = CGRectMake(b.width, 0, glass ? b.height : _cancel.frame.size.width, b.height);
         [self _isim_styleCancel:glass];
         _field.frame = CGRectMake(0, 0, fmax(0, right), b.height);
-        [self _isim_layoutFieldButtons];
         return;
     }
-    [self _isim_styleCancel:NO];
+    [self _isim_styleCancel:inline_glass(self)];
     CGFloat margin = self._isim_inNavigationBar ? 16 : 8, top = self._isim_inNavigationBar ? 1 : 10;
+    CGFloat height = 36;
+    BOOL glass = inline_glass(self);
+    if (glass) {
+        CGFloat row = fmax(0, b.height - [self _isim_scopeHeight]);
+        height = fmin(44, row);
+        top = (row - height) / 2;
+    } else if (self._isim_inNavigationBar) height = fmin(height, fmax(0, b.height - 16));      /* (partly scrolled away; the scope bar hangs below) */
     CGFloat right = b.width - margin;
     if (_showsCancelButton) {
-        CGSize cs = [_cancel sizeThatFits:CGSizeMake(200, 36)];
-        CGFloat cw = ceil(cs.width);
-        _cancel.frame = CGRectMake(b.width - margin - cw, top, cw, 36);
-        right = b.width - margin - cw - 8;
-    } else _cancel.frame = CGRectMake(b.width, top, _cancel.frame.size.width, 36);
-    _field.frame = CGRectMake(margin, top, fmax(0, right - margin), 36);
-    if (_scope) _scope.frame = CGRectMake(margin, top + 36 + 8, b.width - 2 * margin, 32);
-    [self _isim_layoutFieldButtons];
+        CGSize cs = [_cancel sizeThatFits:CGSizeMake(200, height)];
+        CGFloat cw = glass ? height : ceil(cs.width);
+        _cancel.frame = CGRectMake(b.width - margin - cw, top, cw, height);
+        right = b.width - margin - cw - (glass ? 11 : 8);
+    } else _cancel.frame = CGRectMake(b.width, top, _cancel.frame.size.width, height);
+    _field.frame = CGRectMake(margin, top, fmax(0, right - margin), height);
+    if (_scope) _scope.frame = CGRectMake(margin, top + height + 8, b.width - 2 * margin, 32);
 }
 /* the Cancel button: "Cancel", or for an integrated iOS 26 search a glass circle with an xmark */
 - (void)_isim_styleCancel:(BOOL)glassClose {
     BOOL isClose = _cancel.configuration != nil;
+    if (glassClose) {                       /* dimmed until the field is being edited */
+        UIColor *ink = _field.isEditing || self._isim_integrated ? UIColor.labelColor : UIColor.tertiaryLabelColor;
+        if (isClose && _cancel.configuration.baseForegroundColor != ink) { UIButtonConfiguration *c = [_cancel.configuration copy]; c.baseForegroundColor = ink; _cancel.configuration = c; }
+    }
     if (glassClose == isClose) return;
     if (glassClose) {
         UIButtonConfiguration *c = [UIButtonConfiguration glassButtonConfiguration];
         c.image = [UIImage systemImageNamed:@"xmark"]; c.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
+        c.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium scale:UIImageSymbolScaleLarge];
         c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        c.baseForegroundColor = _field.isEditing || self._isim_integrated ? UIColor.labelColor : UIColor.tertiaryLabelColor;
         _cancel.configuration = c;
         [_cancel setTitle:nil forState:UIControlStateNormal];
         _cancel.accessibilityLabel = @"Cancel";
@@ -225,7 +290,23 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
 }
 - (void)_isim_drawContent {
     if (_searchBarStyle == UISearchBarStyleMinimal || self._isim_inNavigationBar || self._isim_integrated) return;
-    if (_barTintColor) { double c[4]; isim_ui_rgba(_barTintColor, c); CGSize s = self.bounds.size; isim_gfx_fill_rounded(0, 0, s.width, s.height, 0, c); }
+    CGSize s = self.bounds.size; double c[4];
+    BOOL glass = inline_glass(self);
+    if (_barTintColor || glass) { isim_ui_rgba(_barTintColor ?: UIColor.systemBackgroundColor, c); isim_gfx_fill_rounded(0, 0, s.width, s.height, 0, c); }
+    if (glass) {                              /* the default style is an opaque bar with hairlines */
+        CGFloat px = 1 / isim_ui_device()->scale;
+        isim_ui_rgba(isim_ui_style() == UIUserInterfaceStyleDark ? [UIColor colorWithRed:40 / 255. green:40 / 255. blue:42 / 255. alpha:1]
+            : [UIColor colorWithRed:221 / 255. green:221 / 255. blue:226 / 255. alpha:1], c);
+        /* The background is a picture: between pixels its lines are blended, up to the bar's own edge, which is on whole ones. */
+        isim_gfx_save();
+        isim_gfx_clip_rounded(0, 0, s.width, s.height, 0);
+        isim_path_begin();
+        isim_path_rect(0, -px, s.width, 2 * px, 0);
+        isim_path_rect(0, s.height - px, s.width, 2 * px, 0);
+        isim_path_fill(c);
+        isim_gfx_restore();
+        isim_path_begin();
+    }
 }
 - (NSString *)_isim_dumpText { return [NSString stringWithFormat:@"\"%@\"%@%@", _field.text ?: @"", _field.isFirstResponder ? @" (editing)" : @"", _showsCancelButton ? @" cancel" : @""]; }
 
@@ -236,6 +317,7 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
 }
 - (void)textFieldDidBeginEditing:(UITextField *)f {
     id<UISearchBarDelegate> d = _delegate;
+    [self setNeedsLayout];
     [self._isim_controller _isim_barBeganEditing];
     if ([d respondsToSelector:@selector(searchBarTextDidBeginEditing:)]) [d searchBarTextDidBeginEditing:self];
 }
@@ -246,13 +328,13 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
 }
 - (void)textFieldDidEndEditing:(UITextField *)f {
     id<UISearchBarDelegate> d = _delegate;
+    [self setNeedsLayout];
     if ([d respondsToSelector:@selector(searchBarTextDidEndEditing:)]) [d searchBarTextDidEndEditing:self];
 }
 - (BOOL)textField:(UITextField *)f shouldChangeCharactersInRange:(NSRange)r replacementString:(NSString *)s {
     id<UISearchBarDelegate> d = _delegate;
     return ![d respondsToSelector:@selector(searchBar:shouldChangeTextInRange:replacementText:)] || [d searchBar:self shouldChangeTextInRange:r replacementText:s];
 }
-- (BOOL)textFieldShouldClear:(UITextField *)f { dispatch_async(dispatch_get_main_queue(), ^{ [self _isim_changed]; }); return YES; }
 - (BOOL)textFieldShouldReturn:(UITextField *)f {
     id<UISearchBarDelegate> d = _delegate;
     if ([d respondsToSelector:@selector(searchBarSearchButtonClicked:)]) [d searchBarSearchButtonClicked:self];
@@ -507,8 +589,16 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
     if (CGRectEqualToRect(f, _chrome.frame)) return;
     if (animated) [UIView animateWithDuration:0.25 animations:^{ self->_chrome.frame = f; }];
     else _chrome.frame = f;
+    [stage setNeedsLayout];     /* the content inset follows the field */
 }
 - (BOOL)_isim_activeAtBottom { return _active && _bottom; }
+- (CGFloat)_isim_bottomSearchInset {
+    UIView *stage = _chrome.superview;
+    if (![self _isim_activeAtBottom] || !stage) return 0;
+    /* The host already inherits the stage's safe area. Reserve only the distance from there to the field. */
+    CGFloat safeBottom = stage.window ? stage.safeAreaInsets.bottom : isim_ui_device()->safe_bottom;
+    return MAX(0, stage.bounds.size.height - safeBottom - (_chrome.frame.origin.y + _barFrame.origin.y));
+}
 - (void)_isim_updateResults {
     UIView *rv = _searchResultsController.viewIfLoaded;
     if (!rv || !_active) return;
@@ -581,8 +671,9 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
     bar._isim_inNavigationBar = YES; bar._isim_integrated = NO;
     if (bar.superview != self) [self insertSubview:bar atIndex:MIN(1, (NSInteger)self.subviews.count)];
     [UIView performWithoutAnimation:^{
-        bar.frame = CGRectMake(0, y + visible - 52, self.bounds.size.width, 52);
-        bar.alpha = fmin(1, fmax(0, (visible - 20) / 32));
+        /* It stays below the title and gets lower, until nothing is left of it. */
+        bar.frame = CGRectMake(0, y, self.bounds.size.width, visible);
+        bar.alpha = visible > 16;
     }];
 }
 @end
@@ -685,9 +776,9 @@ static CGFloat token_width(UISearchToken *t) {
 - (void)_isim_drawTokensFrom:(CGFloat)x {
     CGSize s = self.bounds.size; double c[4]; isim_ui_rgba(self.tokenBackgroundColor, c);
     for (UISearchToken *t in self.tokens) {
-        CGFloat w = token_width(t), h = s.height - 10;
-        isim_gfx_fill_rounded(x, 5, w, h, 6, c);
-        CGFloat tx = x + 8;
+        CGFloat w = token_width(t), h = s.height - 10, at = [self _isim_isRTL] ? s.width - x - w : x;
+        isim_gfx_fill_rounded(at, 5, w, h, 6, c);
+        CGFloat tx = at + 8;
         if ([t _isim_icon]) { [[t _isim_icon] _isim_drawInRect:CGRectMake(tx, (s.height - 16) / 2, 16, 16) tint:UIColor.whiteColor alpha:1]; tx += 20; }
         CGSize ts = isim_ui_measure([t _isim_text], token_font(), 300, 1);
         isim_ui_draw_text([t _isim_text], token_font(), UIColor.whiteColor, CGRectMake(tx, (s.height - ts.height) / 2, ts.width + 1, ts.height), NSTextAlignmentLeft, 1, 1);
@@ -784,7 +875,7 @@ static NSString *icon_key(UISearchBarIcon i, UIControlState s) { return [NSStrin
     b.accessibilityIdentifier = results ? @"search-results-list" : @"search-bookmark";
     b.accessibilityLabel = results ? @"Results List" : @"Bookmarks";
     UIOffset o = [self positionAdjustmentForSearchBarIcon:icon];
-    b.frame = CGRectMake(CGRectGetMaxX(f.frame) - 30 + o.horizontal, CGRectGetMidY(f.frame) - 14 + o.vertical, 28, 28);
+    b.frame = CGRectMake(([self _isim_isRTL] ? CGRectGetMinX(f.frame) + 2 : CGRectGetMaxX(f.frame) - 30) + o.horizontal, CGRectGetMidY(f.frame) - 14 + o.vertical, 28, 28);
     if (b.superview != self) [self addSubview:b];
     [self bringSubviewToFront:b];
 }

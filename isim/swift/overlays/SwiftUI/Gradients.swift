@@ -11,25 +11,67 @@ public struct Gradient: Hashable, @unchecked Sendable {
         public init(color: Color, location: CGFloat) { self.color = color; self.location = location }
     }
     public var stops: [Stop]
+    /// nil: the system's choice (see _stops)
+    var space: ColorSpace?
     public init(stops: [Stop]) { self.stops = stops }
     public init(colors: [Color]) {
         stops = colors.enumerated().map { Stop(color: $0.element, location: colors.count > 1 ? CGFloat($0.offset) / CGFloat(colors.count - 1) : 0) }
     }
     @MainActor var _stops: [_Stop] {
         let sorted = stops.enumerated().sorted { ($0.element.location, $0.offset) < ($1.element.location, $1.offset) }.map(\.element)
-        return sorted.map { _Stop(color: $0.color.uiColor, location: Double($0.location)) }
+        let plain = sorted.map { _Stop(color: $0.color.uiColor, location: Double($0.location)) }
+        // iOS 26 blends the colors in Oklab unless the gradient asks for .device; the renderer blends in sRGB, so
+        // follow the curve with extra stops
+        guard (space ?? (_isimDesignMajor >= 26 ? .perceptual : .device)) == .perceptual else { return plain }
+        var out = Array(plain.prefix(1))
+        for (a, b) in zip(plain, plain.dropFirst()) {
+            let ca = _rgbaOf(a.color), cb = _rgbaOf(b.color)
+            // A fully transparent end has no visible color to blend perceptually with.
+            guard b.location > a.location, ca[0..<3] != cb[0..<3], ca[3] > 0, cb[3] > 0 else { out.append(b); continue }
+            let oa = _oklab(ca), ob = _oklab(cb)
+            // Alpha rises evenly and each color counts by how opaque it is, as with premultiplied stops: a nearly
+            // transparent end leaves the other color's hue alone, like a fully transparent one.
+            func mix(_ t: Double) -> [Double] {
+                let alpha = ca[3] + (cb[3] - ca[3]) * t
+                let u = cb[3] * t / alpha
+                func c(_ k: Int) -> Double { oa[k] + (ob[k] - oa[k]) * u }
+                return _fromOklab([c(0), c(1), c(2), alpha], wide: true)
+            }
+            // Channels can bend sharply even just inside sRGB. Refine where the premultiplied
+            // midpoint misses by over a quarter of a byte level, both on screen and under glass.
+            func clipped(_ x: Double) -> Double { min(1, max(0, x)) }
+            func bend(_ t0: Double, _ c0: [Double], _ t1: Double, _ c1: [Double], _ depth: Int) {
+                guard depth < 11 else { return }
+                let t = (t0 + t1) / 2, m = mix(t)
+                func misses(_ x: Double, _ y: Double, _ z: Double) -> Bool {
+                    abs((x * c0[3] + z * c1[3]) / 2 - y * m[3]) > 0.25 / 255
+                }
+                // Start with 16 spans so a single midpoint cannot hide an inflection.
+                guard depth < 4 || (0..<3).contains(where: { k in
+                    misses(c0[k], m[k], c1[k]) || misses(clipped(c0[k]), clipped(m[k]), clipped(c1[k]))
+                }) else { return }
+                bend(t0, c0, t, m, depth + 1)
+                out.append(_Stop(color: UIColor(red: m[0], green: m[1], blue: m[2], alpha: m[3]), location: a.location + (b.location - a.location) * t))
+                bend(t, m, t1, c1, depth + 1)
+            }
+            bend(0, ca, 1, cb, 0)
+            out.append(b)
+        }
+        return out
     }
     @MainActor func _vector() -> [Double] { stops.flatMap { _rgbaOf($0.color.uiColor) + [Double($0.location)] } }
     @MainActor func _with(_ v: ArraySlice<Double>) -> Gradient? {
         guard v.count == stops.count * 5 else { return nil }
         let a = Array(v)
-        return Gradient(stops: (0..<stops.count).map { i in
+        var g = self
+        g.stops = (0..<stops.count).map { i in
             Stop(color: Color(red: a[i * 5], green: a[i * 5 + 1], blue: a[i * 5 + 2], opacity: a[i * 5 + 3]), location: a[i * 5 + 4])
-        })
+        }
+        return g
     }
-    /// SwiftUI 16+: interpolation color space (isim interpolates in sRGB).
+    /// The color space the stops are blended in: sRGB (.device) or Oklab (.perceptual).
     public enum ColorSpace: Hashable, Sendable { case device, perceptual }
-    public func colorSpace(_ space: ColorSpace) -> AnyGradient { AnyGradient(self) }
+    public func colorSpace(_ space: ColorSpace) -> AnyGradient { var g = self; g.space = space; return AnyGradient(g) }
 }
 
 func _unit(_ u: UnitPoint, _ r: CGRect) -> CGPoint { CGPoint(x: r.minX + u.x * r.width, y: r.minY + u.y * r.height) }
@@ -109,7 +151,9 @@ public struct AngularGradient: ShapeStyle, View, _PaintStyle, _ColorFallback, _A
     func _paint(in rect: CGRect, _ env: EnvironmentValues) -> _Paint {
         var end = endAngle.radians
         if end <= startAngle.radians { end = startAngle.radians + 2 * .pi }
-        return .conic(gradient._stops, _unit(center, rect), startAngle.radians, end)
+        // the angles are those of the unit square, stretched to the frame
+        let stretch = _isimGlassLook && rect.width > 0 && rect.height > 0 ? rect.height / rect.width : 1
+        return .conic(gradient._stops, _unit(center, rect), startAngle.radians, end, stretch: stretch)
     }
     func _fallbackColor(_ env: EnvironmentValues) -> Color { gradient.stops.first?.color ?? .clear }
     func _vector() -> [Double] { gradient._vector() + [center.x, center.y, startAngle.radians, endAngle.radians] }
@@ -200,7 +244,7 @@ extension ShapeStyle where Self == ImagePaint {
 }
 /// The UIImage an Image shows (symbols at the environment's font size, tinted with the foreground color).
 @MainActor func _uiImage(_ image: Image, _ env: EnvironmentValues) -> UIImage? {
-    let font = (env.font ?? .body).uiFont
+    let font = (env.font ?? .body).uiFont(env.dynamicTypeSize)
     switch image.source {
     case .system(let n):
         let color = (image.renderingMode == .original ? nil : _styleColor(ForegroundStyle(), env).uiColor)

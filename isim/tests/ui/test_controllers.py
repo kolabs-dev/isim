@@ -98,7 +98,7 @@ def test_search_and_share(launch, ios):
     app.wait_tap_id("isim-search-suggestion-0")
     app.wait_log(r"suggestion selected: apple")
     app.wait_view(r"id=results-label text=picked: apple")
-    app.tap_text("Cancel")
+    app.tap_id("search-cancel")
     app.wait_log(r"search dismissed")
     app.wait_view(r"id=results-label", gone=True)
 
@@ -108,7 +108,7 @@ def test_search_and_share(launch, ios):
     app.wait_log(r'search standalone "kiwi"')
     app.wait_view(r"id=standalone-label text=standalone: kiwi")
     assert abs(app.find(id="standalone-bar").y - sb.y) < 2
-    app.tap_text("Cancel")
+    app.tap_id("search-cancel")
     app.wait_view(r"id=standalone-label", gone=True)
 
     app.wait_tap_id("share")                                            # share sheet: Save Image and Print

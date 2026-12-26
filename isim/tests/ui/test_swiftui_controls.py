@@ -62,7 +62,8 @@ def test_symbol_rendering(launch):
         "monochrome: one colour; hierarchical: the enclosure lighter than the glyph"
     assert count(hier, blue) > 60, "hierarchical: the glyph in the full colour"
     assert count(pal, red) > 60 and count(pal, green) > 100, "palette: the primary (glyph) and secondary (enclosure) styles"
-    assert count(multi, red) > 300, "multicolor: the heart's own red"
+    assert count(multi, red) > 300, "multicolor: the heart's own red overrides the foreground"
+    assert count(colours(img, window_rect(dump, "bell-medium")), blue) > 30, "multicolor: the bell falls back to the foreground"
     plain, filled = (ink(img, window_rect(dump, i)) for i in ("star-plain", "star-fill"))
     circle, circle_fill = (ink(img, window_rect(dump, i)) for i in ("star-circle", "star-circle-fill"))
     assert filled > plain * 1.5, "symbolVariant(.fill)"

@@ -78,18 +78,22 @@ final class _SUIGlassPressRecognizer: UIGestureRecognizer, UIGestureRecognizerDe
 /// The scroll-edge fade iOS 26 bars use instead of an opaque material (top: fades downwards).
 final class _SUIEdgeFadeView: UIView {
     var fromBottom = false
+    var color = UIColor.systemBackground
     override init(frame: CGRect) { super.init(frame: frame); backgroundColor = .clear; isUserInteractionEnabled = false }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override func draw(_ rect: CGRect) {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor.systemBackground.resolvedColor(with: traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
-        let n = 16
+        color.resolvedColor(with: traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
+        // strips of two points on whole points: taller ones show as bands, overlapping ones as lines
+        let H = Double(bounds.height).rounded(), h = 2.0, n = Int((H / h).rounded(.up))
         for i in 0..<n {
-            let t = (Double(i) + 0.5) / Double(n), alpha = 0.92 * (1 - t) * (1 - t)
-            let h = Double(bounds.height) / Double(n)
-            let y = fromBottom ? Double(bounds.height) - Double(i + 1) * h : Double(i) * h
+            let t = (Double(i) + 0.5) / Double(n)
+            // Keep scrolled content quiet behind the status bar and title. The
+            // top material falls away near the lower edge of the navigation bar.
+            let alpha = fromBottom ? 0.92 * (1 - t) * (1 - t) : 0.96 * (1 - pow(t, 6.0))
+            let y = fromBottom ? H - Double(i + 1) * h : Double(i) * h
             let c = [Double(r), Double(g), Double(b), alpha]
-            c.withUnsafeBufferPointer { isim_gfx_fill_rounded(0, y, Double(bounds.width), h + 0.5, 0, $0.baseAddress) }
+            c.withUnsafeBufferPointer { isim_gfx_fill_rounded(0, y, Double(bounds.width), h, 0, $0.baseAddress) }
         }
     }
 }
@@ -151,7 +155,7 @@ func _glassRadius<S: Shape>(_ shape: S) -> (CGSize) -> CGFloat {
     if let info = shape as? _ShapeInfo {
         switch info._kind {
         case .rect: return { _ in 0 }
-        case .rounded(let r): return { _ in r }
+        case .rounded(let r, _): return { min(r, min($0.width, $0.height) / 2) }
         case .circle, .capsule: return { min($0.width, $0.height) / 2 }
         }
     }
@@ -450,11 +454,12 @@ struct _GlassButtonBody: View {
     let configuration: ButtonStyleConfiguration, prominent: Bool
     @Environment(\.controlSize) var size
     @Environment(\._tint) var tint
+    @Environment(\.isEnabled) var enabled
     var body: some View {
-        let (h, v): (CGFloat, CGFloat) = size == .large || size == .extraLarge ? (20, 14) : size == .small || size == .mini ? (10, 6) : (16, 10)
+        let (h, v): (CGFloat, CGFloat) = size == .large || size == .extraLarge ? (20, 14) : size == .small || size == .mini ? (10, 6) : (12, 7)
         let accent: Color = configuration.role == .destructive ? .red : (tint ?? .accentColor)
         return configuration.label
-            .foregroundStyle(prominent ? Color.white : (configuration.role == .destructive ? Color.red : Color.primary))
+            .foregroundStyle(prominent ? Color(white: 1.5) : (configuration.role == .destructive ? Color.red : Color.primary).opacity(enabled ? 1 : 0.3))      // (disabled: the capsule stays bright)
             .padding(.horizontal, h).padding(.vertical, v)
             .glassEffect(prominent ? Glass.regular.tint(accent).interactive() : Glass.regular.interactive(), in: Capsule())
             .opacity(configuration.isPressed ? 0.7 : 1)
@@ -617,5 +622,58 @@ final class _SUIBackgroundExtensionView: _PassthroughViewBase {
             root.insertSubview(clip, at: 0)
             copies.append(clip)
         }
+    }
+}
+
+// A role-only tab gets its label from the system. Only search has a
+// built-in label here. An explicit label still goes through the normal path.
+@available(iOS 18.0, *)
+public struct DefaultTabLabel: View {
+    let role: TabRole?
+    public var body: some View {
+        Label(role == .search ? "Search" : "", systemImage: role == .search ? "magnifyingglass" : "")
+    }
+}
+
+@available(iOS 18.0, *)
+extension Tab where Label == DefaultTabLabel {
+    public init(value: Value, role: TabRole?, @ViewBuilder content: () -> Content) {
+        self.value = value
+        self.content = content()
+        label = DefaultTabLabel(role: role)
+        _role = role?.id ?? 0
+    }
+}
+
+@available(iOS 18.0, *)
+extension Tab where Value == Never, Label == DefaultTabLabel {
+    public init(role: TabRole?, @ViewBuilder content: () -> Content) {
+        value = nil
+        self.content = content()
+        label = DefaultTabLabel(role: role)
+        _role = role?.id ?? 0
+    }
+}
+
+@available(iOS 26.0, *)
+extension ButtonRole {
+    public static let close = ButtonRole(id: 3)
+    public static let confirm = ButtonRole(id: 4)
+}
+
+@available(iOS 26.0, *)
+public struct DefaultButtonLabel: View {
+    let role: ButtonRole
+    public var body: some View {
+        let title = role == .destructive ? "Delete" : role == .confirm ? "Done" : role == .cancel ? "Cancel" : "Close"
+        let symbol = role == .destructive ? "trash" : role == .confirm ? "checkmark" : "xmark"
+        Label(title, systemImage: symbol)
+    }
+}
+
+@available(iOS 26.0, *)
+extension Button where Label == DefaultButtonLabel {
+    @preconcurrency public init(role: ButtonRole, action: @escaping @MainActor () -> Void) {
+        self.init(role: role, action: action) { DefaultButtonLabel(role: role) }
     }
 }

@@ -150,11 +150,10 @@ static NSArray<NSTextTab *> *default_tabs(void) {
 
 /* ================= attributed text -> Pango markup ================= */
 static void escape_into(NSMutableString *m, NSString *s) {
-    for (NSUInteger i = 0; i < s.length; i++) {
-        unichar c = [s characterAtIndex:i];
-        if (c == '&') [m appendString:@"&amp;"]; else if (c == '<') [m appendString:@"&lt;"]; else if (c == '>') [m appendString:@"&gt;"];
-        else [m appendString:[NSString stringWithCharacters:&c length:1]];
-    }
+    NSUInteger from = m.length;            /* whole strings: a character may take two UTF-16 units */
+    [m appendString:s];
+    for (NSString *pair in @[@"&&amp;", @"<&lt;", @">&gt;"])
+        [m replaceOccurrencesOfString:[pair substringToIndex:1] withString:[pair substringFromIndex:1] options:NSLiteralSearch range:NSMakeRange(from, m.length - from)];
 }
 static NSString *hex_of(UIColor *c, double *alpha) {
     double v[4]; isim_ui_rgba(c, v); if (alpha) *alpha = v[3];
@@ -162,22 +161,24 @@ static NSString *hex_of(UIColor *c, double *alpha) {
 }
 /* UIFont.Weight (-1...1) to CSS weights, the same steps the host uses for plain text */
 static int css_weight(double w) {
-    return w < -0.6 ? 100 : w < -0.3 ? 200 : w < -0.1 ? 300 : w < 0.1 ? 400 : w < 0.26 ? 500 : w < 0.35 ? 600 : w < 0.5 ? 700 : w < 0.6 ? 800 : 900;
+    return w < -0.7 ? 100 : w < -0.5 ? 200 : w < -0.1 ? 300 : w < 0.1 ? 400 : w < 0.26 ? 500 : w < 0.35 ? 600 : w < 0.5 ? 700 : w < 0.6 ? 800 : 900;
 }
-static void font_attrs(NSMutableString *m, UIFont *f) {
+static void font_attrs(NSMutableString *m, UIFont *f, BOOL unkerned) {
+    if (unkerned || f._isim_tabular)
+        [m appendFormat:@" font_features=\"%@\"", unkerned && f._isim_tabular ? @"tnum, kern=0" : unkerned ? @"kern=0" : @"tnum"];
     if (!f) return;
     [m appendFormat:@" size=\"%ld\" weight=\"%d\"", lround(f.pointSize * 1024), css_weight(f._isim_weight)];   /* 1024ths of a point; the host lays out at 72 dpi (1 pt = 1 px) */
     if (f._isim_family.length) { [m appendString:@" font_family=\""]; escape_into(m, f._isim_family); [m appendString:@"\""]; }
+    else if (isim_ui_glass()) [m appendFormat:@" font_family=\"system-ui%@\"", f._isim_mono ? @" mono" : f._isim_rounded ? @" rounded" : @""];
     else if (f._isim_mono) [m appendString:@" font_family=\"monospace\""];
     if (f._isim_italic) [m appendString:@" style=\"italic\""];
-    if (f._isim_tabular) [m appendString:@" font_features=\"tnum\""];
 }
 /* markup for the whole string; default font/colour apply where the string has none. Reports the first paragraph's
    alignment and line spacing (Pango lays out a paragraph style per layout). A shadow pass (shadow non-nil) keeps
    the glyphs that cast that shadow and hides the rest, with the same layout */
 static NSString *markup(NSAttributedString *s, UIFont *defFont, UIColor *defColor, NSTextAlignment *align, CGFloat *spacing, NSShadow *shadow) {
     NSMutableString *m = [NSMutableString stringWithString:@"<span"];
-    font_attrs(m, defFont ?: [UIFont systemFontOfSize:17]);
+    font_attrs(m, defFont ?: [UIFont systemFontOfSize:17], NO);
     double a; NSString *hx = hex_of(defColor ?: UIColor.labelColor, &a);
     [m appendFormat:@" foreground=\"%@\" fgalpha=\"%d%%\">", hx, (int)lround(a * 100)];
     __block BOOL first = YES;
@@ -185,15 +186,16 @@ static NSString *markup(NSAttributedString *s, UIFont *defFont, UIColor *defColo
         NSParagraphStyle *ps = attrs[NSParagraphStyleAttributeName];
         if (first) { first = NO; if (ps && align) *align = ps.alignment; if (ps && spacing) *spacing = ps.lineSpacing; }
         NSMutableString *span = [NSMutableString stringWithString:@"<span"];
-        font_attrs(span, attrs[NSFontAttributeName]);
+        NSNumber *kern = attrs[NSKernAttributeName];
+        font_attrs(span, attrs[NSFontAttributeName], kern && !kern.doubleValue && isim_ui_glass());      /* a kern of 0 turns the font's own kerning off */
         BOOL hidden = shadow && ![shadow isEqual:attrs[NSShadowAttributeName]];
         UIColor *fg = attrs[NSForegroundColorAttributeName] ?: (attrs[NSLinkAttributeName] ? UIColor.linkColor : nil);
         if (hidden) [span appendString:@" fgalpha=\"1\""];         /* 1/65536: Pango has no fully transparent text */
         else if (fg) { double al; NSString *h = hex_of(fg, &al); [span appendFormat:@" foreground=\"%@\" fgalpha=\"%d%%\"", h, (int)lround(al * 100)]; }
         UIColor *bg = shadow ? nil : attrs[NSBackgroundColorAttributeName];
         if (bg) { double al; NSString *h = hex_of(bg, &al); [span appendFormat:@" background=\"%@\" bgalpha=\"%d%%\"", h, (int)fmax(1, lround(al * 100))]; }
-        NSNumber *kern = attrs[NSKernAttributeName] ?: attrs[NSTrackingAttributeName];
-        if (kern.doubleValue) [span appendFormat:@" letter_spacing=\"%ld\"", lround(kern.doubleValue * 1024)];
+        if (!kern) kern = attrs[NSTrackingAttributeName];
+        if (kern) [span appendFormat:@" letter_spacing=\"%ld\"", lround(kern.doubleValue * 1024)];
         NSInteger ul = hidden ? 0 : [attrs[NSUnderlineStyleAttributeName] integerValue];
         if (ul) [span appendFormat:@" underline=\"%@\"", (ul & 0xff) == NSUnderlineStyleDouble ? @"double" : @"single"];
         if (ul && attrs[NSUnderlineColorAttributeName]) [span appendFormat:@" underline_color=\"%@\"", hex_of(attrs[NSUnderlineColorAttributeName], NULL)];
@@ -266,14 +268,19 @@ static __IsimTextEngine *attachment_engine(NSAttributedString *s, UIFont *f, UIC
 BOOL isim_ui_has_text_blocks(NSAttributedString *s);
 CGSize isim_ui_text_blocks_layout(NSAttributedString *s, UIFont *font, UIColor *color, CGFloat maxw, CGPoint origin, BOOL draw, CGFloat alpha);
 CGSize isim_ui_measure_attributed(NSAttributedString *s, UIFont *f, UIColor *c, CGFloat maxw, NSInteger lines) {
+    return isim_ui_measure_attributed_label(s, f, c, maxw, lines, 0);
+}
+CGSize isim_ui_measure_attributed_label(NSAttributedString *s, UIFont *f, UIColor *c, CGFloat maxw, NSInteger lines, IsimLabelStyle style) {
     if (!s.length) return CGSizeZero;
     if (isim_ui_has_text_blocks(s)) return isim_ui_text_blocks_layout(s, f, c, maxw, CGPointZero, NO, 1);   /* UITextBlocks.m */
     if (has_attachments(s)) { CGRect u = attachment_engine(s, f, c, maxw, lines, NSTextAlignmentNatural).usedRect; return CGSizeMake(CGRectGetMaxX(u), CGRectGetMaxY(u)); }
     NSTextAlignment al = NSTextAlignmentNatural; CGFloat sp = 0;
     NSString *mk = isim_ui_markup(s, f, c, &al, &sp);
-    double w, h; isim_text_measure_markup(mk.UTF8String, maxw, (int)lines, pango_align(al), sp, &w, &h);
+    double w, h; isim_text_measure_markup(mk.UTF8String, maxw, (int)lines, pango_align(al) | style, sp, &w, &h);
     return CGSizeMake(w, h);
 }
+/* Strings report the exact size of their text; labels round it up to pixels. */
+enum { IsimExactSize = 512 };
 /* the ink of tall scripts outside the line boxes (UILetterformAwareSizingRuleOversize) */
 UIEdgeInsets isim_ui_ink_overhang(NSAttributedString *s, UIFont *f, UIColor *c, CGFloat maxw, NSInteger lines) {
     if (!s.length || isim_ui_has_text_blocks(s)) return UIEdgeInsetsZero;
@@ -283,6 +290,9 @@ UIEdgeInsets isim_ui_ink_overhang(NSAttributedString *s, UIFont *f, UIColor *c, 
     return UIEdgeInsetsMake(above, 0, below, 0);
 }
 void isim_ui_draw_attributed(NSAttributedString *s, UIFont *f, UIColor *c, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha) {
+    isim_ui_draw_attributed_label(s, f, c, r, align, lines, alpha, 0);
+}
+void isim_ui_draw_attributed_label(NSAttributedString *s, UIFont *f, UIColor *c, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha, IsimLabelStyle style) {
     if (!s.length) return;
     if (isim_ui_has_text_blocks(s)) {
         CGSize sz = isim_ui_text_blocks_layout(s, f, c, r.size.width, CGPointZero, NO, 1);
@@ -291,7 +301,7 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *f, UIColor *c, CGRec
     }
     if (has_attachments(s)) {
         __IsimTextEngine *e = attachment_engine(s, f, c, r.size.width, lines, align);
-        double y = r.origin.y + fmax(0, (r.size.height - CGRectGetMaxY(e.usedRect)) / 2);   /* vertically centred like UILabel */
+        double y = r.origin.y + fmax(0, isim_ui_centered(r.size.height, CGRectGetMaxY(e.usedRect)));   /* vertically centred like UILabel */
         isim_gfx_save();
         if (alpha < 1) isim_gfx_push_group();
         [e drawRange:NSMakeRange(0, s.length) atPoint:CGPointMake(r.origin.x, y) skipAttachmentViews:NO];
@@ -302,16 +312,17 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *f, UIColor *c, CGRec
     NSTextAlignment al = align; CGFloat sp = 0;
     NSString *mk = isim_ui_markup(s, f, c, &al, &sp);
     double rgba[4] = { 0, 0, 0, alpha };
-    double w, h; isim_text_measure_markup(mk.UTF8String, r.size.width, (int)lines, pango_align(al), sp, &w, &h);
-    double y = r.origin.y + fmax(0, (r.size.height - h) / 2);          /* vertically centred like UILabel */
+    int layout = pango_align(al) | style;
+    double w, h; isim_text_measure_markup(mk.UTF8String, r.size.width, (int)lines, layout, sp, &w, &h);
+    double y = r.origin.y + fmax(0, isim_ui_centered(r.size.height, h));     /* vertically centred like UILabel */
     isim_gfx_save();
     for (NSShadow *sh in isim_ui_shadows(s)) {
         isim_ui_shadow_begin();
-        isim_text_draw_markup(isim_ui_shadow_markup(s, f, c, sh).UTF8String, r.origin.x, y, r.size.width, (int)lines, pango_align(al), sp, rgba);
+        isim_text_draw_markup(isim_ui_shadow_markup(s, f, c, sh).UTF8String, r.origin.x, y, r.size.width, (int)lines, layout, sp, rgba);
         isim_ui_shadow_end(sh, alpha);
     }
     if (alpha < 1) isim_gfx_push_group();
-    isim_text_draw_markup(mk.UTF8String, r.origin.x, y, r.size.width, (int)lines, pango_align(al), sp, rgba);
+    isim_text_draw_markup(mk.UTF8String, r.origin.x, y, r.size.width, (int)lines, layout, sp, rgba);
     if (alpha < 1) isim_gfx_pop_group(alpha);
     isim_gfx_restore();
 }
@@ -328,7 +339,7 @@ static NSAttributedString *attributed(NSString *s, NSDictionary *attrs) { return
 }
 @end
 @implementation NSAttributedString (NSStringDrawing)
-- (CGSize)size { return isim_ui_measure_attributed(self, nil, nil, 0, 0); }
+- (CGSize)size { return isim_ui_measure_attributed_label(self, nil, nil, 0, 0, IsimExactSize); }
 - (void)_isim_drawTop:(CGRect)r lines:(NSInteger)lines {
     if (!self.length) return;
     if (isim_ui_has_text_blocks(self)) {
@@ -366,7 +377,7 @@ static NSAttributedString *attributed(NSString *s, NSDictionary *attrs) { return
 }
 - (CGRect)boundingRectWithSize:(CGSize)size options:(NSStringDrawingOptions)o context:(NSStringDrawingContext *)c {
     CGFloat w = (o & NSStringDrawingUsesLineFragmentOrigin) && size.width > 0 && size.width < 1e7 ? size.width : 0;
-    CGSize s = isim_ui_measure_attributed(self, nil, nil, w, 0);
+    CGSize s = isim_ui_measure_attributed_label(self, nil, nil, w, 0, IsimExactSize);
     return CGRectMake(0, 0, s.width, fmin(s.height, size.height > 0 ? size.height : s.height));
 }
 @end

@@ -19,6 +19,7 @@ const UIScrollViewDecelerationRate UIScrollViewDecelerationRateNormal = 0.998, U
 @property (nonatomic) UIScrollViewIndicatorStyle indicatorStyle;
 @property (nonatomic) CGPoint alignment;
 @property (nonatomic, strong) UIGestureRecognizer *press;
+@property (nonatomic, copy) NSArray<NSNumber *> *barStops;
 @end
 /* performance intervals as signposts (UIKitPrivate.h) */
 void isim_ui_perf_signpost(const char *name, int begin, const void *obj) {
@@ -119,7 +120,7 @@ static int physics_offset;
     ex(self).scrollAnimating = YES;
     _anim = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) {
         UIScrollView *s = weakSelf;
-        double k = fmin(1, (isim_time() - start) / 0.3); k = 1 - pow(1 - k, 3);
+        double k = fmin(1, (isim_time() - start) / 0.3); k = .5 - .5 * cos(M_PI * k);     /* as on a phone, to .1 % */
         [s _isim_physicsOffset:CGPointMake(from.x + (o.x - from.x) * k, from.y + (o.y - from.y) * k)];
         if (k >= 1) {
             BOOL toTop = ex(s).toTop; ex(s).toTop = NO;
@@ -265,6 +266,9 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
             }
             target = [self _clamped:target];
         }
+        CGPoint free = target;
+        if (!_pagingEnabled) target.y = [self _isim_barStop:target.y];
+        BOOL barRests = target.y != free.y;
         CGPoint proposed = target;
         if ([d respondsToSelector:@selector(scrollViewWillEndDragging:withVelocity:targetContentOffset:)])
             [d scrollViewWillEndDragging:self withVelocity:CGPointMake(_velocity.x / 1000, _velocity.y / 1000) targetContentOffset:&target];   /* points per millisecond */
@@ -272,7 +276,11 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
         BOOL decel = snap ? !CGPointEqualToPoint(target, o) : (hypot(_velocity.x, _velocity.y) > 30 || !CGPointEqualToPoint([self _clamped:o], o));
         isim_ui_perf_signpost("ScrollDragging", 0, (__bridge void *)self);
         if ([d respondsToSelector:@selector(scrollViewDidEndDragging:willDecelerate:)]) [d scrollViewDidEndDragging:self willDecelerate:decel];
-        if (snap && decel) [self _snapTo:target];
+        if (snap && decel) {
+            /* A fling that ends at a stop of the bar keeps its speed. */
+            double way = target.y - o.y, speed = barRests && CGPointEqualToPoint(proposed, target) && way * _velocity.y > 0 ? fabs(_velocity.y) : 0;
+            [self _snapTo:target in:speed > 0 ? fmax(.35, fmin(1.5, 3 * fabs(way) / speed)) : .35];
+        }
         else if (decel) [self _startDeceleration];
         break; }
     default: break;
@@ -316,13 +324,25 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
         if ([d respondsToSelector:@selector(scrollViewDidEndDecelerating:)]) [d scrollViewDidEndDecelerating:self];
     }
 }
+/* A navigation bar above the content has stops: how far the content is scrolled when the bar's search field is gone, and its
+   large title. When a drag would leave it between two of them, the nearer one is taken. */
+- (void)_isim_setBarStops:(NSArray<NSNumber *> *)stops { if (stops.count || ex_if(self).barStops) ex(self).barStops = stops; }
+- (CGFloat)_isim_barStop:(CGFloat)y {
+    CGFloat top = -self.adjustedContentInset.top, from = 0, last = [self _clamped:CGPointMake(0, CGFLOAT_MAX)].y - top;
+    for (NSNumber *n in ex_if(self).barStops) {
+        CGFloat to = n.doubleValue, at = y - top;
+        if (at > from && at < to) return top + (at - from < (to - from) / 2 || to > last + .01 ? from : to);
+        from = to;
+    }
+    return y;
+}
 /* paging / adjusted targets: a short ease-out glide to the target, reported as deceleration */
-- (void)_snapTo:(CGPoint)target {
+- (void)_snapTo:(CGPoint)target in:(double)dur {
     _decelerating = YES; update_tracking(self, YES);
     id<UIScrollViewDelegate> d = _delegate;
     if ([d respondsToSelector:@selector(scrollViewWillBeginDecelerating:)]) [d scrollViewWillBeginDecelerating:self];
     isim_ui_perf_signpost("ScrollDeceleration", 1, (__bridge void *)self);
-    CGPoint from = self.contentOffset; double start = isim_time(), dur = 0.35;
+    CGPoint from = self.contentOffset; double start = isim_time();
     __weak UIScrollView *weakSelf = self;
     _anim = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) {
         UIScrollView *s = weakSelf; if (!s) return;
@@ -529,7 +549,8 @@ int isim_ui_edge_effect_mode(UIScrollView *sv, BOOL bottom) {
     if (!sv || !objc_getAssociatedObject(sv, &k_edges)) return 0;
     UIScrollEdgeEffect *e = bottom ? sv.bottomEdgeEffect : sv.topEdgeEffect;
     if (e.hidden) return 2;
-    return [(id)e.style _isim_kind] == 2 ? 1 : 0;
+    int kind = [(id)e.style _isim_kind];
+    return kind == 2 ? 1 : kind == 1 ? 3 : 0;
 }
 
 /* ================= scroll edge element containers (iOS 26) ================= */

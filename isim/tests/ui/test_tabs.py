@@ -91,8 +91,16 @@ def test_ios27_bars(launch):
     bb = f4.get("bb-compose")
     assert bb, "bottom bar item"
     box = (round(bb[0]), round(bb[1]), int(bb[2]), int(bb[3]))
-    blue = lambda img: count_px(img, box, lambda c: c[2] > 200 and c[0] < 90)
-    assert blue(app.screenshot("bars")) > 5, "the bottom bar shows before scrolling"
+    # The glass toolbar uses the primary label colour, independent of the accent.
+    def label_pixels(img):
+        return count_px(img, box, lambda c: max(c) < 90)
+
+    assert label_pixels(app.screenshot("bars")) > 40, "the bottom bar shows before scrolling"
+    # With the tab bar hidden, the 49 pt toolbar sits above the iPhone's 34 pt home inset.
+    x, y, w, h = bb
+    assert abs(y + h / 2 - (home.height - 34 - 49 / 2)) < 1, f"Compose above the home indicator: {bb}"
+    app.tap(x + w / 2, y + h + 7)                                    # on the glass below the label
+    app.wait_log(r"^bars: compose$")
 
     app.tap_id("toolbar-overflow")
     t5 = app.wait_view(r"id=menu-Extra\b")
@@ -101,7 +109,7 @@ def test_ios27_bars(launch):
     app.wait_log(r"bars: extra")                                      # overflow menu items run
     app.wait_view(visible("bar-8"))
     app.send("swipeid bar-8 0 -200 0.4")
-    app.wait_until(lambda: blue(app.screenshot("barsmin")) == 0,
+    app.wait_until(lambda: label_pixels(app.screenshot("barsmin")) == 0,
                    what="toolbarMinimizationBehavior: the bottom bar slides away on scroll down")
     t6 = app.wait_view(r"_SUINavBar .*alpha<1")                       # the navigation bar fades on scroll down
     hair = [l for l in t6.splitlines() if re.search(r"UIView \(0 [\d.]+; \d+ x 0\.5\)", l) and "Nav" not in l]

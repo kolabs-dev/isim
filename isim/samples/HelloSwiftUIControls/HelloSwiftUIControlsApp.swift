@@ -57,7 +57,7 @@ struct SymbolsPage: View {
                 Image(systemName: "heart.circle").symbolRenderingMode(.monochrome).foregroundStyle(.blue).accessibilityIdentifier("mono")
                 Image(systemName: "heart.circle").symbolRenderingMode(.hierarchical).foregroundStyle(.blue).accessibilityIdentifier("hier")
                 Image(systemName: "heart.circle").symbolRenderingMode(.palette).foregroundStyle(.red, .green).accessibilityIdentifier("palette")
-                Image(systemName: "heart.fill").symbolRenderingMode(.multicolor).accessibilityIdentifier("multi")
+                Image(systemName: "heart.fill").symbolRenderingMode(.multicolor).foregroundStyle(.blue).accessibilityIdentifier("multi")
             }
             .font(.system(size: 60))
             HStack(spacing: 24) {
@@ -70,7 +70,7 @@ struct SymbolsPage: View {
             .foregroundStyle(.orange)
             HStack(spacing: 24) {
                 Image(systemName: "bell").imageScale(.small).accessibilityIdentifier("bell-small")
-                Image(systemName: "bell").imageScale(.medium).accessibilityIdentifier("bell-medium")
+                Image(systemName: "bell").symbolRenderingMode(.multicolor).foregroundStyle(.blue).imageScale(.medium).accessibilityIdentifier("bell-medium")
                 Image(systemName: "bell").imageScale(.large).accessibilityIdentifier("bell-large")
             }
             .font(.title)

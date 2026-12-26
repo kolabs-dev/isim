@@ -107,6 +107,7 @@ extension View {
                       minHeight: CGFloat? = nil, idealHeight: CGFloat? = nil, maxHeight: CGFloat? = nil, alignment: Alignment = .center) -> some View {
         _modify { ctx, c in
             let f = _FrameNode(path: ctx.path, child: _resolve(c, ctx.child("f")))
+            f.idealWidth = idealWidth; f.idealHeight = idealHeight
             f.minWidth = minWidth; f.maxWidth = maxWidth; f.minHeight = minHeight; f.maxHeight = maxHeight; f.alignment = alignment
             return f
         }
@@ -114,7 +115,7 @@ extension View {
     public func background<S: ShapeStyle>(_ style: S) -> some View {
         _modify { ctx, c in
             if let m = style as? Material {
-                return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _MaterialNode(path: ctx.path + "/mat", kind: .rect, material: m), child: _resolve(c, ctx.child("b")))
+                return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _MaterialNode(path: ctx.path + "/mat", kind: .rect, material: m), child: _resolve(c, ctx.child("b")._over(m)))
             }
             if let bg = _styleBackgroundNode(style, shape: Rectangle(), ctx) {         // gradients, image paint
                 return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: bg, child: _resolve(c, ctx.child("b")))
@@ -124,7 +125,11 @@ extension View {
     }
     public func background<B: View>(alignment: Alignment = .center, @ViewBuilder content: () -> B) -> some View {
         let b = content()
-        return _modify { ctx, c in _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _resolve(b, ctx.child("bg")), child: _resolve(c, ctx.child("b"))) }
+        return _modify { ctx, c in
+            let n = _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _resolve(b, ctx.child("bg")), child: _resolve(c, ctx.child("b")))
+            n.alignment = alignment
+            return n
+        }
     }
     public func cornerRadius(_ r: CGFloat) -> some View {
         _modify { ctx, c in
@@ -295,6 +300,7 @@ extension View {
             if count != 1 { return _resolve(_TapGestureContent(content: AnyView(c), count: count, action: action), ctx) }
             let b = _ButtonNode(path: ctx.path, child: _resolve(c, ctx.child("tap")), action: action, inList: ctx.environment._inList, enabled: true)
             b.accessibilityButton = false
+            b.contentOnly = !ctx.environment._inList         // (a list's row takes the tap itself)
             return b
         }
     }
@@ -329,13 +335,22 @@ final class _IgnoreSafeAreaNode: _WrapperNode {
     override var ignoresSafeArea: Bool { true }
     override var layoutPriority: Double { child.layoutPriority }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
-    override func place(_ rect: CGRect) { frame = rect; child.place(CGRect(origin: .zero, size: rect.size)) }
+    override func place(_ rect: CGRect) { frame = rect; fill(rect.size) }
+    /// During safe-area expansion SwiftUI keeps the origin it already placed.
+    /// Recentring a scaled-to-fill image here shifts its crop by half the added inset.
+    func fill(_ size: CGSize, extending: Bool = false) {
+        let s = _sizeIn(size, child)
+        let content = CGSize(width: max(s.width, size.width), height: max(s.height, size.height))
+        let room = CGRect(origin: .zero, size: size)
+        child.place(extending ? CGRect(origin: .zero, size: content) : _align(content, in: room, .center))
+    }
 }
 
 final class _FixedSizeNode: _WrapperNode {
     let horizontal: Bool, vertical: Bool
     init(path: String, horizontal: Bool, vertical: Bool, child: _Node) { self.horizontal = horizontal; self.vertical = vertical; super.init(path: path, child: child) }
     override var layoutPriority: Double { child.layoutPriority }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? { vertical ? nil : child.textHeight(fitting: height) }
     func proposal(_ p: _Proposal) -> _Proposal { _Proposal(width: horizontal ? nil : p.width, height: vertical ? nil : p.height) }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(proposal(p)) }
     override func place(_ rect: CGRect) {

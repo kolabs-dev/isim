@@ -484,12 +484,28 @@ final class _GestureNode: _WrapperNode {
         return v
     }
 }
-/// Whether a view or one of its subviews (shown, not transparent containers) covers a point (in its coordinates).
-@MainActor func _drawsAt(_ v: UIView, _ p: CGPoint) -> Bool {
-    if v.isHidden || v.alpha <= 0.01 { return false }
-    if !(v is _PassthroughView || v is _PassthroughViewBase), v.bounds.contains(p) { return true }
-    if v.clipsToBounds && !v.bounds.contains(p) { return false }
-    return v.subviews.contains { _drawsAt($0, $0.convert(p, from: v)) }
+/// Whether a point (in its coordinates) is on something a view shows, or in its contentShape. Like SwiftUI, a gesture or
+/// a plain button takes no touches in the gaps of its content: a Spacer, padding, a clear colour, outside a shape,
+/// inside a stroke. Views of unknown content (an app's UIView) take them all over.
+@MainActor func _takesTouch(_ v: UIView, _ p: CGPoint) -> Bool {
+    if v.isHidden || v.alpha <= 0 { return false }                  // (.opacity(0.001) is a common invisible target)
+    let inside = v.bounds.contains(p)
+    if v.clipsToBounds && !inside { return false }
+    if let c = v as? _SUIContentShapeView { return c.contains(p) }
+    if let c = v as? _SUIPathClipView, !c.clipPath.contains(p, eoFill: c.eoFill) { return false }
+    if let s = v as? _SUIPathView {
+        return s.ops.contains { op in op.stroke.map { op.path.strokedPath($0).contains(p) } ?? op.path.contains(p, eoFill: op.eoFill) }
+    }
+    guard v is _PassthroughView || v is _PassthroughViewBase || v is _SUIControl || v is _SUIGestureView || v is _SUIPathClipView || v is _SUIColorView else {
+        // text, images, materials, platform views, a filled shape (a rounded view)
+        let r = v.layer.cornerRadius
+        return inside && (r == 0 || UIBezierPath(roundedRect: v.bounds, cornerRadius: r).contains(p))
+    }
+    if inside, let c = v.backgroundColor, c.cgColor.alpha > 0 {
+        let r = v.layer.cornerRadius
+        if r == 0 || UIBezierPath(roundedRect: v.bounds, cornerRadius: r).contains(p) { return true }
+    }
+    return v.subviews.contains { _takesTouch($0, $0.convert(p, from: v)) }
 }
 /// The view a `.gesture` wraps: it owns the gesture's recognizers (rebuilt with the latest closures on each update).
 final class _SUIGestureView: UIView {
@@ -513,10 +529,10 @@ final class _SUIGestureView: UIView {
     var pending: (@MainActor (UIView) -> [UIGestureRecognizer])?
     /// like SwiftUI, content drawn outside the view's frame (moved by .offset, overflowing) takes the gesture too
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if let v = super.hitTest(point, with: event) { return v }
-        guard !isHidden, alpha > 0.01, isUserInteractionEnabled, !clipsToBounds else { return nil }
+        if let v = super.hitTest(point, with: event), v !== self { return v }
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled, !clipsToBounds || bounds.contains(point) else { return nil }
         for s in subviews.reversed() { if let h = s.hitTest(s.convert(point, from: self), with: event) { return h } }
-        return subviews.contains { _drawsAt($0, $0.convert(point, from: self)) } ? self : nil
+        return subviews.contains { _takesTouch($0, $0.convert(point, from: self)) } ? self : nil
     }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)

@@ -5,12 +5,16 @@ are checked in UTC (device time zone set in its own data). Port of tests/ui/inpu
 import plistlib
 import re
 
-from isimtest import visible
+import pytest
+from isimtest import ios_major, screen_frames, visible
+
+
 def test_inputs(launch, device_data):
     prefs = device_data / "Library/Preferences/.GlobalPreferences.plist"
     prefs.parent.mkdir(parents=True)
     prefs.write_bytes(plistlib.dumps({"TimeZone": "UTC"}))
-    app = launch("HelloInputs")
+    # Picker positions, caret coordinates and appearance colours below are for this preset.
+    app = launch("HelloInputs", device="iphone16pro", os_version="18")
 
     # text views
     app.wait_tap_id("bio")
@@ -75,20 +79,31 @@ def test_inputs(launch, device_data):
     app.wait_log(r"date countdown countdown 1560")                       # count-down timer
     app.wait_view(r"id=well text=#4E00D4")
 
-    # list: refresh and search
+    assert app.has(r"appearance: nav tint #FF9500, switch #AF52DE"), "UIAppearance proxies"
+    assert app.quit() == 0
+
+
+@pytest.mark.os_matrix
+def test_refresh_and_search(launch, ios):
+    app = launch("HelloInputs")
     app.wait_tap_id("tab-List")
-    app.sleep(0.5)
+    app.wait_view(visible("search-field"))
     app.drag(200, 300, 200, 560, 0.8)
     app.wait_log(r"refreshing 1")
     app.wait_view(r"id=refresh-control text=refreshing")
-    app.wait_log(r"refreshed 1, refreshing false")                       # pull to refresh
+    app.wait_log(r"refreshed 1, refreshing false")
+    resting = screen_frames(app.wait_still())["nav-bar"]
+    row = 54 if ios_major(ios) >= 26 else 44
+    assert resting[0] == 0 and resting[1] > 0 and resting[3] == row + 52 + 52, resting
+
     app.wait_tap_id("search-field")
     app.type("Ar")
     app.wait_log(r"search 'Ar' active true: 2 results")
-    app.wait_view(r'UISearchBar \(0 62; 402 x 52\) id=search-bar text="Ar" \(editing\) cancel')   # filters
+    tree = app.wait_view(r'id=search-bar text="Ar" \(editing\) cancel')
+    assert screen_frames(tree)["search-bar"] == (*resting[:3], 52), "search takes the top row"
     app.tap_id("search-cancel")
     app.wait_log(r"search cancelled")
     app.wait_log(r"search '' active false: 20 results")
-    app.wait_view(r"UINavigationBar \(0 0; 402 x 210\) id=nav-bar")      # cancel restores the navigation bar
-    assert app.has(r"appearance: nav tint #FF9500, switch #AF52DE"), "UIAppearance proxies"
+    app.wait_view(visible("nav-bar"))
+    assert screen_frames(app.wait_still())["nav-bar"] == resting, "cancel restores the full bar"
     assert app.quit() == 0

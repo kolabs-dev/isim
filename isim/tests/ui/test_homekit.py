@@ -93,7 +93,10 @@ def test_homekit_list_title(launch, device_data):
     need_apps(APP)
     home(device_data, "seed")
     app = launch(APP, env={"ISIM_HOMEKIT_PERMISSION": "allow"})
-    app.wait_view("Living Room Lamp")
+    initial = app.wait_view("Living Room Lamp")
+    # The top offset includes the inset when the list extends under the navigation bar.
+    offset = r"_SUIListScroll .* text=offset (-?[\d.]+),"
+    top = re.search(offset, initial).group(1)
     assert "alpha<1" in inline_title(app), "at the top: no inline title"
     app.drag(200, 700, 200, 300, 0.4)
     app.wait_until(lambda: "alpha<1" not in inline_title(app), what="the inline title once the large one scrolled away")
@@ -101,7 +104,7 @@ def test_homekit_list_title(launch, device_data):
     app.wait_log(r"home: reachability Bedroom Blinds false")
     app.wait_view("No Response")
     app.wait_until(lambda: "alpha<1" in inline_title(app), what="the rebuilt list at its top: no inline title")
-    assert re.search(r"_SUIListScroll .* text=offset 0,", app.view_dump()), "the rebuilt list is at its top"
+    assert re.search(offset, app.view_dump()).group(1) == top, "the rebuilt list is at its top"
     assert app.quit() == 0
 
 

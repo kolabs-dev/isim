@@ -84,8 +84,8 @@ func _sendableID(_ id: AnyHashable) -> any Hashable & Sendable { unsafeBitCast(i
     let targets = b.targets, anchor = sp.anchor
     g.postRender.append { [weak v, weak g] in
         guard let v else { return }
-        let maxX = max(0, v.contentSize.width - v.bounds.width), maxY = max(0, v.contentSize.height - v.bounds.height)
-        var off = v.contentOffset
+        let shown = v._visibleSize, maxX = max(0, v.contentSize.width - shown.width), maxY = max(0, v.contentSize.height - shown.height)
+        var off = v._visibleOrigin
         switch st.kind {
         case .automatic, .user: return
         case .edge(let e):
@@ -102,11 +102,10 @@ func _sendableID(_ id: AnyHashable) -> any Hashable & Sendable { unsafeBitCast(i
             var r = targets.first(where: { $0.1 == id })?.0
             if r == nil, let iv = g?.idViews["\(id.base)"] { r = iv.convert(iv.bounds, to: v) }
             guard let r else { NSLog("isim SwiftUI: ScrollPosition: no view with id %@", "\(id.base)"); return }
-            let a = a ?? anchor ?? UnitPoint(x: 0, y: 0)
-            if v.contentSize.height > v.bounds.height { off.y = r.minY + r.height * a.y - v.bounds.height * a.y }
-            if v.contentSize.width > v.bounds.width { off.x = r.minX + r.width * a.x - v.bounds.width * a.x }
+            v.contentOffset = v._offset(placing: r, at: a ?? anchor ?? UnitPoint(x: 0, y: 0))
+            return
         }
-        v.contentOffset = CGPoint(x: min(maxX, max(0, off.x)), y: min(maxY, max(0, off.y)))
+        v.contentOffset = v._offset(showing: off)
     }
 }
 extension _ScrollBehavior {
@@ -115,7 +114,7 @@ extension _ScrollBehavior {
     func reportScrollPosition(_ s: UIScrollView) {
         guard let sp = scrollPosition else { return }
         var st = sp.get()
-        let off = horizontal ? s.contentOffset.x : s.contentOffset.y
+        let off = horizontal ? s._visibleOrigin.x : s._visibleOrigin.y
         let id = targets.first(where: { (horizontal ? $0.0.maxX : $0.0.maxY) > off + 1 })?.1
         st.kind = .user
         st.userID = id.flatMap { ObjectIdentifier(type(of: $0.base)) == st.idType ? $0 : nil }
@@ -173,7 +172,7 @@ public struct ScrollAnchorRole: Equatable, Hashable, Sendable {
     let o = n.options
     let size = n.contentSize
     func offset(_ a: UnitPoint, _ v: UIScrollView) -> CGPoint {
-        CGPoint(x: max(0, v.contentSize.width - v.bounds.width) * a.x, y: max(0, v.contentSize.height - v.bounds.height) * a.y)
+        v._offset(showing: CGPoint(x: (v.contentSize.width - v._visibleSize.width) * a.x, y: (v.contentSize.height - v._visibleSize.height) * a.y))
     }
     if size != .zero {
         let old = v.anchoredSize
@@ -183,9 +182,10 @@ public struct ScrollAnchorRole: Equatable, Hashable, Sendable {
         } else if let old, old != size, let a = o.anchor.sizeChanges {
             g.postRender.append { [weak v] in
                 guard let v else { return }
-                let maxX = max(0, v.contentSize.width - v.bounds.width), maxY = max(0, v.contentSize.height - v.bounds.height)
-                let x = v.contentOffset.x + (size.width - old.width) * a.x, y = v.contentOffset.y + (size.height - old.height) * a.y
-                v.contentOffset = CGPoint(x: min(maxX, max(0, x)), y: min(maxY, max(0, y)))
+                let i = v.adjustedContentInset
+                let maxX = max(0, v.contentSize.width - v._visibleSize.width), maxY = max(0, v.contentSize.height - v._visibleSize.height)
+                let x = v.contentOffset.x + i.left + (size.width - old.width) * a.x, y = v._scrolledY + (size.height - old.height) * a.y
+                v.contentOffset = CGPoint(x: min(maxX, max(0, x)) - i.left, y: min(maxY, max(0, y)) - i.top)
             }
         }
     }

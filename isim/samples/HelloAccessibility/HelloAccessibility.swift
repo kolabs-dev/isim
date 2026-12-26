@@ -91,7 +91,7 @@ struct EnvProbe868: View {
 }
 
 final class AccessibilityViewController: UIViewController {
-    let heading = UILabel(), play = UIButton(type: .system), wifi = UISwitch(), volume = UISlider(), body = UILabel()
+    let heading = UILabel(), play = UIButton(type: .system), wifi = UISwitch(), volume = UISlider(), body = UILabel(), mixed = UILabel()
     let message = UILabel(), announce = UIButton(type: .system), chart = StepsChart(frame: .zero)
 
     override func viewDidLoad() {
@@ -135,7 +135,13 @@ final class AccessibilityViewController: UIViewController {
         body.numberOfLines = 0
         body.accessibilityIdentifier = "body"
         body.frame = CGRect(x: 20, y: 330, width: w, height: 100)
-        [heading, play, wifi, volume, message, chart, announce, body].forEach(view.addSubview)
+        let title = NSMutableAttributedString(string: "Large ", attributes: [.font: UIFont.preferredFont(forTextStyle: .title1)])
+        title.append(NSAttributedString(string: "and fixed", attributes: [.font: UIFont.systemFont(ofSize: 11)]))
+        mixed.attributedText = title
+        mixed.adjustsFontForContentSizeCategory = true
+        mixed.isAccessibilityElement = false
+        mixed.frame = CGRect(x: 180, y: 720, width: w - 160, height: 40)
+        [heading, play, wifi, volume, message, chart, announce, body, mixed].forEach(view.addSubview)
 
         let host = UIHostingController(rootView: SwiftUIPart())
         addChild(host)
@@ -153,11 +159,21 @@ final class AccessibilityViewController: UIViewController {
 
         report("launch")
         NotificationCenter.default.addObserver(forName: UIContentSizeCategory.didChangeNotification, object: nil, queue: nil) { [weak self] n in
-            MainActor.assumeIsolated { self?.report("changed to \(UIApplication.shared.preferredContentSizeCategory.rawValue)") }
+            MainActor.assumeIsolated {
+                self?.report("changed to \(UIApplication.shared.preferredContentSizeCategory.rawValue)")
+                self?.reportFonts()
+            }
         }
         NotificationCenter.default.addObserver(forName: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil, queue: nil) { _ in
             print("voiceover running \(UIAccessibility.isVoiceOverRunning)")
         }
+    }
+    /// the size of each part of the attributed label
+    func reportFonts() {
+        guard let text = mixed.attributedText else { return }
+        var sizes: [String] = []
+        text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { f, _, _ in sizes.append("\(Int((f as! UIFont).pointSize))") }
+        print("mixed fonts \(sizes.joined(separator: " "))")
     }
     func report(_ when: String) {
         let metrics = UIFontMetrics(forTextStyle: .body).scaledValue(for: 10)

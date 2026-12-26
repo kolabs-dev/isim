@@ -5,31 +5,30 @@ index and row prefetching. Port of tests/ui/table.sh."""
 import re
 
 import pytest
-from isimtest import count_px, rgb
+from isimtest import count_px, screen_frames
 
 
-def sticky_header(dump):
-    """A plain section header pinned under the navigation bar: its y is the content offset plus the 106 pt bar."""
+def sticky_header(dump, top):
+    """A plain section header pinned under the navigation bar: its y is the content offset plus the bar."""
     off = 0
     for line in dump.splitlines():
         m = re.search(r"UITableView \(.*offset (-?[0-9.]+)", line)
         if m:
             off = float(m.group(1))
         h = re.search(r"UITableViewHeaderFooterView \(0 (-?[0-9.]+);", line)
-        if h and off > 500 and 105.5 < float(h.group(1)) - off < 106.5:
+        if h and off > 500 and abs(float(h.group(1)) - off - top) < 0.5:
             return True
     return False
 
 
 @pytest.mark.os_matrix
 def test_table(launch, ios):
-    if ios[0] == "17":
-        pytest.skip("not run under iOS 17 (as in the shell suite)")
     app = launch("HelloTable")
     first = app.wait_view(r"id=row-note")
     assert "id=row-Fruit1" in first and "text=sweet" in first, "rows with subtitle cells"
-    assert re.search(r"UITableViewCell \(0 [0-9.]+; 402 x (8[0-9]|9[0-9])\) id=row-note", first), \
-        "self-sizing multi-line row"
+    frames = screen_frames(first)
+    _, _, width, height = frames["row-note"]
+    assert 80 <= height < 100, "self-sizing multi-line row"
     app.tap_id("row-Fruit3")
     app.wait_log(r"selected Fruit 3")                                   # row selection
     app.wait_log(r"highlighted Fruit 3")                                # didHighlightRowAt (#872)
@@ -45,8 +44,12 @@ def test_table(launch, ios):
     app.wait_still()
     app.tap_id("bar-Edit")
     app.wait_log(r"editing true table true")
-    editing = app.wait_view(r"UITableViewCell \(0 [0-9.]+; 402 x 10[0-9]\) id=row-note",
-                            what="edit mode re-sizes rows")
+    # Editing narrows the text by 38 pt. With some fonts three lines still fit.
+    editing = app.wait_still()
+    note = re.search(r"id=row-note\n.*?UILabel \(20 11; ([\d.]+) x ([\d.]+)\) text=A long note", editing, re.S)
+    assert note and float(note[1]) <= width - 38 - 40, "text fits beside the edit control"
+    edited = screen_frames(editing)["row-note"][3]
+    assert edited == float(note[2]) + 22 and edited >= height, "row fits the text plus vertical margins"
     app.screenshot("editing")
     app.tap_id("bar-Done")
     app.wait_log(r"editing false table false")                          # edit mode (editButtonItem)
@@ -75,7 +78,8 @@ def test_table(launch, ios):
     app.wait_log(r"open name")
     app.wait_log(r"primary action name, selected none")                 # performPrimaryActionForRowAt (#872)
     app.wait_still()
-    app.tap(355, 262)
+    x, y, w, h = screen_frames(app.view_dump())["set-plan"]
+    app.tap(x + w - 31, y + h / 2)
     app.wait_log(r"detail button row 1")                                # disclosure row + detail button
     app.tap_id("tab-Diffable")
     app.wait_tap_id("bar-Odd")
@@ -83,15 +87,17 @@ def test_table(launch, ios):
     assert app.quit() == 0, "exits cleanly"
     cells = re.search(r"cells created ([0-9]+)", app.log)
     assert cells and int(cells.group(1)) < 30 and re.search(r"visible [1-9]", app.log), "cells are reused"
-    assert sticky_header(scrolled), "sticky section header"
+    bar = frames["nav-bar"]
+    assert sticky_header(scrolled, bar[1] + bar[3]), "sticky section header"
 
     # leading swipe actions, the section index and prefetching (a fresh launch)
     app = launch("HelloTable")
     app.wait_view(r"id=row-Fruit5")
     app.send("swipeid row-Fruit5 150 0 0.3")
     pin = app.wait_view(r"id=swipe-Pin")
-    leading = app.wait_shot(lambda s: (c := rgb(s, 30, 510))[0] > 230 and c[1] < 215 and c[2] < 150,
-                            "leading swipe action button (pixels)")
+    box = tuple(map(int, screen_frames(pin)["swipe-Pin"]))
+    orange = lambda c: c[0] > 230 and c[1] < 215 and c[2] < 150
+    app.wait_shot(lambda shot: count_px(shot, box, orange) > box[2] * box[3] / 2, "leading swipe action button")
     app.tap_id("swipe-Pin")
     app.wait_log(r"pinned Fruit 5")
     app.wait_still()
@@ -112,7 +118,7 @@ def test_table(launch, ios):
     assert app.quit() == 0, "exits cleanly"
     assert re.search(r"_IsimTableIndexView \([0-9.]+ [0-9.]+; 16 x [0-9.]+\) id=isim-section-index", index) and \
         "id=isim-index-search" in index and \
-        count_px(shot, (386, 420, 16, 55), lambda c: c[0] > 120 and c[2] > 200 and c[1] < 120) > 5, \
+        count_px(shot, (shot.width - 16, shot.height // 2 - 17, 16, 55), lambda c: c[0] > 120 and c[2] > 200 and c[1] < 120) > 5, \
         "section index: titles, magnifier, jumps to sections"
     assert re.search(r"^prefetch [0-9]+ rows from 0/", app.log, re.M) and \
         re.search(r"^prefetch [0-9]+ rows from 1/", app.log, re.M), \

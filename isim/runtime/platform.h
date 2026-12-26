@@ -43,6 +43,8 @@ int isim_restart_self(char *const *argv);
 /* shared memory: an object of `size` bytes another process maps too (pass the handle in isim_spawn's keep and its
  * number to the child); returns the handle, or -1 */
 int isim_shm_create(const char *name, size_t size);
+/* a path libraries in this process can open the object by, while its handle is open; 0 on failure */
+int isim_shm_path(int handle, char *buf, size_t cap);
 /* maps a shared-memory handle (from isim_shm_create, here or in the parent); NULL on failure */
 void *isim_shm_map(int handle, size_t size, int writable);
 void isim_shm_unmap(void *p, size_t size);
@@ -54,3 +56,6 @@ int isim_ipc_pair(int handles[2], int packets);
 /* a control channel at path (a FIFO): other processes write command lines to it, the device reads them
  * (ISIM_CONTROL, `isim send`); returns 0, or -1 */
 int isim_ctl_create(const char *path);
+
+/* Number of logical CPUs this thread can run on. Use one worker if the limit is unknown. */
+int isim_available_cpus(void);

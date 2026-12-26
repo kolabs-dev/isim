@@ -91,7 +91,8 @@ UIViewController *isim_ui_status_bar_owner(UIViewController *root, BOOL hidden) 
     UIViewController *vc = root;
     for (UIViewController *p = root.presentedViewController; p; p = p.presentedViewController) {
         UIModalPresentationStyle s = p.modalPresentationStyle;
-        BOOL partial = s == UIModalPresentationFormSheet || s == UIModalPresentationPopover || s == UIModalPresentationOverCurrentContext
+        BOOL partial = s == UIModalPresentationAutomatic || s == UIModalPresentationPageSheet || s == UIModalPresentationFormSheet
+                    || s == UIModalPresentationPopover || s == UIModalPresentationOverCurrentContext
                     || s == UIModalPresentationCurrentContext || s == UIModalPresentationCustom;
         if (!partial || p.modalPresentationCapturesStatusBarAppearance) vc = p;
     }

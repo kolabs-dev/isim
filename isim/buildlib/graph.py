@@ -63,17 +63,22 @@ def pkg(*mods, flags="--cflags --libs"):
     return shlex.split(r.stdout) if r.returncode == 0 else None
 
 
-def host_runtime(c):
-    """isim-runtime (the loader and every host library) and the optional WebKitGTK helper"""
-    n = c.n
+def host_flags():
     mods = "sdl3 cairo pangocairo pangoft2 fontconfig librsvg-2.0 gdk-pixbuf-2.0"
     cflags, libs = pkg(*mods.split(), flags="--cflags"), pkg(*mods.split(), flags="--libs")
     if cflags is None or libs is None:
         raise SystemExit(f"build.py: pkg-config cannot find {mods} (see the README for the packages)")
+    return cflags, [*libs, "-lm", "-lpthread", "-ldl"]
+
+
+def host_runtime(c):
+    """isim-runtime (the loader and every host library) and the optional WebKitGTK helper"""
+    n = c.n
+    cflags, libs = host_flags()
     objs = [c.compile(s, f"{OUT}/obj/host/{os.path.basename(s)}.o",
                       [c.cc, "-O2", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", *C_WERROR, "-std=gnu11", *cflags])
             for s in host_sources(c)]
-    n.build(f"{OUT}/bin/isim-runtime", [c.cc, "-o", f"{OUT}/bin/isim-runtime", *objs, *libs, "-lm", "-lpthread", "-ldl"],
+    n.build(f"{OUT}/bin/isim-runtime", [c.cc, "-o", f"{OUT}/bin/isim-runtime", *objs, *libs],
             inputs=objs, desc="LINK isim-runtime")
     targets = [f"{OUT}/bin/isim-runtime"]
     web = pkg("webkitgtk-6.0", "gtk4")

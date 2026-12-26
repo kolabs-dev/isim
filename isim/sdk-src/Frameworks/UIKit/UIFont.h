@@ -26,5 +26,7 @@ UIKIT_EXTERN const UIFontTextStyle UIFontTextStyleExtraLargeTitle API_AVAILABLE(
 @property (nonatomic, readonly, strong) NSString *fontName;
 @property (nonatomic, readonly) CGFloat pointSize;
 @property (nonatomic, readonly) CGFloat ascender, descender, capHeight, xHeight, lineHeight, leading;
+- (UIFont *)_isim_fontWithExtraLeading:(CGFloat)leading;    /* isim: this font with more space between its lines (SwiftUI lineSpacing) */
+- (CGFloat)_isim_advanceOfText:(NSString *)text;             /* isim: how far one line moves the pen, not rounded */
 @end
 NS_ASSUME_NONNULL_END

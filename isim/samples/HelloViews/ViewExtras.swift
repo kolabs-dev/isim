@@ -102,7 +102,11 @@ final class ViewsViewController: UIViewController {
         log("margins preserved \(Int(marginLabel.frame.minX))")
         log("safe area margins \(unsafe.insetsLayoutMarginsFromSafeArea) \(Int(unsafe.layoutMarginsGuide.layoutFrame.minY))")
         log("alignment frame x \(Int(aligned.frame.minX)) width \(Int(aligned.frame.width))")
-        let refBaseline = reference.frame.minY + reference.font.ascender, innerBaseline = baseline.frame.minY + baseline.inner.frame.minY + baseline.inner.font.ascender
+        // A single-line label centres its line vertically, even when the box is taller than the line.
+        func firstBaseline(_ label: UILabel) -> CGFloat {
+            label.frame.midY - label.font.lineHeight / 2 + label.font.ascender
+        }
+        let refBaseline = firstBaseline(reference), innerBaseline = baseline.frame.minY + firstBaseline(baseline.inner)
         log("baseline view \(baseline.forFirstBaselineLayout === baseline.inner) aligned \(abs(refBaseline - innerBaseline) < 1)")
         log("affecting horizontal \(aligned.constraintsAffectingLayout(for: .horizontal).count) ambiguous \(aligned.hasAmbiguousLayout)")
         updating.setNeedsUpdateConstraints()

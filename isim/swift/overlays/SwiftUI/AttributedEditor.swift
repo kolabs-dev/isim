@@ -65,8 +65,8 @@ struct _AttributedEditor: View, _PrimitiveView {
     var body: Never { fatalError() }
     func _makeNode(_ ctx: _Context) -> _Node {
         let n = _AttributedEditorNode(path: ctx.path, text: text, selection: selection?.wrappedValue)
-        n.baseFont = (ctx.environment.font ?? .body).uiFont
-        n.baseColor = (ctx.environment._foreground ?? .primary).uiColor
+        n.baseFont = (ctx.environment.font ?? .body).uiFont(ctx.environment.dynamicTypeSize)
+        n.baseColor = (ctx.environment._ink).uiColor
         n.keyboardDismiss = ctx.environment._scrollOptions.keyboard
         n.constraints = ctx.environment._formattingConstraints
         return n

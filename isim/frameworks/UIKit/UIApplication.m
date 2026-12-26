@@ -219,6 +219,8 @@ NSNotificationName const UIScreenReferenceDisplayModeStatusDidChangeNotification
     __weak UIViewController *_parent;
     UIViewController *_presented;
     __weak UIViewController *_presenting;
+    NSMutableArray<UIViewController *> *_hosted; __weak UIViewController *_host;    /* presented by a controller further down */
+    BOOL _modal;                                    /* presented, even if the presenter is gone by now */
     UINavigationItem *_navItem;
     int _appearance;   /* 0 none, 1 will appear, 2 appeared */
     UIView *_sheetContainer, *_sheetDim, *_sheetBehind;       /* page-sheet presentation */
@@ -382,9 +384,27 @@ static UIViewController *system_gesture_owner(BOOL home) {
 - (void)didMoveToParentViewController:(UIViewController *)p {}
 
 /* modal presentation: page sheets (automatic/pageSheet/formSheet) or full-screen covers in the presenter's window */
-- (UIViewController *)presentedViewController { return _presented; }
+/* UIKit presents from the top of the presenter's hierarchy (or, for the current-context styles, the controller that
+   defines the context), so that container and everything in it report the presented controller too. The walk stops at a
+   controller that is itself presented: what lies above it belongs to its presenter. */
+- (UIViewController *)presentedViewController {
+    for (UIViewController *x = self; x; x = x->_modal ? nil : x->_parent) {
+        UIViewController *p = x->_presented ?: x->_hosted.lastObject;
+        if (p) return p;
+    }
+    return nil;
+}
 - (void)_isim_setPresented:(UIViewController *)p { _presented = p; }
-- (void)_isim_setPresenting:(UIViewController *)p { _presenting = p; }
+- (void)_isim_setPresenting:(UIViewController *)p {
+    UIViewController *host = _host;
+    if (host) [host->_hosted removeObjectIdenticalTo:self];
+    _presenting = p; _modal = p != nil;
+    host = p ? isim_ui_presentation_host(p, self.modalPresentationStyle) : nil;
+    _host = host != p ? host : nil;                 /* (the presenter has it in _presented) */
+    if (!_host) return;
+    if (!host->_hosted) host->_hosted = [NSMutableArray array];
+    [host->_hosted addObject:self];
+}
 - (UIViewController *)presentingViewController { return _presenting; }
 - (BOOL)_isim_presentsAsSheet {
     if ([self isKindOfClass:NSClassFromString(@"UIAlertController")]) return NO;
@@ -402,11 +422,14 @@ static CGRect sheet_frame(UIViewController *vc, CGRect b) {
     return CGRectMake(0, top, b.size.width, b.size.height - top);
 }
 - (void)presentViewController:(UIViewController *)vc animated:(BOOL)a completion:(void (^)(void))done {
-    if (_presented) { [_presented presentViewController:vc animated:a completion:done]; return; }
+    UIViewController *current = self.presentedViewController;      /* includes a child presenting over this container */
+    if (current) { [current presentViewController:vc animated:a completion:done]; return; }
     UIWindow *w = _view.window;
     if (!w) { NSLog(@"isim: presentViewController: presenter is not in a window"); return; }
+    for (UIViewController *x = self; x; x = x->_parent ?: x->_presenting) if (x == vc)      /* itself, or what it is in */
+        [NSException raise:NSInvalidArgumentException format:@"Application tried to present modally an active controller %@.", vc];
     if (isim_ui_present(self, vc, a, done)) return;            /* UIPresentation.m: everything but alerts */
-    _presented = vc; vc->_presenting = self;
+    _presented = vc; [vc _isim_setPresenting:self];
     UIView *v = vc.view;
     if (!v.backgroundColor) v.backgroundColor = UIColor.systemBackgroundColor;
     if ([vc isKindOfClass:NSClassFromString(@"UIAlertController")]) {       /* like UIKit: the tint behind an alert dims */
@@ -465,14 +488,20 @@ static CGRect sheet_frame(UIViewController *vc, CGRect b) {
 - (void)dismissViewControllerAnimated:(BOOL)a completion:(void (^)(void))done {
     if (isim_ui_dismiss(self, a, done)) return;                /* presented by UIPresentation.m */
     /* like UIKit: a child controller (e.g. the root of a presented navigation controller) forwards to its parent */
-    if (!_presented && !_presenting && self.parentViewController) { [self.parentViewController dismissViewControllerAnimated:a completion:done]; return; }
-    UIViewController *target = _presented ?: self;
-    UIViewController *presenter = _presented ? self : _presenting;
+    UIViewController *presented = self.presentedViewController;
+    if (!presented && !_modal) {
+        if (_parent) [_parent dismissViewControllerAnimated:a completion:done];
+        else if (done) dispatch_async(dispatch_get_main_queue(), done);      /* a window's root stays */
+        return;
+    }
+    UIViewController *target = presented ?: self;
+    UIViewController *presenter = target->_presenting;
     UIView *dimmed = objc_getAssociatedObject(target, "isim_dimmed");
     if (dimmed) { dimmed.tintAdjustmentMode = UIViewTintAdjustmentModeAutomatic; objc_setAssociatedObject(target, "isim_dimmed", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    if (target->_presented) { [target dismissViewControllerAnimated:NO completion:nil]; }      /* nested presentations go too */
+    if (target.presentedViewController) { [target dismissViewControllerAnimated:NO completion:nil]; }      /* nested presentations go too */
     UIView *container = target->_sheetContainer, *dim = target->_sheetDim, *behind = target->_sheetBehind, *v = target.view;
-    if (presenter) { presenter->_presented = nil; target->_presenting = nil; }
+    if (presenter) presenter->_presented = nil;
+    [target _isim_setPresenting:nil];
     container.userInteractionEnabled = NO;              /* touches reach the presenter while the sheet leaves */
     void (^finish)(BOOL) = ^(BOOL f) {
         [target _isim_appear:NO];

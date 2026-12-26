@@ -33,6 +33,11 @@ DEFAULT_DEVICE = os.environ.get("ISIM_TEST_DEVICE", "iphone16pro")
 TIMEOUT = float(os.environ.get("ISIM_TEST_WAIT", "10")) * float(os.environ.get("ISIM_WAIT_SCALE", "1"))
 
 
+def ios_major(ios) -> int:
+    """Major release from the ios fixture, including --os with a minor version."""
+    return int(str(ios[0] or "18").split(".")[0])
+
+
 @dataclass
 class Element:
     """One line of the accessibility snapshot (see frameworks/UIKit/UIAXSnapshot.m)."""

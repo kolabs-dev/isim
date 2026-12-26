@@ -20,15 +20,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+ISIM_GUEST_ABI int isim_os_version(void);
 cairo_t *isim_host_cairo(void);
+int isim_host_on_glass(double x, double y, double w, double h);   /* ink there is mixed with the glass in its own way: */
+int isim_host_bar_ink(const double *rgba);
+void isim_host_pop_ink(int on);                                /* pushed as a group, it is put there with this */
 
 #include "host_symbols.inc"
 
 enum { IMG_RASTER = 1, IMG_SVG, IMG_PROC };
-enum { PROC_NUM_CIRCLE = 1, PROC_CHECK_CIRCLE, PROC_GRID, PROC_PLACEHOLDER, PROC_KB_DOWN, PROC_GLOBE, PROC_CIRCLE, PROC_MINUS_CIRCLE, PROC_UPDOWN, PROC_ELLIPSIS, PROC_GLYPH };
+enum { PROC_NUM_CIRCLE = 1, PROC_CHECK_CIRCLE, PROC_GRID, PROC_PLACEHOLDER, PROC_KB_DOWN, PROC_GLOBE, PROC_CIRCLE, PROC_MINUS_CIRCLE, PROC_ELLIPSIS, PROC_GLYPH };
 struct img { int kind; cairo_surface_t *surf; RsvgHandle *svg; double w, h; int proc, fill; char text[8];
-             const struct glyph *g; int encl, slash; };      /* PROC_GLYPH: glyph, text or svg (Adwaita) + variants */
-static int symbol_weight;                                     /* UIImage.SymbolWeight of the symbol being drawn */
+             const struct glyph *g; const struct symbol_fit *fit; const struct symbol_box *box; int encl, slash; };      /* PROC_GLYPH: glyph, text or svg (Adwaita) + variants */
+static _Thread_local int symbol_scale;                                      /* its UIImage.SymbolScale (0 unspecified, 1 small, 2 medium, 3 large) */
+static _Thread_local double symbol_points;                                  /* and point size, 0 unspecified */
+static _Thread_local int symbol_weight;                                     /* UIImage.SymbolWeight of the symbol being drawn */
 static struct img *imgs; static int nimgs, capimgs;
 
 static int new_img(struct img v) {
@@ -218,7 +224,6 @@ static const struct { const char *sf, *adw; } symbol_map[] = {
     { "paperclip", "status/mail-attachment-symbolic" }, { "arrowshape.turn.up.right", "actions/mail-forward-symbolic" },
     { "arrowshape.turn.up.left.2", "actions/mail-reply-all-symbolic" }, { "folder.badge.plus", "actions/folder-new-symbolic" },
     { "doc.badge.plus", "actions/document-new-symbolic" }, { "person.badge.plus", "actions/contact-new-symbolic" },
-    { "sidebar.left", "actions/sidebar-show-symbolic" }, { "sidebar.right", "actions/sidebar-show-right-symbolic" },
     { "square.on.square", "actions/edit-copy-symbolic" }, { "arrow.up.left.and.arrow.down.right", "actions/view-fullscreen-symbolic" },
     { "arrow.down.right.and.arrow.up.left", "actions/view-restore-symbolic" }, { "pin", "actions/view-pin-symbolic" },
     { "calendar.badge.plus", "actions/appointment-new-symbolic" }, { "phone.down", "actions/call-stop-symbolic" },
@@ -232,7 +237,7 @@ static const struct { const char *sf, *adw; } symbol_map[] = {
     { "newspaper", "mimetypes/x-office-document-symbolic" }, { "tray", "places/folder-symbolic" },
     { "tray.full", "places/folder-documents-symbolic" }, { "cpu", "devices/media-flash-symbolic" },
     { "memorychip", "devices/media-flash-symbolic" }, { "square.and.arrow.down.on.square", "places/folder-download-symbolic" },
-    { "figure.walk", "categories/emoji-people-symbolic" }, { "car", "categories/emoji-travel-symbolic" },
+    { "figure.walk", "categories/emoji-people-symbolic" },
     { "tram", "categories/emoji-travel-symbolic" }, { "bus", "categories/emoji-travel-symbolic" },
     { "sportscourt", "categories/emoji-activities-symbolic" }, { "figure.run", "categories/emoji-activities-symbolic" },
     { "tshirt", "categories/emoji-objects-symbolic" }, { "hare", "categories/emoji-nature-symbolic" },
@@ -250,7 +255,6 @@ static const struct { const char *sf, *adw; } symbol_map[] = {
 static int proc_symbol(int proc, int fill, const char *text, double *w, double *h) {
     struct img v = { .kind = IMG_PROC, .w = 1.2, .h = 1.2, .proc = proc, .fill = fill };
     if (proc == PROC_KB_DOWN) { v.w = 1.45; v.h = 1.2; }
-    if (proc == PROC_UPDOWN) { v.w = 0.62; v.h = 1.0; }
     if (proc == PROC_ELLIPSIS && fill < 2) { v.w = 1.2; v.h = 0.3; }
     snprintf(v.text, sizeof v.text, "%s", text ? text : "");
     *w = v.w; *h = v.h;
@@ -285,6 +289,7 @@ ISIM_GUEST_ABI int isim_image_symbol_variable(const char *name, double value, do
 
 /* SF Symbol substitute. Size is relative to a 1pt font (multiply by the point size). */
 ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h) {
+    if (!strcmp(name, "calendar.fill")) return 0;                /* iOS has no such symbol (checked on an iPhone), only "calendar" */
     char base[128]; snprintf(base, sizeof base, "%s", name);
     int fill = 0; size_t n = strlen(base);
     if (n > 5 && !strcmp(base + n - 5, ".fill")) { fill = 1; base[n - 5] = 0; n -= 5; }
@@ -292,14 +297,9 @@ ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h) {
         char num[4] = {0}; memcpy(num, base, n - 7);
         if (strspn(num, "0123456789") == strlen(num)) return proc_symbol(PROC_NUM_CIRCLE, fill, num, w, h);
     }
-    if (!strcmp(base, "checkmark.circle")) return proc_symbol(PROC_CHECK_CIRCLE, fill, NULL, w, h);
-    if (!strcmp(base, "circle")) return proc_symbol(PROC_CIRCLE, fill, NULL, w, h);
-    if (!strcmp(base, "minus.circle")) return proc_symbol(PROC_MINUS_CIRCLE, fill, NULL, w, h);
     if (!strncmp(base, "circle.grid.3x3", 15)) return proc_symbol(PROC_GRID, 1, NULL, w, h);
     if (!strcmp(base, "globe")) return proc_symbol(PROC_GLOBE, 0, NULL, w, h);
     if (!strcmp(base, "keyboard.chevron.compact.down")) return proc_symbol(PROC_KB_DOWN, 0, NULL, w, h);
-    if (!strcmp(base, "chevron.up.chevron.down")) return proc_symbol(PROC_UPDOWN, 0, NULL, w, h);    /* menu pickers */
-    if (!strcmp(base, "ellipsis")) return proc_symbol(PROC_ELLIPSIS, 0, NULL, w, h);
     if (!strcmp(base, "ellipsis.circle")) return proc_symbol(PROC_ELLIPSIS, fill ? 3 : 2, NULL, w, h);
     /* procedural glyphs: the whole name, then glyph + enclosure / slash */
     const struct glyph *g = find_glyph(base);
@@ -315,6 +315,11 @@ ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h) {
     if (g || text) {
         int hd = proc_symbol(PROC_GLYPH, fill, text, w, h);
         struct img *im = get(hd); im->g = g; im->encl = encl; im->slash = slash;
+        if (g && !slash && n > 7 && !strcmp(base + n - 7, ".circle")) im->box = find_box(name);
+        if (!text && !slash && (im->fit = find_fit(encl == ENCL_CIRCLE ? "circle" : base))) {
+            im->box = find_box(name);
+            *w = im->w = im->fit->w; *h = im->h = im->fit->h;
+        }
         return hd;
     }
     /* Adwaita: the whole name, the name without .fill, then the inner name in a drawn enclosure */
@@ -341,13 +346,39 @@ ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h) {
     return proc_symbol(PROC_PLACEHOLDER, 0, NULL, w, h);
 }
 
-static int symbol_part;               /* draw_symbol's part while a layered symbol draws (0: whole) */
+/* A symbol's image at a point size, weight (UIImageSymbolWeight) and scale (1 small, 2 medium, 3 large): width, height and
+   baseline above its bottom, in points; 0 if isim does not know iOS's. */
+ISIM_GUEST_ABI int isim_image_symbol_size(int hd, double pt, int weight, int scale, double size[3]) {
+    struct img *im = get(hd);
+    if (!im || !(pt > 0)) return 0;
+    /* UIKit knows whether the app opted out of glass. The older design uses a scaled point size
+       and leaves half a point at 17 pt around fitted glyphs, without the new image margins. */
+    if (scale == 0) {
+        if (!im->fit) return 0;
+        /* On pre-glass systems keep the original procedural glyph advance.
+           An app opting out on a newer system still uses fitted artwork. */
+        if (isim_os_version() < 260000) {
+            size[0] = size[1] = 1.2 * pt;
+            size[2] = 0;
+            return 1;
+        }
+        size[0] = (im->fit->w + 1 / 34.) * pt;
+        size[1] = (im->fit->h + 1 / 34.) * pt;
+        size[2] = 0;
+        return 1;
+    }
+    if (!im->box) return 0;
+    symbol_box_size(im->box, pt, weight, scale >= 1 && scale <= 3 ? scale : 2, size);
+    return 1;
+}
+
+static _Thread_local int symbol_part;               /* draw_symbol's part while a layered symbol draws (0: whole) */
 static void draw_proc(cairo_t *c, struct img *im, double w, double h) {
     double s = fmin(w, h), cx = w / 2, cy = h / 2, r = s / 2 - s * 0.06, lw = s * 0.085;
     cairo_set_line_width(c, lw); cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND); cairo_set_line_join(c, CAIRO_LINE_JOIN_ROUND);
     switch (im->proc) {
     case PROC_GLYPH:
-        draw_symbol(c, im->g, im->text[0] ? im->text : NULL, im->svg, im->fill, im->encl, im->slash, w, h, symbol_weight_factor(symbol_weight), symbol_part);
+        draw_symbol(c, im->g, im->fit, im->box ? box_em(im->box, w, h, symbol_weight, symbol_scale, symbol_points) : im->fit ? fit_em(im->fit, w, h, symbol_weight) : fmin(w / im->w, h / im->h), im->text[0] ? im->text : NULL, im->svg, im->fill, im->encl, im->slash, w, h, symbol_weight_factor(symbol_weight), symbol_scale == 3 ? 1.28 : symbol_scale == 1 ? .86 : 1, symbol_part);
         break;
     case PROC_NUM_CIRCLE: case PROC_CHECK_CIRCLE:
         cairo_new_sub_path(c); cairo_arc(c, cx, cy, r, 0, 2 * M_PI);
@@ -387,13 +418,6 @@ static void draw_proc(cairo_t *c, struct img *im, double w, double h) {
         cairo_fill(c);
         cairo_set_operator(c, CAIRO_OPERATOR_OVER);
         break; }
-    case PROC_UPDOWN:
-        cairo_set_line_width(c, lw * 1.1);
-        cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND); cairo_set_line_join(c, CAIRO_LINE_JOIN_ROUND);
-        cairo_move_to(c, w * 0.12, h * 0.38); cairo_line_to(c, w * 0.5, h * 0.14); cairo_line_to(c, w * 0.88, h * 0.38);
-        cairo_move_to(c, w * 0.12, h * 0.62); cairo_line_to(c, w * 0.5, h * 0.86); cairo_line_to(c, w * 0.88, h * 0.62);
-        cairo_stroke(c);
-        break;
     case PROC_KB_DOWN: {
         double kw = w * 0.9, kh = h * 0.52, kx = (w - kw) / 2, ky = h * 0.04, rr = kh * 0.18;
         cairo_set_line_width(c, lw * 0.8);
@@ -437,12 +461,46 @@ static void draw_proc(cairo_t *c, struct img *im, double w, double h) {
     }
 }
 
+double isim_host_device_scale(void);
 /* Draws image `h` into (x, y, w, h) in current user space. tint (rgba) != NULL renders it as a template. */
 ISIM_GUEST_ABI void isim_image_draw(int hd, double x, double y, double w, double h, const double *tint, double alpha) {
     struct img *im = get(hd); cairo_t *c = isim_host_cairo();
     if (!im || !c || w <= 0 || h <= 0) return;
     cairo_save(c);
     cairo_translate(c, x, y);
+    /* Cairo sizes the group from the clip, which can be the whole window
+       even for a small symbol. Allow a full extra symbol for stroke overhang.
+       Procedural drawing already clears the current path below. */
+    if (im->kind == IMG_PROC && !im->svg && !im->text[0] &&
+        w >= 1 && h >= 1 && w <= 128 && h <= 128 && w <= 2 * h && h <= 2 * w &&
+        cairo_get_operator(c) == CAIRO_OPERATOR_OVER) {
+        /* A rotated clip can change Cairo's antialiasing on diagonal strokes. */
+        cairo_matrix_t m;
+        cairo_get_matrix(c, &m);
+        if (m.xy == 0 && m.yx == 0) {
+            cairo_new_path(c);
+            /* on whole pixels, which costs no antialiasing */
+            double x0 = floor(m.x0 - w * fabs(m.xx)), y0 = floor(m.y0 - h * fabs(m.yy)), x1 = ceil(m.x0 + 2 * w * fabs(m.xx)), y1 = ceil(m.y0 + 2 * h * fabs(m.yy));
+            if (m.xx < 0) { x0 = floor(m.x0 + 2 * w * m.xx); x1 = ceil(m.x0 - w * m.xx); }
+            if (m.yy < 0) { y0 = floor(m.y0 + 2 * h * m.yy); y1 = ceil(m.y0 - h * m.yy); }
+            cairo_identity_matrix(c);
+            cairo_rectangle(c, x0, y0, x1 - x0, y1 - y0);
+            cairo_set_matrix(c, &m);
+            cairo_clip(c);
+        }
+    }
+    /* A symbol is a picture with pixels of its own. Where they lie between the screen's, they are blended like any picture's.
+       A window with fewer pixels than the device draws the symbol for those instead. */
+    cairo_matrix_t m; cairo_get_matrix(c, &m);
+    double left = m.x0, top = m.y0, ax, ay;
+    cairo_surface_get_device_offset(cairo_get_group_target(c), &ax, &ay);
+    left += ax; top += ay; left -= floor(left + 1 / 64.); top -= floor(top + 1 / 64.);
+    int between = im->kind == IMG_PROC && m.xy == 0 && m.yx == 0 && fmin(m.xx, m.yy) > .999 * isim_host_device_scale() && (left > 1 / 32. || top > 1 / 32.);
+    if (between) {
+        cairo_matrix_t whole = m;
+        whole.x0 = round(m.x0 - left); whole.y0 = round(m.y0 - top);
+        cairo_save(c); cairo_set_matrix(c, &whole);
+    }
     cairo_push_group(c);
     if (im->kind == IMG_PROC) {
         cairo_set_source_rgba(c, 0, 0, 0, 1);
@@ -455,22 +513,36 @@ ISIM_GUEST_ABI void isim_image_draw(int hd, double x, double y, double w, double
         cairo_scale(c, w / im->w, h / im->h);
         cairo_set_source_surface(c, im->surf, 0, 0);
         cairo_pattern_set_filter(cairo_get_source(c), CAIRO_FILTER_GOOD);
-        cairo_paint(c);
+        cairo_pattern_set_extend(cairo_get_source(c), CAIRO_EXTEND_PAD);        /* the border is not blended with nothing */
+        cairo_new_path(c);
+        cairo_rectangle(c, 0, 0, im->w, im->h);
+        cairo_fill(c);
     }
     cairo_pattern_t *pat = cairo_pop_group(c);
+    if (between) {
+        /* by a fraction that Cairo's fixed point holds exactly: a partial redraw gives the same pixels */
+        cairo_restore(c);
+        cairo_translate(c, (round(left * 256) / 256 - left) / m.xx, (round(top * 256) / 256 - top) / m.yy);
+        cairo_pattern_set_filter(pat, CAIRO_FILTER_BILINEAR);
+    }
+    int ink = im->kind == IMG_PROC ? isim_host_on_glass(0, 0, w, h) : 0;
+    if (ink) cairo_push_group(c);
     if (tint) { cairo_set_source_rgba(c, tint[0], tint[1], tint[2], tint[3] * alpha); cairo_mask(c, pat); }
     else { cairo_set_source(c, pat); cairo_paint_with_alpha(c, alpha); }
+    if (ink) isim_host_pop_ink(tint ? ink | isim_host_bar_ink(tint) : ink);
     cairo_pattern_destroy(pat);
     cairo_restore(c);
 }
 
 /* isim_image_draw for symbol images with a UIImage.SymbolWeight (0 unspecified, 1 ultraLight ... 9 black):
-   procedural symbols draw their strokes at that weight */
+   procedural symbols draw their strokes at that weight. Bits 8 and 9 may hold a UIImage.SymbolScale: a large or small
+   symbol keeps the strokes of the text beside it, so they do not grow or shrink with the drawing. The bits above may hold
+   the point size, in 1/32 pt. */
 ISIM_GUEST_ABI void isim_image_draw_symbol(int hd, double x, double y, double w, double h, const double *tint, double alpha, int weight) {
-    int saved = symbol_weight;
-    symbol_weight = weight;
+    int saved = symbol_weight, scale = symbol_scale; double points = symbol_points;
+    symbol_weight = weight & 0xff; symbol_scale = weight >> 8 & 3; symbol_points = (weight >> 10) / 32.;
     isim_image_draw(hd, x, y, w, h, tint, alpha);
-    symbol_weight = saved;
+    symbol_weight = saved; symbol_scale = scale; symbol_points = points;
 }
 
 /* rendering-mode layers of a symbol image: 2 for a glyph in an enclosure (primary: the glyph, secondary: the

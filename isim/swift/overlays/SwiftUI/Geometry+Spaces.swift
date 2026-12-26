@@ -59,7 +59,7 @@ extension View {
     let target = _spaceView(v, space)
     var f = v.convert(r, to: target)
     // a scroll view's space is its visible area (its bounds origin is the content offset)
-    if let sv = target as? UIScrollView { f = f.offsetBy(dx: -sv.bounds.minX, dy: -sv.bounds.minY) }
+    if let sv = target as? UIScrollView { f = f.offsetBy(dx: -sv.bounds.minX, dy: -sv.bounds.minY - sv._barInsets.top) }
     return f
 }
 @MainActor func _livePoint(_ p: CGPoint, in v: UIView, _ space: CoordinateSpace) -> CGPoint { _liveFrame(v, space, rect: CGRect(origin: p, size: .zero)).origin }

@@ -38,6 +38,10 @@ static BOOL has_tabular_feature(NSArray *features) {
     return NO;
 }
 
+static uint32_t leading_trait(UIFont *f) {
+    return f._isim_leadingChange < 0 ? UIFontDescriptorTraitTightLeading : f._isim_leadingChange > 0 ? UIFontDescriptorTraitLooseLeading : 0;
+}
+
 @implementation UIFontDescriptor { NSDictionary *_attrs; }
 - (instancetype)init { return [self initWithFontAttributes:@{}]; }
 - (instancetype)initWithFontAttributes:(NSDictionary *)a { if ((self = [super init])) _attrs = [a copy] ?: @{}; return self; }
@@ -64,11 +68,14 @@ static BOOL has_tabular_feature(NSArray *features) {
 - (UIFontDescriptor *)fontDescriptorWithSize:(CGFloat)s { return [self _with:UIFontDescriptorSizeAttribute value:@(s)]; }
 - (UIFontDescriptor *)fontDescriptorWithMatrix:(CGAffineTransform)m { return [self _with:UIFontDescriptorMatrixAttribute value:[NSValue valueWithCGAffineTransform:m]]; }
 - (UIFontDescriptor *)fontDescriptorWithFace:(NSString *)face { return [self _with:UIFontDescriptorFaceAttribute value:face]; }
-/* replaces the symbolic traits (weight follows the bold trait), like UIKit */
+/* replaces the symbolic traits, like UIKit; the weight stays unless the bold trait changes, and then follows it */
 - (UIFontDescriptor *)fontDescriptorWithSymbolicTraits:(UIFontDescriptorSymbolicTraits)t {
     NSMutableDictionary *traits = [NSMutableDictionary dictionaryWithObject:@(t) forKey:UIFontSymbolicTrait];
     NSDictionary *old = _attrs[UIFontDescriptorTraitsAttribute];
-    if ([old isKindOfClass:NSDictionary.class] && old[kDesignTrait]) traits[kDesignTrait] = old[kDesignTrait];
+    if ([old isKindOfClass:NSDictionary.class]) {
+        traits[kDesignTrait] = old[kDesignTrait];
+        if (!((t ^ self.symbolicTraits) & UIFontDescriptorTraitBold)) traits[UIFontWeightTrait] = old[UIFontWeightTrait];
+    }
     return [self _with:UIFontDescriptorTraitsAttribute value:traits];
 }
 /* the system font's designs; nil for other fonts, like UIKit */
@@ -101,7 +108,7 @@ static BOOL has_tabular_feature(NSArray *features) {
     if ([traits isKindOfClass:NSDictionary.class] && traits[UIFontSymbolicTrait]) return [traits[UIFontSymbolicTrait] unsignedIntValue];
     UIFont *f = [UIFont fontWithDescriptor:self size:0];
     return (f._isim_weight >= UIFontWeightBold ? UIFontDescriptorTraitBold : 0) | (f._isim_italic ? UIFontDescriptorTraitItalic : 0) |
-           (f._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (f._isim_family && !f._isim_design ? 0 : UIFontDescriptorTraitUIOptimized);
+           (f._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (f._isim_family && !f._isim_design ? 0 : UIFontDescriptorTraitUIOptimized) | leading_trait(f);
 }
 - (NSString *)postscriptName {
     NSString *n = _attrs[UIFontDescriptorNameAttribute];
@@ -138,7 +145,12 @@ static UIFont *font_for_family(NSString *family, CGFloat size) {
     CGFloat s = size > 0 ? size : (d.pointSize > 0 ? d.pointSize : 17);
     UIFont *f = nil;
     if (style.length && (!name.length || [name hasPrefix:@"."])) f = [UIFont preferredFontForTextStyle:style];   /* Dynamic Type */
-    if (f && f.pointSize != s) f = [f fontWithSize:s];
+    if (f && f.pointSize != s) {
+        extern CGFloat isim_ui_text_style_leading(NSString *style, CGFloat size, CGFloat line_height);
+        extern void isim_ui_font_set_text_style(UIFont *f, NSString *style);
+        f = [f fontWithSize:s];
+        if (isim_ui_text_style_leading(style, s, 0) > 0) isim_ui_font_set_text_style(f, style);   /* the style's size in another category */
+    }
     if (!f && name.length) f = [UIFont fontWithName:name size:s];
     if (!f && family.length) f = font_for_family(family, s);
     if (!f) f = [UIFont systemFontOfSize:s];
@@ -159,7 +171,9 @@ static UIFont *font_for_family(NSString *family, CGFloat size) {
     if ([design isEqualToString:UIFontDescriptorSystemDesignMonospaced]) mono = YES;
     else if (design) mono = NO;
     if ([design isEqualToString:UIFontDescriptorSystemDesignDefault]) design = nil;
-    return [f _isim_variantWeight:w italic:italic mono:mono tabular:tabular design:design];
+    f = [f _isim_variantWeight:w italic:italic mono:mono tabular:tabular design:design];
+    uint32_t leading = sym.unsignedIntValue & (UIFontDescriptorTraitTightLeading | UIFontDescriptorTraitLooseLeading);
+    return sym ? [f _isim_fontWithLeadingChange:leading == UIFontDescriptorTraitTightLeading ? -2 : leading == UIFontDescriptorTraitLooseLeading ? 2 : 0] : f;
 }
 - (UIFontDescriptor *)fontDescriptor {
     NSMutableDictionary *a = [NSMutableDictionary dictionary];
@@ -170,7 +184,7 @@ static UIFont *font_for_family(NSString *family, CGFloat size) {
     NSString *style = isim_ui_font_text_style(self);
     if (style) a[UIFontDescriptorTextStyleAttribute] = style;
     UIFontDescriptorSymbolicTraits t = (self._isim_weight >= UIFontWeightBold ? UIFontDescriptorTraitBold : 0) | (self._isim_italic ? UIFontDescriptorTraitItalic : 0) |
-                                       (self._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (self._isim_family && !self._isim_design ? 0 : UIFontDescriptorTraitUIOptimized);
+                                       (self._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (self._isim_family && !self._isim_design ? 0 : UIFontDescriptorTraitUIOptimized) | leading_trait(self);
     NSMutableDictionary *traits = [@{UIFontSymbolicTrait: @(t), UIFontWeightTrait: @(self._isim_weight)} mutableCopy];
     if (self._isim_design) traits[kDesignTrait] = self._isim_design;
     a[UIFontDescriptorTraitsAttribute] = traits;

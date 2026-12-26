@@ -12,20 +12,24 @@ public struct Section<Parent: View, Content: View, Footer: View>: View, _Primiti
     public var body: Never { fatalError() }
     func _makeNode(_ ctx: _Context) -> _Node {
         let env = ctx.environment, look = env._listLook
-        // header look: grouped lists use uppercase footnote text; plain lists bold text on a grey band; sidebars a large
-        // bold title; .headerProminence(.increased) a title3 header
+        // header look: classic grouped lists use uppercase footnote text; plain lists bold text on a grey band; sidebars a large
+        // bold title; from iOS 26 every style has a grey headline; .headerProminence(.increased) a title3 header
         let prominent = env.headerProminence == .increased, inList = env._inList
         let h = header.map { _resolve($0, ctx.child("header").with { e in
             e._inList = false
             if !inList { return }                       // in a stack or grid the header is drawn as it is
             if look.sidebar { e.font = e.font ?? .system(size: 20, weight: .bold); e._foreground = e._foreground ?? .primary }
             else if prominent { e.font = e.font ?? .title3.bold(); e._foreground = e._foreground ?? .primary }
-            else if look.plainLike { e.font = e.font ?? .system(size: 15, weight: .semibold); e._foreground = e._foreground ?? .primary }
+            else if look.plainLike && !look.glassGrouped { e.font = e.font ?? .system(size: 15, weight: .semibold); e._foreground = e._foreground ?? .primary }
+            else if look.glassGrouped {
+                e.font = e.font ?? .headline
+                e._foreground = e._foreground ?? .secondary
+            }
             else { e.font = e.font ?? .footnote; e._foreground = e._foreground ?? .secondary; e._sectionHeader = true }
         }) }
         let f = footer.map { _resolve($0, ctx.child("footer").with { e in
             e._inList = false
-            if inList { e.font = e.font ?? .footnote; e._foreground = e._foreground ?? .secondary }
+            if inList { e.font = e.font ?? .footnote.leading(.tight); e._foreground = e._foreground ?? .secondary }
         }) }
         let expanded = isExpanded?.wrappedValue ?? true
         let rows = expanded ? _flatten([_resolve(content, ctx.child("rows"))]) : []
@@ -63,6 +67,7 @@ final class _SectionNode: _Node {
     var expansion: Binding<Bool>?
     var topSeparatorHidden = false, bottomSeparatorHidden = false, separatorTint: Color?
     var containerValues: [_ContainerValueApply] = []      // Subviews.swift
+    var placed = false                         // on its own, not spliced into a stack, grid or list
     init(path: String, header: _Node?, footer: _Node?, rows: [_Node]) {
         self.header = header; self.footer = footer; self.rows = rows
         super.init(path: path, children: rows)
@@ -71,7 +76,7 @@ final class _SectionNode: _Node {
     var spliced: [_Node] { [header].compactMap { $0 } + _flatten(rows) + [footer].compactMap { $0 } }
     // on its own (outside a List or a stack): like a VStack of its views
     override func sizeThatFits(_ p: _Proposal) -> CGSize { _stackSize(spliced, axis: .vertical, spacing: 8, p) }
-    override func place(_ rect: CGRect) { frame = rect; _stackPlace(spliced, axis: .vertical, spacing: 8, alignment: .center, in: rect, relative: true) }
+    override func place(_ rect: CGRect) { frame = rect; placed = true; _stackPlace(spliced, axis: .vertical, spacing: 8, alignment: .center, in: rect, relative: true) }
     override func mountChildren(_ g: _Graph, in view: UIView) { for (i, c) in spliced.enumerated() { g.mount(c, in: view, order: i) } }
 }
 
@@ -104,7 +109,9 @@ public enum VerticalEdge: Int8, Sendable {
 // list styles and row / section modifiers: Lists+Styles.swift
 
 @MainActor func _makeList<C: View>(_ content: C, _ ctx: _Context) -> _Node {
-    let look = ctx.environment._listLook, spacing = ctx.environment._sectionSpacing
+    var look = ctx.environment._listLook
+    let spacing = ctx.environment._sectionSpacing
+    if look.glassGrouped { look.bodyLine = _bodyLine(min(ctx.environment.dynamicTypeSize, .xxxLarge)) }
     let inner = ctx.child("list").with { $0._inList = true; $0._listSelection = nil; $0._sectionSpacing = nil }
     let nodes = _flattenGroups([_resolve(content, inner)])
     // rows outside sections form implicit sections
@@ -149,6 +156,7 @@ final class _ListNode: _Node {
     var extras = _ListExtras()
     var contentHeight: CGFloat = 0
     var extraInsets = UIEdgeInsets.zero                     // from an enclosing safeAreaInset / safeAreaPadding
+    var barInsets: UIEdgeInsets?                            // from the bars it runs under (_runUnderBars)
     var keyboardDismiss = 0                                 // scrollDismissesKeyboard (Scroll+Paging.swift)
     init(path: String, sections: [_SectionNode], level: _NavLevel?, graph: _Graph) {
         self.sections = sections; self.level = level; self.graph = graph
@@ -156,39 +164,67 @@ final class _ListNode: _Node {
     }
     override var ignoresSafeArea: Bool { true }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: p.width ?? 320, height: p.height ?? 480) }
-    static let margin: CGFloat = 20, rowInset: CGFloat = 20, minRow: CGFloat = 44
-    var rowInset: CGFloat { look.sidebar ? 12 : _ListNode.rowInset }
+    static let rowInset: CGFloat = 20
+    var rowInset: CGFloat { look.sidebar ? 12 : look.glassWide ? _barMargin(frame.width) : _ListNode.rowInset }
+    /// headers in a band of their own: plain lists pin it, sidebars toggle their section with it
+    func banded(_ sec: _SectionNode) -> Bool { look.plainLike || look.sidebar || (look.sidebarCards && sec.expansion != nil) }
     override func place(_ rect: CGRect) { _inContainer(rect.size) { placeList(rect) } }
     func placeList(_ rect: CGRect) {
         frame = rect
         rows = []; cards = []; headers = []; footers = []; largeTitleRect = nil; searchRect = nil
-        let W = rect.width, cardX = look.margin, cardW = W - 2 * look.margin
+        let W = rect.width, cardX = look.margin(W), cardW = W - 2 * cardX, titleX = _barMargin(W)
         var y: CGFloat = 0
         if let lv = level, lv.showsLargeTitle {
-            largeTitleRect = CGRect(x: 20, y: 0, width: W - 40, height: 52)
-            y = 52 + (lv.subtitle != nil ? 22 : 0)
+            largeTitleRect = CGRect(x: titleX, y: lv.largeTitle.y + (_isimGlassLook && lv.subtitle != nil ? 3 : 0), width: W - 2 * titleX, height: lv.largeTitle.height)
+            y = lv.expandedExtent + (!_isimGlassLook && lv.subtitle != nil ? 22 : 0)
+        } else if look.glassGrouped, level != nil, sections.first?.header != nil, look.grouped || look.sidebarCards {
+            y = 0                 // no initial padding; keep the space for any search field and scopes below
         } else { y = look.plainLike ? 0 : 18 }
-        if level?.search != nil {                               // .searchable: the field under the title
-            searchRect = CGRect(x: 16, y: largeTitleRect == nil ? 8 : y, width: W - 32, height: 36)
-            y = searchRect!.maxY + 12
-            if let sc = level?.search?.scopeNode {                // searchScopes: the scope bar under it
-                let s = sc.sizeThatFits(_Proposal(width: W - 32, height: nil))
-                sc.place(CGRect(x: 16, y: y - 4, width: W - 32, height: s.height))
+        if let search = level?.search {
+            if !search.atBottom {                               // .searchable: the field under the title (_NavStackNode mounts it)
+                let top = largeTitleRect == nil ? 0 : y
+                searchRect = CGRect(x: 16, y: top + 1, width: W - 32, height: 36)
+                y += _SearchConfig.room
+            }
+            if let sc = search.scopeNode {                      // searchScopes: the scope bar under it
+                let mx = _isimGlassLook ? titleX : 16, s = sc.sizeThatFits(_Proposal(width: W - 2 * mx, height: nil))
+                sc.place(CGRect(x: mx, y: y - 4, width: W - 2 * mx, height: s.height))
                 y += s.height + 8
             }
         }
+        // From iOS 26 rows start on whole pixels, their distance from the top of the first section rounded; `y` is that
+        // distance, not rounded, and `top` where it is measured from.
+        let top = look.glassGrouped ? y : 0
+        if look.glassGrouped { y = 0 }
+        let rowInset = self.rowInset, scale = look.glassGrouped ? _pixels : 1
+        // whole pixels; a height that is some already stays as it is, to the last bit
+        func onPixels(_ v: CGFloat) -> CGFloat { abs(v * scale - (v * scale).rounded()) < 1e-9 ? v : (v * scale - 1e-6).rounded(.up) / scale }
+        func snapped(_ v: CGFloat) -> CGFloat { look.glassGrouped ? top + (v * scale + 0.5).rounded(.down) / scale : v }
         for (si, sec) in sections.enumerated() {
             // the gap before a section: listSectionSpacing (of the section before, or the list), else the style's
             if si > 0 {
                 if let custom = sections[si - 1].spacing ?? listSpacing { y += custom }
                 else if look.sidebar { y += 10 }
-                else if !look.plainLike { y += sec.header == nil ? 35 : 22 }
-            } else if sec.header != nil && look.grouped { y += 4 }
+                else if look.plainLike && look.glassGrouped { y += sec.header == nil ? 35 : 22 }
+                else if !look.plainLike { y += sec.header == nil ? 35 : (look.glassGrouped ? 27.5 : 22) }
+            } else if sec.header != nil && (look.grouped || look.sidebarCards) {
+                if look.glassGrouped && level != nil { y += look.plainLike ? 0 : 10 } else { y += 4 }
+            }
             var headerIndex: Int?
             if let h = sec.header {
                 let textW = cardW - 2 * rowInset - (sec.expansion != nil ? 24 : 0)
-                let hs = h.sizeThatFits(_Proposal(width: textW, height: nil))
-                if look.plainLike || look.sidebar {
+                var hs = h.sizeThatFits(_Proposal(width: textW, height: nil))
+                if look.glassGrouped { hs.height = onPixels(hs.height) }
+                if look.plainLike && look.glassGrouped {
+                    let below: CGFloat = 10, band = CGRect(x: 0, y: top + y, width: W, height: max(hs.height + 10 + below, look.minHeaderHeight ?? 0))
+                    h.place(CGRect(x: cardX + rowInset, y: band.height - below - hs.height, width: min(hs.width, textW), height: hs.height))
+                    headerIndex = headers.count
+                    headers.append((h, band, si, 0)); y += band.height
+                } else if look.sidebarCards && sec.expansion != nil {
+                    let band = CGRect(x: cardX, y: top + y, width: cardW, height: hs.height + (si == 0 ? 10 : 9))
+                    h.place(CGRect(x: rowInset, y: 0, width: min(hs.width, textW), height: hs.height))
+                    headers.append((h, band, si, 0)); y += band.height
+                } else if look.plainLike || look.sidebar {
                     // a band the width of the list (plain) or of the rows (sidebar), the text inside it
                     let bandH = max(hs.height + (look.sidebar ? 16 : 12), look.minHeaderHeight ?? 0)
                     let band = CGRect(x: look.sidebar ? cardX : 0, y: y, width: look.sidebar ? cardW : W, height: bandH)
@@ -196,75 +232,108 @@ final class _ListNode: _Node {
                     headerIndex = headers.count
                     headers.append((h, band, si, 0)); y += bandH + (look.sidebar ? 2 : 0)
                 } else {
-                    let r = CGRect(x: cardX + rowInset, y: y, width: textW, height: max(hs.height, (look.minHeaderHeight ?? 0) - 7))
+                    let r = CGRect(x: cardX + rowInset, y: top + y, width: textW, height: max(hs.height, (look.minHeaderHeight ?? 0) - 7))
                     h.place(CGRect(x: r.minX, y: r.minY + r.height - hs.height, width: min(hs.width, r.width), height: hs.height))
-                    headers.append((h, r, si, 0)); y += r.height + 7
+                    headers.append((h, r, si, 0)); y += r.height; y += look.glassGrouped ? 10 : 7
                 }
             }
-            var cardTop = y
+            var cardTop = snapped(y)
             for (ri, row) in sec.rows.enumerated() {
                 let opts = _listRowOptions(row)
                 if let rs = look.rowSpacing, ri > 0 {            // listRowSpacing: every row is a card of its own
-                    cards.append(CGRect(x: cardX, y: cardTop, width: cardW, height: y - cardTop))
-                    y += rs; cardTop = y
+                    cards.append(CGRect(x: cardX, y: cardTop, width: cardW, height: snapped(y) - cardTop))
+                    y += rs; cardTop = snapped(y)
                 }
                 let (lead, trail) = _rowEditInsets(row, extras)
                 let li = opts.insets?.leading ?? rowInset, ti = opts.insets?.trailing ?? rowInset
-                let vt = opts.insets?.top ?? 11, vb = opts.insets?.bottom ?? 11
+                let vt = opts.insets?.top ?? look.rowPadding, vb = opts.insets?.bottom ?? look.rowPadding
                 let contentW = max(0, cardW - li - ti - lead - trail)
+                if look.glassGrouped { _fitRowControl(row) }
                 let s = row.sizeThatFits(_Proposal(width: contentW - (row.rowAccessory != nil ? 20 : 0), height: nil))
-                let h = max(look.minRowHeight, s.height + vt + vb)
-                let rr = CGRect(x: cardX, y: y, width: cardW, height: h)
-                let cr = CGRect(x: li + lead, y: vt + (h - vt - vb - s.height) / 2, width: min(s.width, contentW), height: s.height)
+                var h = max(look.minRowHeight, s.height + vt + vb)
+                let filled = h == s.height + vt + vb
+                if look.glassGrouped { h = onPixels(h) }
+                let rr = CGRect(x: cardX, y: snapped(y), width: cardW, height: h)
+                let middle = filled ? 0 : (h - vt - vb - s.height) / 2
+                let cr = CGRect(x: li + lead, y: vt + middle, width: min(s.width, contentW), height: s.height)
                 row.place(cr)
                 rows.append(RowLayout(node: row, rect: rr, contentRect: cr, separatorLeading: _separatorLeading(row).map { $0 - _ListNode.rowInset + li },
                                       section: si, card: cards.count, options: opts, last: ri == sec.rows.count - 1))
-                y += h
+                // (added one by one: cards often start on half a pixel, and what the sum loses then decides, as on the phone)
+                if look.glassGrouped {
+                    let content = onPixels(s.height)
+                    y += vt; y += content; y += vb
+                    if !filled { y += (h - vt - vb) - content }
+                } else { y += h }
             }
-            if !sec.rows.isEmpty { cards.append(CGRect(x: cardX, y: cardTop, width: cardW, height: y - cardTop)) }
+            if !sec.rows.isEmpty { cards.append(CGRect(x: cardX, y: cardTop, width: cardW, height: snapped(y) - cardTop)) }
             if let f = sec.footer {
-                y += look.plainLike ? 6 : 7
+                y += look.plainLike ? 6 : look.glassGrouped ? 8 : 7
                 let fs = f.sizeThatFits(_Proposal(width: cardW - 2 * rowInset, height: nil))
-                let r = CGRect(x: cardX + rowInset, y: y, width: cardW - 2 * rowInset, height: fs.height)
+                let r = CGRect(x: cardX + rowInset, y: top + y, width: cardW - 2 * rowInset, height: fs.height)
                 f.place(CGRect(x: r.minX, y: r.minY, width: min(fs.width, r.width), height: fs.height))
                 footers.append((f, r)); y += fs.height + (look.plainLike ? 6 : 0)
             }
-            if let hi = headerIndex { headers[hi].end = y }
+            if let hi = headerIndex { headers[hi].end = top + y }
         }
-        contentHeight = y + (look.plainLike ? 0 : 35)
+        contentHeight = top + y + (look.plainLike ? 0 : 35)
     }
     override func mountView(_ g: _Graph) -> UIView {
         let sv = g.view(viewKey) { _SUIListScroll(frame: .zero) }
         sv.backgroundColor = look.background
+        let drawerWasHidden = sv.level?.drawer?.bar?.isHidden == true
         sv.level = level
-        sv.contentSize = CGSize(width: frame.width, height: contentHeight)
-        sv.extraInsets = extraInsets
+        let insets = extraInsets.adding(barInsets ?? .zero)
+        // A short list still needs the full distance between the two search drawer stops.
+        let drawer = largeTitleRect != nil && searchRect != nil && level?.search?.startsCollapsed == true
+        let minimum = drawer ? frame.height - insets.top - insets.bottom + _SearchConfig.room : 0
+        sv.contentSize = CGSize(width: frame.width, height: max(minimum, contentHeight))
+        sv.contentInsetAdjustmentBehavior = barInsets == nil ? .automatic : .never
+        sv.barInsets = barInsets ?? .zero
+        sv.extraInsets = insets
+        if drawer, let search = level?.search {
+            if search.searching.wrappedValue || search.focus?.get() == true {
+                if drawerWasHidden && sv._scrolledY > 0 { sv.contentOffset.y = -sv.adjustedContentInset.top }
+            } else if g.fresh.contains(ObjectIdentifier(sv)), search.text.wrappedValue.isEmpty {
+                sv.contentOffset.y = search.collapsed(_SearchConfig.room) - sv.adjustedContentInset.top
+            }
+        }
         sv.keyboardDismissMode = _keyboardDismissMode(keyboardDismiss)
         return sv
     }
     override func mountChildren(_ g: _Graph, in view: UIView) {
         guard let sv = view as? _SUIListScroll else { return }
-        if let lt = largeTitleRect, let title = level?.title {
+        if let lt = largeTitleRect, let level, let title = level.title {
             let l = g.view(path + "|largeTitle") { UILabel() }
-            l.text = title; l.font = .systemFont(ofSize: 34, weight: .bold); l.textColor = .label
+            l.text = title; l.font = level.largeTitle.font; l.textColor = .label
+            l._setDirection(rtl: isRTL)
             if l.superview !== sv { sv.addSubview(l) }
-            l.frame = lt
-            sv.largeTitleBottom = lt.maxY
-        } else { sv.largeTitleBottom = 0 }
+            l.transform = .identity
+            if isRTL { _fit(l, lt) } else { l.frame = lt }
+            sv.largeTitleBackground = level.mountTitleBackground(g, path, in: sv)
+            sv.largeTitleBottom = level.expandedExtent; sv.largeTitle = l
+        } else { sv.largeTitleBottom = 0; sv.largeTitle = nil; sv.largeTitleBackground?.removeFromSuperview() }
+        sv.largeSubtitle = level?.mountSubtitle(g, path, in: sv, under: largeTitleRect, bar: 0, rtl: isRTL)
+        sv.searchY = searchRect.map { $0.minY }
+        sv._setBarStops(level, title: sv.largeTitleBottom)
         sv.syncTitle()
-        let subKey = path + "|largeSubtitle"
-        if let lt = largeTitleRect, let sub = level?.subtitle {
-            let l = g.view(subKey) { UILabel() }
-            l.text = sub; l.font = .systemFont(ofSize: 15); l.textColor = .secondaryLabel
-            l.accessibilityIdentifier = "isim-nav-subtitle"
-            if l.superview !== sv { sv.addSubview(l) }
-            l.frame = CGRect(x: lt.minX, y: lt.maxY - 4, width: lt.width, height: 20)
-        } else { g.views[subKey]?.removeFromSuperview(); g.views[subKey] = nil }
-        let hair = 1 / max(1, UIScreen.main.scale)
+        let rowInset = self.rowInset, scale = _pixels, hair = 1 / scale
+        var firstRow = 0
         for (i, c) in cards.enumerated() {
             let card = g.view(path + "|card\(i)") { UIView() }
             card.backgroundColor = look.cardColor
             card.layer.cornerRadius = look.cornerRadius
+            if _isimGlassLook {
+                card.layer.cornerCurve = .continuous
+                // every row has corners of its own: the card's have half the first and half the last row along the sides
+                // Cards and rows are in the same order, even with a separate card per spaced row.
+                var end = firstRow
+                while end < rows.count, rows[end].card == i { end += 1 }
+                let own = rows[firstRow..<end]
+                firstRow = end
+                let rooms = [own.first, own.last].map { NSNumber(value: Double($0?.rect.height ?? 0) / 2) }
+                card.layer.perform(NSSelectorFromString("_isim_setCornerRooms:"), with: rooms as NSArray)
+            }
             card.clipsToBounds = true
             card.isUserInteractionEnabled = true
             if card.superview !== sv { sv.addSubview(card) }
@@ -274,18 +343,20 @@ final class _ListNode: _Node {
                 let key = path + "|card\(i)" + edge
                 if look.kind == 2 && look.rowSpacing == nil {
                     let line = g.view(key) { UIView() }
-                    line.backgroundColor = .separator
+                    line.backgroundColor = look.glassGrouped ? _glassSeparator : .separator
                     if line.superview !== sv { sv.addSubview(line) }
-                    line.frame = CGRect(x: 0, y: k == 0 ? c.minY : c.maxY - hair, width: c.width, height: hair)
+                    let thick = look.glassGrouped ? 1 : hair
+                    line.frame = CGRect(x: 0, y: k == 0 ? c.minY : c.maxY - thick, width: c.width, height: thick)
                 } else { g.views[key]?.removeFromSuperview(); g.views[key] = nil }
             }
         }
         var pins: [(UIView, CGFloat, CGFloat)] = []
         for (i, h) in headers.enumerated() {
-            if look.plainLike || look.sidebar {
+            if banded(sections[h.section]) {
                 let sec = sections[h.section]
                 let band = g.view(path + "|hband\(i)") { _SUIControl(frame: .zero) }
-                band.backgroundColor = look.plainLike ? .secondarySystemBackground : .clear
+                band.backgroundColor = look.plainLike && !_isimGlassLook ? .secondarySystemBackground : .clear
+                band.pinnedColor = look.plainLike && _isimGlassLook && !look.hidesBackground ? look.background.withAlphaComponent(0.9) : nil
                 band.onPressed = { _ in }                       // no dimming
                 band.accessibilityIdentifier = "list-header-\(h.section)"
                 if band.superview !== sv { sv.addSubview(band) }
@@ -296,11 +367,11 @@ final class _ListNode: _Node {
                 if let exp = sec.expansion {
                     band.action = { withAnimation(.easeInOut(duration: 0.25)) { exp.wrappedValue.toggle() } }
                     let iv = g.view(chevKey) { UIImageView() }
-                    iv.image = UIImage(systemName: exp.wrappedValue ? "chevron.down" : "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
-                    iv.tintColor = look.sidebar ? _accentUIColor() : .tertiaryLabel
+                    iv.image = UIImage(systemName: exp.wrappedValue ? "chevron.down" : "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))?._directed(isRTL)
+                    iv.tintColor = look.sidebar || look.sidebarCards ? _accentUIColor() : .tertiaryLabel
                     if iv.superview !== band { band.addSubview(iv) }
                     let s = iv.image?.size ?? CGSize(width: 12, height: 12)
-                    iv.frame = CGRect(x: h.band.width - rowInset - s.width - (look.plainLike ? look.margin : 0), y: (h.band.height - s.height) / 2, width: s.width, height: s.height)
+                    iv.frame = CGRect(x: h.band.width - rowInset - s.width - (look.plainLike ? look.margin(h.band.width) : 0), y: (h.band.height - s.height) / 2, width: s.width, height: s.height)._mirrored(isRTL, in: h.band.width)
                 } else { band.action = nil; g.views[chevKey]?.removeFromSuperview(); g.views[chevKey] = nil }
                 if look.plainLike { pins.append((band, h.band.minY, h.end)) }
             } else { g.mount(h.node, in: sv, order: 0) }
@@ -316,16 +387,18 @@ final class _ListNode: _Node {
             if rowView.superview !== card { card.addSubview(rowView) }
             if let bg = r.options.background {                  // listRowBackground: behind the row's content
                 bg.place(CGRect(origin: .zero, size: r.rect.size))
+                g.mirrorRTL(bg, rtl: isRTL, width: r.rect.width)
                 g.mount(bg, in: rowView, order: 0)
             }
             g.mount(r.node, in: rowView, order: 1)
             if let acc = r.node.rowAccessory, !extras.editing {
                 let iv = g.view(path + "|acc\(i)") { UIImageView() }
-                iv.image = UIImage(systemName: acc, withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+                iv.image = UIImage(systemName: acc, withConfiguration: look.glassGrouped ? UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold, scale: .small) : UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))?._directed(isRTL && acc == "chevron.right")
                 iv.tintColor = .tertiaryLabel
                 if iv.superview !== rowView { rowView.addSubview(iv) }
                 let s = iv.image?.size ?? .zero
-                iv.frame = CGRect(x: r.rect.width - 16 - s.width, y: (r.rect.height - s.height) / 2, width: s.width, height: s.height)
+                // iOS 26 has a small semibold image 5/3 pt inside the row's content, on whole pixels, halves up (measured)
+                iv.frame = CGRect(x: r.rect.width - (look.glassGrouped ? rowInset + 5 / 3 : 16) - s.width, y: look.glassGrouped ? ((r.rect.height - s.height) / 2 * scale - 0.51).rounded(.up) / scale : (r.rect.height - s.height) / 2, width: s.width, height: s.height)._mirrored(isRTL, in: r.rect.width)
             }
             _configureListRow(rowView, r.node, index: i, rowHeight: r.rect.height, list: self, g)
             if extras.editing, r.node.rowAccessory != nil { g.views[path + "|acc\(i)"]?.removeFromSuperview(); g.views[path + "|acc\(i)"] = nil }
@@ -334,25 +407,22 @@ final class _ListNode: _Node {
             let sepKey = path + "|sep\(i)"
             let next = i + 1 < rows.count && rows[i + 1].section == r.section ? rows[i + 1] : nil
             let sec = sections[r.section]
-            var shown = !look.sidebar && look.rowSpacing == nil && (next != nil || (look.plainLike && i + 1 < rows.count))
+            var shown = !look.sidebar && look.rowSpacing == nil && (next != nil || (look.plainLike && (look.glassGrouped || i + 1 < rows.count)))
             if r.options.bottomSeparator == true || next?.options.topSeparator == true { shown = false }
             if r.options.bottomSeparator == false && !look.sidebar { shown = true }
             if next == nil && sec.bottomSeparatorHidden { shown = false }
             if shown {
                 let sep = g.view(sepKey) { UIView() }
-                sep.backgroundColor = (r.options.bottomTint ?? next?.options.topTint ?? sec.separatorTint)?.uiColor ?? .separator
+                sep.backgroundColor = (r.options.bottomTint ?? next?.options.topTint ?? sec.separatorTint)?.uiColor ?? (look.glassGrouped ? _glassSeparator : .separator)
                 if sep.superview !== card { card.addSubview(sep) }
                 let lead = r.separatorLeading ?? (r.options.insets?.leading ?? rowInset)
-                sep.frame = CGRect(x: lead, y: r.rect.maxY - cardRect.minY - hair, width: r.rect.width - lead, height: hair)
+                let line = look.glassGrouped ? 1 : hair, trail = look.glassGrouped ? r.options.insets?.trailing ?? rowInset : 0
+                let bottom = look.glassGrouped && next?.card == r.card ? next!.rect.minY : r.rect.maxY      // rows start on whole pixels
+                sep.frame = CGRect(x: lead, y: bottom - cardRect.minY - line, width: max(0, r.rect.width - lead - trail), height: line)._mirrored(isRTL, in: r.rect.width)
                 card.bringSubviewToFront(sep)
             } else { g.views[sepKey]?.removeFromSuperview(); g.views[sepKey] = nil }
         }
-        if let sc = level?.search?.scopeNode, searchRect != nil { g.mount(sc, in: sv, order: 0) }
-        if let sr = searchRect, let cfg = level?.search {
-            let b = g.view(path + "|search") { _SUISearchBar(frame: .zero) }
-            if b.superview !== sv { sv.addSubview(b) }
-            b.frame = sr; b.configure(cfg)
-        }
+        if let sc = level?.search?.scopeNode { g.mount(sc, in: sv, order: 0) }
         if extras.refresh != nil || sv.refresher != nil {                    // .refreshable
             let rd = sv.refresher ?? _RefreshDriver(); sv.refresher = rd; rd.attach(sv, extras.refresh)
         }
@@ -361,8 +431,57 @@ final class _ListNode: _Node {
     }
 }
 
-/// Separator leading edge: rows that start with a Label align it with the title text.
+/// From iOS 26 a toggle or stepper that is a list row's content is as tall as its label; its switch or stepper is centred
+/// on that and reaches into the row's padding.
+@MainActor func _fitRowControl(_ row: _Node) {
+    var node = row
+    while !(node is _StackNode) {
+        if let w = node as? _WrapperNode { node = w.child } else if node.children.count == 1 { node = node.children[0] } else { return }
+    }
+    guard node.children.count == 3, let control = node.children[2] as? _LabeledControlNode else { return }
+    control.rowLabel = _flatten([node.children[0]])
+    control.measuredLabel = nil
+}
+/// The switch of a Toggle or the buttons of a Stepper, next to its label.
+class _LabeledControlNode: _Node {
+    /// the size it takes in a layout, and that of its view
+    var layoutSize: CGSize { .zero }
+    var viewSize: CGSize { layoutSize }
+    /// how far the view reaches past the right of its place in the layout, mirrored or not (Graph.mirrorRTL)
+    var overhang: CGFloat { viewSize.width - layoutSize.width }
+    var rowLabel: [_Node]?
+    var measuredLabel: (container: CGSize?, height: CGFloat)?
+    override func sizeThatFits(_ p: _Proposal) -> CGSize {
+        guard let label = rowLabel else { return layoutSize }
+        // The stack probes several widths. Its unwrapped label can still depend on an enclosing scroll view.
+        let container = _containerSizes.last
+        let height: CGFloat
+        if let cached = measuredLabel, cached.container == container { height = cached.height }
+        else {
+            height = label.lazy.map { $0.sizeThatFits(.unspecified).height }.max() ?? 0
+            measuredLabel = (container, height)
+        }
+        return CGSize(width: layoutSize.width, height: min(layoutSize.height, height))
+    }
+    override func place(_ rect: CGRect) {
+        frame = rect
+        if rowLabel != nil {                           // centred (snapToPixels puts it on a pixel)
+            frame.size.height = layoutSize.height
+            frame.origin.y += (rect.height - layoutSize.height) / 2
+        }
+        frame.size.width += overhang
+    }
+}
+/// Where a placed row's first text starts, from the row's own leading edge.
+@MainActor func _textLeading(_ n: _Node) -> CGFloat? {
+    if n is _TextNode || n is _RichTextNode { return 0 }
+    guard n is _StackNode || n.children.count == 1 else { return nil }
+    for c in _flatten(n.children) { if let x = _textLeading(c) { return c.frame.minX + x } }
+    return nil
+}
+/// Separator leading edge: from iOS 26's look on, the row's first text; before, the title of rows that start with a Label.
 @MainActor func _separatorLeading(_ n: _Node) -> CGFloat? {
+    if _isimGlassLook { return _textLeading(n).map { _ListNode.rowInset + $0 } }
     var node = n
     while true {
         if let s = node as? _StackNode, s.axis == .horizontal, let first = _flatten(s.children).first as? _FrameNode, first.width == 28 {
@@ -399,13 +518,18 @@ final class _SUIListScroll: UIScrollView, UIScrollViewDelegate {
     /// horizontal drags on swipeable rows and reorder drags go to the rows (Lists+Editing.swift)
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { g === panGestureRecognizer ? _listShouldBeginPan(self, g) : true }
     var largeTitleBottom: CGFloat = 0
+    weak var largeTitle: UIView?
+    weak var largeTitleBackground: UIView?
+    weak var largeSubtitle: UIView?
+    var searchY: CGFloat?                       // where the search field stands under the bar
+    var barInsets = UIEdgeInsets.zero
     var keyboardOverlap: CGFloat = 0
     /// safeAreaInset / safeAreaPadding around the list: its rows scroll out from under them
     var extraInsets = UIEdgeInsets.zero { didSet { if extraInsets != oldValue { applyInsets() } } }
     func applyInsets() {
         let i = UIEdgeInsets(top: extraInsets.top + (refresher?.refreshing == true ? 50 : 0), left: extraInsets.left,
                              bottom: max(extraInsets.bottom, keyboardOverlap), right: extraInsets.right)
-        if contentInset != i { contentInset = i }
+        _setInsets(i)
         verticalScrollIndicatorInsets = extraInsets
     }
     private var observers: [NSObjectProtocol] = []
@@ -452,8 +576,17 @@ final class _SUIListScroll: UIScrollView, UIScrollViewDelegate {
     /// one's scrolled state (#776)
     func syncTitle() {
         let offset = contentOffset.y + adjustedContentInset.top
-        let past = largeTitleBottom > 0 ? offset > largeTitleBottom - 8 : offset > 1
+        // a search field under the title goes first; the title stays where it is meanwhile
+        let gone = level?.search?.collapsed(offset) ?? 0, past = offset - gone > (largeTitleBottom > 0 ? (level?.largeTitle.extent ?? largeTitleBottom) - 8 : 1)
         level?.scrolledPastTitle = past
+        for v in [largeTitle, largeSubtitle] {
+            v?.transform = CGAffineTransform(translationX: 0, y: gone)
+            v?.alpha = barInsets.top > 0 && past ? 0 : 1         // (it would show through the glass bar)
+        }
+        // the fill always starts at the bar's lower edge, also while pulled down or refreshing, and never lies under the bar
+        let top = contentOffset.y + barInsets.top
+        largeTitleBackground?.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, gone + largeTitleBottom - top))
+        if let searchY { level?.drawer?.scrolled(offset, gone: gone, from: searchY, title: largeTitleBottom) }
         if let bar = level?.bar, bar.scrolled != past { bar.scrolled = past; bar.update() }
     }
 }
@@ -473,7 +606,7 @@ public struct LabeledContent<Label: View, Content: View>: View, _PrimitiveView {
         }
         let l = _resolve(label, ctx.child("label"))
         let c = _resolve(content, ctx.child("content").with { $0._foreground = $0._foreground ?? .secondary })
-        return _StackNode(path: ctx.path, axis: .horizontal, spacing: 8, alignment: .center,
+        return _StackNode(path: ctx.path, axis: .horizontal, spacing: nil, alignment: .center,
                           children: [l, _SpacerNode(path: ctx.path + "/spacer", minLength: 8), c])
     }
 }
@@ -488,25 +621,28 @@ public struct Toggle<Label: View>: View, _PrimitiveView {
     public var body: Never { fatalError() }
     func _makeNode(_ ctx: _Context) -> _Node {
         if let styled = _styledToggle(label, isOn, ctx) { return styled }      // .toggleStyle (Styles.swift)
-        let sw = _SwitchNode(path: ctx.path + "/switch", isOn: isOn, tint: ctx.environment._tint)
+        let sw = _SwitchNode(path: ctx.path + "/switch", isOn: isOn, tint: ctx.environment._tint, enabled: ctx.environment.isEnabled)
         if ctx.environment._labelsHidden { return sw }
         let l = _resolve(label, ctx.child("label"))
-        return _StackNode(path: ctx.path, axis: .horizontal, spacing: 8, alignment: .center, children: [l, _SpacerNode(path: ctx.path + "/sp", minLength: 8), sw])
+        return _StackNode(path: ctx.path, axis: .horizontal, spacing: nil, alignment: .center, children: [l, _SpacerNode(path: ctx.path + "/sp", minLength: 8), sw])
     }
 }
 extension Toggle where Label == Text {
     public init(_ titleKey: LocalizedStringKey, isOn: Binding<Bool>) { self.init(isOn: isOn) { Text(titleKey) } }
     @_disfavoredOverload public init<S: StringProtocol>(_ title: S, isOn: Binding<Bool>) { self.init(isOn: isOn) { Text(title) } }
 }
-final class _SwitchNode: _Node {
-    let isOn: Binding<Bool>, tint: Color?
-    init(path: String, isOn: Binding<Bool>, tint: Color?) { self.isOn = isOn; self.tint = tint; super.init(path: path, children: []) }
-    override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: 51, height: 31) }
+final class _SwitchNode: _LabeledControlNode {
+    let isOn: Binding<Bool>, tint: Color?, enabled: Bool
+    init(path: String, isOn: Binding<Bool>, tint: Color?, enabled: Bool = true) { self.isOn = isOn; self.tint = tint; self.enabled = enabled; super.init(path: path, children: []) }
+    override var layoutSize: CGSize { _isimGlassLook ? CGSize(width: 61, height: 28) : CGSize(width: 51, height: 31) }
+    override var viewSize: CGSize { _isimGlassLook ? CGSize(width: 63, height: 28) : layoutSize }     // (the iOS 26 switch reaches 2 pt past its layout width)
     override func mountView(_ g: _Graph) -> UIView {
         let s = g.view(viewKey) { _SUISwitch(frame: .zero) }
         s.binding = isOn
         if s.isOn != isOn.wrappedValue { s.isOn = isOn.wrappedValue }
         if let t = tint { s.onTintColor = t.uiColor }
+        if s.isEnabled != enabled { s.isEnabled = enabled }
+        s.transform = isRTL ? CGAffineTransform(scaleX: -1, y: 1) : .identity      // on is on the left (UISwitch draws one direction)
         return s
     }
 }
@@ -533,13 +669,31 @@ public enum NavigationBarItem {
     var contentIsList = false
     var listColor: UIColor?                  // the list's background (listStyle, scrollContentBackground)
     var scrolledPastTitle = false
+    var scrollKey: String?                   // the scroll view under the bar (_runUnderBars)
     // Navigation+More.swift / Search.swift
     var destinations: [_NavDestination] = []
-    var barHidden = false
+    var barVisibility = Visibility.automatic
+    var barHidden: Bool {
+        if barVisibility != .automatic { return barVisibility == .hidden }
+        // An empty root has no navigation bar to reserve space for; items at the bottom or above the keyboard are not in it.
+        return _isimGlassLook && index == 0 && title == nil && subtitle == nil && toolbar.allSatisfy { $0.0.isBottom || $0.0 == .keyboard } &&
+            search == nil && titleMenu == nil && barBackground == nil && barBackgroundVisibility != .visible
+    }
     var barBackground: Color?
     var barBackgroundVisibility: Visibility = .automatic
+    func barFill(scrolled: Bool) -> UIColor? {
+        guard barBackgroundVisibility != .hidden else { return nil }
+        // With glass, specifying a style alone leaves the bar clear at the scroll edge.
+        guard barBackgroundVisibility == .visible || scrolled || !_isimGlassLook && barBackground != nil else { return nil }
+        return barBackground?.uiColor ?? UIColor.systemBackground.withAlphaComponent(0.94)
+    }
     var barScheme: ColorScheme?
     var search: _SearchConfig?
+    weak var drawer: _SearchDrawer?
+    /// what the large title and a search field under it take of content that is not a list
+    var titleRoom: CGFloat { (showsLargeTitle ? expandedExtent : 0) + (search?.atBottom == false ? _SearchConfig.room : 0) }
+    /// the search field at the bottom, alone or among the items there: how much it takes above the safe area
+    func bottomRoom(_ safe: CGFloat) -> CGFloat { hasBottomBar ? 49 : search?.atBottom == true ? (safe > 0 ? 52 : 49) : 0 }
     // NavigationTransitions.swift: back button, title menu, toolbar role, bottom bar, push transition
     var backHidden = false
     var titleMenu: (() -> UIMenu)?
@@ -559,7 +713,37 @@ public enum NavigationBarItem {
     let push: (AnyView) -> Void
     init(index: Int, push: @escaping (AnyView) -> Void) { self.index = index; self.push = push }
     var isLarge: Bool { displayMode == .large || (displayMode == .automatic && index == 0) }
+    var titleSize = DynamicTypeSize.large    // the stack's text size, which its bar follows
+    lazy var largeTitle = _LargeTitle(titleSize)
     var showsLargeTitle: Bool { isLarge && title != nil && !barHidden }
+    /// how far the large title, with its subtitle on glass, reaches below the bar
+    var expandedExtent: CGFloat { largeTitle.extent + (_isimGlassLook && subtitle != nil ? 19 + 1.0 / 3 : 0) }
+
+    /// A forced background extends behind the expanded title, in a view of its own: the bar's buttons, hit testing and
+    /// the search field keep their frames. It is sized with the scroll offset (syncTitle, sizeTitleBackground).
+    func mountTitleBackground(_ g: _Graph, _ path: String, in host: UIView) -> UIView? {
+        let key = path + "|largeTitleBackground"
+        guard _isimGlassLook, barBackgroundVisibility == .visible else { g.views[key]?.removeFromSuperview(); return nil }
+        let fill = g.view(key) { UIView() }
+        fill.isUserInteractionEnabled = false
+        fill.backgroundColor = barFill(scrolled: false)
+        if fill.superview !== host { host.insertSubview(fill, at: 0) }
+        return fill
+    }
+    /// The subtitle under the large title, which takes the rect `title` of `host` below the bar's lower edge at `bar`.
+    func mountSubtitle(_ g: _Graph, _ path: String, in host: UIView, under title: CGRect?, bar: CGFloat, rtl: Bool) -> UIView? {
+        let key = path + "|largeSubtitle"
+        guard let title, let subtitle else { g.views[key]?.removeFromSuperview(); g.views[key] = nil; return nil }
+        let l = g.view(key) { UILabel() }
+        l.text = subtitle; l.font = _isimGlassLook ? .systemFont(ofSize: 11, weight: .medium) : .systemFont(ofSize: 15); l.textColor = .secondaryLabel
+        l.accessibilityIdentifier = "isim-nav-subtitle"
+        l._setDirection(rtl: rtl)
+        if l.superview !== host { host.addSubview(l) }
+        l.transform = .identity                                  // (it may be mounted again while scrolled)
+        let y = bar + largeTitle.extent
+        l.frame = _isimGlassLook ? CGRect(x: title.minX, y: y - 7 + (_isimPad ? 2 : 0), width: title.width, height: 40.0 / 3) : CGRect(x: title.minX, y: y - 4, width: title.width, height: 20)
+        return l
+    }
 }
 
 enum _NavEntry { case view(AnyView), value(AnyHashable) }
@@ -629,11 +813,14 @@ public struct NavigationStack<Root: View>: View, _PrimitiveView {
         while true {
             let level = _NavLevel(index: i) { v in push(.view(v)) }
             level.registry = registry
+            level.titleSize = ctx.environment.dynamicTypeSize
             level.pushValue = { v in push(.value(v)) }
             if i > 0, let prev = levels.last, prev.displayMode == .large, level.displayMode == .automatic { level.displayMode = .large }
             let lctx = _Context(graph: g, path: ctx.path + "/L\(i)", environment: ctx.environment, nav: level)
             lctx.environment.isPresented = i > 0
             let node: _Node
+            if i == 0, let outer = ctx.environment._outerSearch { outer.taken = true; level.search = outer.config }
+            lctx.environment._outerSearch = nil
             if i == 0 { node = _resolve(root, lctx) }
             else if let d = pending {
                 pending = nil
@@ -686,6 +873,73 @@ public struct NavigationView<Content: View>: View, _PrimitiveView {
     func _makeNode(_ ctx: _Context) -> _Node { NavigationStack { content }._makeNode(ctx) }
 }
 
+/// A title that starts on the right: from iOS 26 its label is as wide as its text, so the text starts on a whole pixel.
+@MainActor func _fit(_ l: UILabel, _ r: CGRect) {
+    l.frame = r
+    guard _isimGlassLook else { return }
+    let w = l.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: r.height)).width
+    l.textAlignment = w <= r.width ? .left : .natural
+    if w <= r.width { l.frame = CGRect(x: r.maxX - w, y: r.minY, width: w, height: r.height) }
+}
+extension UIScrollView {
+    /// a drag never leaves a large title halfway under the bar (UIScrollView.m)
+    /// or a search field above it halfway through leaving
+    func _setBarStops(_ level: _NavLevel?, title: CGFloat) {
+        let search = level?.search?.collapsed(.greatestFiniteMagnitude) ?? 0
+        let stops = [search, search + title].filter { $0 > 0 }.map { NSNumber(value: Double($0)) }
+        _ = perform(NSSelectorFromString("_isim_setBarStops:"), with: stops as NSArray)
+    }
+}
+/// The leading and trailing margin of large titles and inset grouped lists.
+@MainActor func _barMargin(_ width: CGFloat) -> CGFloat { _isimGlassLook && !_isimPad && width < 414 ? 16 : 20 }
+/// iOS 26 draws the large title a little higher in its 52 points.
+@MainActor var _largeTitleShift: CGFloat { _isimGlassLook && !_isimPad ? -2 : 0 }
+/// A large title's font and its place under the bar's buttons. On an iPhone with iOS 26 it follows the text size: the
+/// baseline stands 36 points down, or as far as the ascender needs, and the bar ends 16 points below it.
+@MainActor struct _LargeTitle {
+    var font = UIFont.systemFont(ofSize: 34, weight: .bold)
+    var y = _largeTitleShift, height: CGFloat = 52, extent: CGFloat = 52
+    init(_ size: DynamicTypeSize) {
+        guard _isimGlassLook, !_isimPad else { return }
+        font = .systemFont(ofSize: Font.largeTitle.uiFont(size).pointSize, weight: .bold)
+        let baseline = max(36, font.ascender)
+        func snapped(_ v: CGFloat) -> CGFloat { (v * _pixels).rounded() / _pixels }
+        let line = _RichTextNode.up(font.lineHeight)
+        let above = _RichTextNode.up(max(0, 52 - line) / 2)      // (smaller titles are centred in about 52 points)
+        height = line + 2 * above
+        y = snapped(baseline - font.ascender) - above; extent = snapped(baseline + 16)
+    }
+}
+
+/// A search field under the title of a navigation level: it loses its height as the content starts to scroll, before the
+/// title moves, or stays under the bar with displayMode: .always.
+@MainActor final class _SearchDrawer: _AnyStorage {
+    weak var bar: _SUISearchBar?
+    weak var level: _NavLevel?
+    var config: _SearchConfig?
+    var top: CGFloat = 0, width: CGFloat = 0
+    var last: (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
+    let fade = _SUIEdgeFadeView(frame: .zero)
+    /// y: how far the content is scrolled, gone: how much of the drawer that took, from: the field's place under the bar
+    func scrolled(_ y: CGFloat, gone: CGFloat, from: CGFloat, title: CGFloat) {
+        last = (y, from, title)
+        guard let bar, let config else { return }
+        let height = max(0, 36 - gone), moved = config.always ? min(y, title) : y - gone
+        bar.frame = CGRect(x: 16, y: top + from - moved, width: width - 32, height: height)
+        bar.shrink(to: height)
+        edge()
+    }
+    /// the bar's fade goes on behind a field that stays
+    func edge() {
+        guard let bar, let host = bar.superview, let level, config?.always == true, _isimGlassLook else { fade.removeFromSuperview(); return }
+        if fade.superview !== host { host.insertSubview(fade, belowSubview: bar) }
+        let f = CGRect(x: 0, y: 0, width: width, height: top + _SearchConfig.room)
+        if fade.frame != f { fade.frame = f; fade.setNeedsDisplay() }
+        fade.color = level.contentIsList ? level.listColor ?? .systemBackground : .systemBackground
+        fade.isHidden = !(level.bar?.scrolled ?? false) || level.edgeTop == 3
+    }
+}
+
 final class _NavStackNode: _Node {
     let levels: [_NavLevel], nodes: [_Node], pop: () -> Void
     init(path: String, levels: [_NavLevel], nodes: [_Node], pop: @escaping () -> Void) {
@@ -694,21 +948,23 @@ final class _NavStackNode: _Node {
     }
     override var ignoresSafeArea: Bool { true }
     var top: _NavLevel { levels.last! }
-    var barHeight: CGFloat { 44 }
+    /// the bar's title and buttons take its first 44 points; from iOS 26 it is taller on iPhone
+    static let itemHeight: CGFloat = 44
+    var barHeight: CGFloat { _isimGlassLook && !_isimPad ? 54 : _NavStackNode.itemHeight }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: p.width ?? 320, height: p.height ?? 480) }
     var safeTop: CGFloat = 0, safeBottom: CGFloat = 0
     override func place(_ rect: CGRect) {
         frame = rect
         for (i, content) in nodes.enumerated() { placeLevel(content, levels[i], rect) }
         for (placement, item) in self.top.toolbar {
-            let wide = placement.isBottom || placement.id == 6
-            let s = item.sizeThatFits(_Proposal(width: wide ? rect.width - 32 : 200, height: barHeight))
+            let wide = placement.isBottom || placement == .keyboard
+            let s = item.sizeThatFits(_Proposal(width: wide ? rect.width - 32 : 200, height: _NavStackNode.itemHeight))
             item.place(CGRect(origin: .zero, size: CGSize(width: min(s.width, wide ? rect.width - 32 : 1e6), height: s.height)))
         }
     }
     func placeLevel(_ content: _Node, _ level: _NavLevel, _ rect: CGRect) {
         let top = safeTop + (level.barHidden ? 0 : barHeight)
-        let bottomBar: CGFloat = level.hasBottomBar ? 49 + safeBottom : 0         // .toolbar { ToolbarItem(placement: .bottomBar) }
+        let room = level.bottomRoom(safeBottom), bottomBar: CGFloat = room > 0 ? room + safeBottom : 0         // .toolbar { ToolbarItem(placement: .bottomBar) }, .searchable
         // the stack's content area is the container of containerRelativeFrame
         _inContainer(CGSize(width: rect.width, height: rect.height - top - max(safeBottom, bottomBar))) { placeContent(content, level, rect, top: top, bottomBar: bottomBar) }
     }
@@ -717,12 +973,10 @@ final class _NavStackNode: _Node {
             content.place(CGRect(x: 0, y: top, width: rect.width, height: rect.height - top - bottomBar))
         } else {
             // non-list content: large title above it, the rest inside the safe area
-            let titleH: CGFloat = level.showsLargeTitle ? 52 : 0
+            let titleH = level.titleRoom
             let area = CGRect(x: 0, y: top + titleH, width: rect.width, height: rect.height - top - titleH - max(safeBottom, bottomBar))
-            let s = content.sizeThatFits(_Proposal(width: area.width, height: area.height))
-            // like SwiftUI: the content is centered in the space below the bar (and large title)
-            content.place(CGRect(x: (area.width - min(s.width, area.width)) / 2, y: area.minY + max(0, area.height - s.height) / 2,
-                                 width: min(s.width, area.width), height: min(s.height, area.height)))
+            // like SwiftUI: the content is centered in the space below the bar (and large title), also when it is larger
+            content.place(_align(_sizeIn(area.size, content), in: area, .center))
         }
     }
     override func mountView(_ g: _Graph) -> UIView {
@@ -752,35 +1006,56 @@ final class _NavStackNode: _Node {
             container.backgroundColor = levels[i].contentIsList ? levels[i].listColor ?? .systemGroupedBackground : .systemBackground
             sv?.levelViews[i] = container
             g.mount(node, in: container, order: 0)
+            mountSearch(g, i, container)
         }
         if let sv { for k in Array(sv.levelViews.keys) where k > newTop { sv.levelViews[k] = nil; sv.transitions[k] = nil } }
         let content = nodes.last!
+        var titleViews: [UIView] = [], titleBackground: UIView?, largeTitleFrame: CGRect?
         if !content.ignoresSafeArea, top.showsLargeTitle, let title = top.title {
+            titleBackground = top.mountTitleBackground(g, path, in: view)
+            if let titleBackground { view.bringSubviewToFront(titleBackground) }
             let l = g.view(path + "|largeTitle") { UILabel() }
-            l.text = title; l.font = .systemFont(ofSize: 34, weight: .bold); l.textColor = .label
+            l.text = title; l.font = top.largeTitle.font; l.textColor = .label
+            l._setDirection(rtl: isRTL)
             if l.superview !== view { view.addSubview(l) } else { view.bringSubviewToFront(l) }
-            l.frame = CGRect(x: 20, y: safeTop + barHeight, width: view.bounds.width - 40, height: 52)
+            l.transform = .identity
+            let place = CGRect(x: _barMargin(view.bounds.width), y: safeTop + barHeight + top.largeTitle.y + (_isimGlassLook && top.subtitle != nil ? 3 : 0), width: view.bounds.width - 2 * _barMargin(view.bounds.width), height: top.largeTitle.height)
+            if isRTL { _fit(l, place) } else { l.frame = place }
+            largeTitleFrame = place
+            titleViews.append(l)
+        } else {                                                 // (at once: an animated pop would fade them over the new level)
+            for key in ["|largeTitle", "|largeTitleBackground"] { g.views[path + key]?.removeFromSuperview() }
         }
-        let subKey = path + "|largeSubtitle"
-        if !content.ignoresSafeArea, top.showsLargeTitle, top.title != nil, let sub = top.subtitle {
-            let l = g.view(subKey) { UILabel() }
-            l.text = sub; l.font = .systemFont(ofSize: 15); l.textColor = .secondaryLabel
-            l.accessibilityIdentifier = "isim-nav-subtitle"
-            if l.superview !== view { view.addSubview(l) } else { view.bringSubviewToFront(l) }
-            l.frame = CGRect(x: 20, y: safeTop + barHeight + 48, width: view.bounds.width - 40, height: 20)
-        } else { g.views[subKey]?.removeFromSuperview(); g.views[subKey] = nil }
+        if let l = top.mountSubtitle(g, path, in: view, under: largeTitleFrame, bar: safeTop + barHeight, rtl: isRTL) {
+            view.bringSubviewToFront(l)
+            titleViews.append(l)
+        }
         let bar = g.view(path + "|bar") { _SUINavBar(frame: .zero) }
         if bar.superview !== view { view.addSubview(bar) } else { view.bringSubviewToFront(bar) }
         bar.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: safeTop + barHeight)
         let canPop = levels.count > 1 && !top.backHidden
+        bar.rtl = isRTL; sv?.rtl = isRTL
         bar.configure(level: top, previousTitle: levels.count > 1 ? levels[levels.count - 2].title : nil, safeTop: safeTop, pop: canPop ? pop : nil)
         bar.isHidden = top.barHidden                                 // .toolbar(.hidden, for: .navigationBar)
         top.bar = bar
         if bar.levelIndex != top.index { bar.scrolled = false; bar.levelIndex = top.index }
-        else if top.contentIsList { bar.scrolled = top.scrolledPastTitle }   /* the list, just mounted, knows its offset (#776) */
+        let scroll = top.scrollKey.flatMap { g.views[$0] as? UIScrollView }
+        if top.contentIsList, let list = _innerList(content) { (g.views[list.viewKey] as? _SUIListScroll)?.syncTitle() }
+        if top.contentIsList { bar.scrolled = top.scrolledPastTitle }   /* the list, just mounted, knows its offset (#776) */
+        else if scroll == nil { bar.scrolled = false }                  // a non-scrolling replacement starts at its top
         mountToolbars(g, view, bar)
         bar.update()
         guard let sv else { return }
+        sv.titleScroll = top.contentIsList ? nil : scroll
+        sv.titleViews = titleViews
+        // (a search field that stays under the bar is not scrolled away)
+        (sv.titleScroll as? _SUIScrollView)?.titleExtent = (top.showsLargeTitle ? top.expandedExtent : 0) + (top.search?.collapsed(.greatestFiniteMagnitude) ?? 0)
+        sv.titleExtent = titleViews.isEmpty ? 0 : top.expandedExtent
+        sv.titleBackground = titleBackground; sv.titleTop = safeTop + barHeight
+        sv.level = top
+        sv.titleScroll?._setBarStops(top, title: sv.titleExtent)
+        if sv.titleScroll == nil, !top.contentIsList { top.drawer?.scrolled(0, gone: 0, from: sv.titleExtent + 1, title: 0) }
+        if sv.titleScroll == nil { for v in titleViews { v.transform = .identity; v.alpha = 1 }; sv.sizeTitleBackground(0) } else { sv.syncLargeTitle() }
         sv.canPop = canPop; sv.pop = pop; sv.bar = bar; sv.minimizeTop = top.minimizeTop
         if top.minimizeTop == 0 { bar.alpha = 1 }
         // push / pop transitions (NavigationTransitions.swift)
@@ -788,12 +1063,69 @@ final class _NavStackNode: _Node {
         else if let (snap, kind) = leaving { sv.animatePop(snap, to: newTop, kind) }
         sv.shownTop = newTop
     }
+    /// The field of a searchable: under the title, where it goes as the content scrolls, or at the bottom of the screen.
+    func mountSearch(_ g: _Graph, _ i: Int, _ container: UIView) {
+        let key = path + "|search\(i)", level = levels[i]
+        guard let cfg = level.search else {
+            g.views[key]?.removeFromSuperview(); g.views[key] = nil; g.storage[key] = nil
+            return
+        }
+        let bar = g.view(key) { _SUISearchBar(frame: .zero) }
+        bar.rtl = isRTL
+        bar.configure(cfg)
+        // (above the bottom bar's items, which take the touches over all of the bar)
+        let host = cfg.atBottom && level.hasBottomBar && i == nodes.count - 1 ? container.superview ?? container : container
+        if bar.superview !== host { host.addSubview(bar) } else { host.bringSubviewToFront(bar) }
+        let W = frame.width
+        if cfg.atBottom {
+            level.drawer = nil; g.storage[key] = nil
+            bar.shrink(to: 36)
+            let lone = !level.hasBottomBar && safeBottom > 0
+            if level.hasBottomBar {                              // after the items there, or where DefaultToolbarItem has it
+                let items = level.toolbar.filter { $0.0.id == 5 && $0.1.toolbarSpacer == nil }, at = items.firstIndex { $0.1.isDefaultSearch } ?? items.count
+                func taken(_ part: ArraySlice<(ToolbarItemPlacement, _Node)>) -> CGFloat { part.reduce(0) { $1.1.isDefaultSearch ? $0 : $0 + Self.glassWidth([$1.1]) + 8 } }
+                let left = 16 + taken(items[..<at]), right = 16 + taken(items[at...])
+                bar.rest = CGRect(x: left, y: frame.height - safeBottom - 49 + 2.5, width: max(44, W - left - right), height: 44)._mirrored(isRTL, in: W)
+            } else if lone { bar.rest = CGRect(x: 28, y: frame.height - 28 - 48, width: W - 56, height: 48) }
+            else { let m: CGFloat = W > 400 ? 20 : 16; bar.rest = CGRect(x: m, y: frame.height - safeBottom - 49, width: W - 2 * m, height: 44) }
+            if lone {                                            // content fades out under the field, as under a bottom bar
+                let fade = g.view(key + "fade") { _SUIEdgeFadeView(frame: .zero) }
+                fade.fromBottom = true
+                fade.color = level.contentIsList ? level.listColor ?? .systemBackground : .systemBackground
+                container.insertSubview(fade, belowSubview: bar)
+                fade.frame = CGRect(x: 0, y: frame.height - safeBottom - 52, width: W, height: 52 + safeBottom)
+                fade.isHidden = level.edgeBottom != 2                          // as in UIKit, only when asked for
+                fade.setNeedsDisplay()
+            }
+            bar.watchKeyboard()
+            bar.float()
+        } else {
+            let d = g.storage[key] as? _SearchDrawer ?? _SearchDrawer()
+            g.storage[key] = d; g.usedKeys.insert(key)
+            d.bar = bar; d.top = safeTop + (level.barHidden ? 0 : barHeight); d.width = W; d.config = cfg; d.level = level
+            level.drawer = d
+            d.fade.removeFromSuperview()                                 // (mounting brought the content to the front)
+            d.scrolled(d.last.0, gone: cfg.collapsed(d.last.0), from: d.last.1 > 0 ? d.last.1 : (level.showsLargeTitle ? level.expandedExtent : 0) + 1, title: d.last.2)
+        }
+    }
+    static func symbol(_ node: _Node, plain: Bool = false) -> _ImageNode? {
+        var n = node
+        while !(plain && n is _SymbolEffectNode), n is _WrapperNode || n is _GroupNode, n.children.count == 1 { n = n.children[0] }
+        return n as? _ImageNode
+    }
+    /// The glass of neighbouring items: one symbol sits in a circle, titles and several items in a capsule.
+    static func glassWidth(_ items: [_Node]) -> CGFloat {
+        guard let first = items.first else { return 0 }
+        let inner = items.reduce(12 * CGFloat(items.count - 1)) { $0 + $1.frame.width }
+        return max(44, inner + (items.count > 1 ? 22 : symbol(first) != nil ? 8 : 32))
+    }
     /// Toolbar items: leading / trailing groups in the bar (one glass capsule each from iOS 26), the principal item in
     /// the middle, bottom-bar items in a bar at the bottom, keyboard items above the keyboard.
     func mountToolbars(_ g: _Graph, _ view: UIView, _ bar: _SUINavBar) {
         let W = view.bounds.width, glass = _isimGlassLook
         let leadStart: CGFloat = levels.count > 1 && !top.backHidden ? (glass ? 72 : 110) : 16
-        let entries = Array(top.toolbar.enumerated())
+        // (a search field at the bottom takes the place of its toolbar item)
+        let entries = Array(top.toolbar.enumerated()).filter { !($0.element.1.isDefaultSearch && $0.element.0.isBottom && top.search?.atBottom == true) }
         var bottomItems: [(Int, _Node, Bool)] = [], keyboardItems: [(Int, _Node)] = []
         var leading: [(Int, _Node)] = [], trailing: [(Int, _Node)] = [], pinned: [(Int, _Node)] = [], overflowContent: [_Node] = []
         func host(_ i: Int, in parent: UIView) -> UIView {
@@ -804,7 +1136,7 @@ final class _NavStackNode: _Node {
         func capsule(_ key: String, _ frame: CGRect) {
             let gl = g.view(path + "|tbglass" + key) { _SUIGlassView(frame: .zero) }
             if gl.superview !== bar { bar.insertSubview(gl, at: 1) }
-            gl.frame = frame; gl.radius = frame.height / 2
+            gl.frame = frame._mirrored(isRTL, in: W); gl.radius = frame.height / 2
         }
         func mountItem(_ item: _Node, _ h: UIView) {
             g.mount(item, in: h, order: 0)
@@ -813,10 +1145,10 @@ final class _NavStackNode: _Node {
         for (i, (placement, item)) in entries {
             let s = item.frame.size
             if placement.isBottom { bottomItems.append((i, item, placement.id == 7)); continue }
-            if placement.id == 6 { keyboardItems.append((i, item)); continue }
+            if placement == .keyboard { keyboardItems.append((i, item)); continue }
             if placement.id == 1 {                                     // .principal: in the middle of the bar
                 let h = host(i, in: bar)
-                h.frame = CGRect(x: (W - s.width) / 2, y: safeTop + (barHeight - s.height) / 2, width: s.width, height: s.height)
+                h.frame = CGRect(x: (W - s.width) / 2, y: safeTop + (_NavStackNode.itemHeight - s.height) / 2, width: s.width, height: s.height)
                 mountItem(item, h)
                 continue
             }
@@ -824,6 +1156,15 @@ final class _NavStackNode: _Node {
             if placement.isLeading { leading.append((i, item)) } else if placement.id == 10 { pinned.append((i, item)) } else if placement.isTrailing { trailing.append((i, item)) }
         }
         // a run of items: groups split by ToolbarSpacer; from iOS 26 each group shares one glass capsule
+        func symbol(_ node: _Node, plain: Bool = false) -> _ImageNode? { _NavStackNode.symbol(node, plain: plain) }
+        /// Where an item stands in the bar: from iOS 26 on whole pixels, a symbol with its line of text in the middle, one with
+        /// an effect (which the bar does not take as its own) with its picture.
+        func itemY(_ item: _Node) -> CGFloat {
+            let y = (_NavStackNode.itemHeight - item.frame.height) / 2
+            guard glass else { return y }
+            let lower = symbol(item, plain: true)?.image.map { $0.isSymbolImage ? $0.size.height / 2 - $0._isim_middle : 0 } ?? 0
+            return ((y + lower) * _pixels + 0.51).rounded(.down) / _pixels
+        }
         func run(_ items: [(Int, _Node)], from x0: CGFloat, mount: Bool) -> CGFloat {
             var groups: [[(Int, _Node)]] = [[]]
             for it in items { if it.1.toolbarSpacer != nil { groups.append([]) } else { groups[groups.count - 1].append(it) } }
@@ -831,13 +1172,13 @@ final class _NavStackNode: _Node {
             for group in groups where !group.isEmpty {
                 let widths = group.map { $0.1.frame.width }
                 let inner = widths.reduce(0, +) + (glass ? 12 : 16) * CGFloat(group.count - 1)
-                let cw = glass ? max(44, inner + 24) : inner
+                let cw = glass ? _NavStackNode.glassWidth(group.map { $0.1 }) : inner
                 if mount {
-                    if glass { capsule("\(group[0].0)", CGRect(x: x, y: safeTop + (barHeight - 44) / 2, width: cw, height: 44)) }
+                    if glass { capsule("\(group[0].0)", CGRect(x: x, y: safeTop, width: cw, height: 44)) }
                     var ix = x + (cw - inner) / 2
                     for (k, (i, item)) in group.enumerated() {
                         let s = item.frame.size, h = host(i, in: bar)
-                        h.frame = CGRect(x: ix, y: safeTop + (barHeight - s.height) / 2, width: s.width, height: s.height)
+                        h.frame = CGRect(x: ix, y: safeTop + itemY(item), width: s.width, height: s.height)._mirrored(isRTL, in: W)
                         mountItem(item, h)
                         ix += widths[k] + (glass ? 12 : 16)
                     }
@@ -876,11 +1217,12 @@ final class _NavStackNode: _Node {
             let iv = g.view(path + "|tboverflowicon") { UIImageView() }
             if iv.superview !== b { b.addSubview(iv) }
             iv.image = UIImage(systemName: glass ? "ellipsis" : "ellipsis.circle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium))
-            iv.tintColor = glass ? .label : _accentUIColor()
-            b.frame = CGRect(x: x - ovW, y: safeTop + (barHeight - 44) / 2, width: ovW, height: 44)
+            iv.tintColor = glass ? _barInk : _accentUIColor()
+            let ovFrame = CGRect(x: x - ovW, y: safeTop, width: ovW, height: 44)
+            b.frame = ovFrame._mirrored(isRTL, in: W)
             let isz = iv.image?.size ?? CGSize(width: 22, height: 22)
             iv.frame = CGRect(x: (ovW - isz.width) / 2, y: (44 - isz.height) / 2, width: isz.width, height: isz.height)
-            if glass { capsule("overflow", b.frame) }
+            if glass { capsule("overflow", ovFrame) }
             b.accessibilityIdentifier = "toolbar-overflow"
             b.action = { [weak b] in
                 guard let b else { return }
@@ -900,14 +1242,48 @@ final class _NavStackNode: _Node {
             (view as? _SUINavStackView)?.bottomBar = bb; (view as? _SUINavStackView)?.minimizeBottom = top.minimizeBottom
             let main = bottomItems.filter { !$0.2 && $0.1.toolbarSpacer == nil }, status = bottomItems.filter { $0.2 }
             let widths = main.map { $0.1.frame.width }
-            let gap = main.count > 1 ? max(8, (W - 32 - widths.reduce(0, +)) / CGFloat(main.count - 1)) : 0
-            var x: CGFloat = 16
-            for (k, (i, item, _)) in main.enumerated() {
-                let s = item.frame.size
-                let h = host(i, in: bb)
-                h.frame = CGRect(x: x, y: (49 - s.height) / 2, width: s.width, height: s.height)
-                x += widths[k] + gap
-                mountItem(item, h)
+            if glass, top.bottomBarBackground == nil {
+                // iOS 26: on glass. Neighbours share it where ToolbarSpacers part the items, else each has its own.
+                let parted = bottomItems.contains { !$0.2 && $0.1.toolbarSpacer != nil }
+                var groups: [[(Int, _Node)]] = [[]], spaces: [CGFloat] = []              // (0: flexible)
+                for (i, item, isStatus) in bottomItems where !isStatus {
+                    if let s = item.toolbarSpacer { spaces.append(s); groups.append([]); continue }
+                    if !parted, !groups[groups.count - 1].isEmpty { spaces.append(0); groups.append([]) }
+                    groups[groups.count - 1].append((i, item))
+                }
+                func size(_ g: [(Int, _Node)]) -> CGFloat { _NavStackNode.glassWidth(g.map { $0.1 }) }
+                // a search field takes what the items leave: they stand before it and after it
+                let search = top.search?.atBottom == true ? top.search?.bar?.rest._mirrored(isRTL, in: W) : nil
+                let used = groups.reduce(0) { $0 + size($1) } + spaces.reduce(0) { $0 + max(8, $1) }
+                let share = max(0, W - 32 - used) / CGFloat(max(1, spaces.filter { $0 == 0 }.count))
+                var x: CGFloat = 16
+                for (k, group) in groups.enumerated() {
+                    let w = size(group)
+                    if let search, x < search.maxX, x + w > search.minX { x = search.maxX + 8 }
+                    if let first = group.first {
+                        let gl = g.view(path + "|bbglass\(first.0)") { _SUIGlassView(frame: .zero) }
+                        if gl.superview !== bb { bb.insertSubview(gl, aboveSubview: bb.hairline) }
+                        gl.frame = CGRect(x: x, y: 2.5, width: w, height: 44)._mirrored(isRTL, in: W); gl.radius = 22
+                        var at = x + (w - group.reduce(12 * CGFloat(group.count - 1)) { $0 + $1.1.frame.width }) / 2
+                        for (i, item) in group {
+                            let s = item.frame.size, h = host(i, in: bb)
+                            h.frame = CGRect(x: at, y: 2.5 + itemY(item), width: s.width, height: s.height)._mirrored(isRTL, in: W)
+                            at += s.width + 12
+                            mountItem(item, h)
+                        }
+                    }
+                    if k < spaces.count { x += w + (search != nil ? (w > 0 ? 8 : 0) : max(8, spaces[k]) + (spaces[k] == 0 ? share : 0)) }
+                }
+            } else {
+                let gap = main.count > 1 ? max(8, (W - 32 - widths.reduce(0, +)) / CGFloat(main.count - 1)) : 0
+                var x: CGFloat = 16
+                for (k, (i, item, _)) in main.enumerated() {
+                    let s = item.frame.size
+                    let h = host(i, in: bb)
+                    h.frame = CGRect(x: x, y: (49 - s.height) / 2, width: s.width, height: s.height)._mirrored(isRTL, in: W)
+                    x += widths[k] + gap
+                    mountItem(item, h)
+                }
             }
             for (i, item, _) in status {
                 let s = item.frame.size
@@ -916,6 +1292,7 @@ final class _NavStackNode: _Node {
                 mountItem(item, h)
             }
         }
+        if let field = top.search?.bar, field.superview === view { view.bringSubviewToFront(field) }
         // keyboard items: a bar above the keyboard while it is up
         if !keyboardItems.isEmpty {
             let kb = g.view(path + "|keyboardbar") { _SUIKeyboardBar(frame: .zero) }
@@ -927,7 +1304,7 @@ final class _NavStackNode: _Node {
             for (k, (i, item)) in keyboardItems.enumerated() {
                 let s = item.frame.size
                 let h = host(i, in: kb)
-                h.frame = CGRect(x: keyboardItems.count == 1 ? W - 16 - s.width : x, y: (44 - s.height) / 2, width: s.width, height: s.height)
+                h.frame = CGRect(x: keyboardItems.count == 1 ? W - 16 - s.width : x, y: (44 - s.height) / 2, width: s.width, height: s.height)._mirrored(isRTL, in: W)
                 x += widths[k] + gap
                 mountItem(item, h)
             }
@@ -948,7 +1325,7 @@ final class _SUINavBar: UIView {
     var level: _NavLevel?
     var scrolled = false
     var levelIndex = -1
-    var principal = false
+    var principal = false, rtl = false
     let titleMenuButton = _SUIControl(frame: .zero), titleChevron = UIImageView()
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -982,7 +1359,7 @@ final class _SUINavBar: UIView {
         back.isHidden = pop == nil
         back.action = pop
         let tint = _accentUIColor()
-        backChevron.image = UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold))
+        backChevron.image = UIImage(systemName: "chevron.left", withConfiguration: _isimGlassLook ? UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold, scale: .large) : UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold))?._directed(rtl)
         backChevron.tintColor = tint
         backLabel.text = previousTitle ?? "Back"
         if level.role == 3 || level.role == 2 { backLabel.text = "" }              // .toolbarRole(.editor): the back button shows no title
@@ -1003,8 +1380,13 @@ final class _SUINavBar: UIView {
         if _isimGlassLook {                                 // iOS 26+: a glass circle with the chevron, no title
             back.frame = CGRect(x: 16, y: safeTop, width: 44, height: 44)
             backGlass.frame = back.bounds; backGlass.radius = 22
-            backChevron.tintColor = .label
-            backChevron.frame = CGRect(x: (44 - cs.width) / 2 - 1, y: (44 - cs.height) / 2, width: cs.width, height: cs.height)
+            backChevron.tintColor = _barInk
+            let px = max(1, traitCollection.displayScale)
+            backChevron.frame = CGRect(x: ((44 - cs.width) / 2 * px).rounded(.down) / px, y: ((44 - cs.height) / 2 * px).rounded(.up) / px, width: cs.width, height: cs.height)
+        }
+        if rtl {
+            for v in [backChevron, backLabel] { v.frame = v.frame._mirrored(true, in: back.bounds.width) }
+            back.frame = back.frame._mirrored(true, in: bounds.width)
         }
     }
     func update() {
@@ -1022,22 +1404,22 @@ final class _SUINavBar: UIView {
             titleChevron.tintColor = .secondaryLabel
             let cs = titleChevron.image?.size ?? CGSize(width: 14, height: 14)
             let total = ts.width + 4 + cs.width, x0 = (bounds.width - total) / 2
-            titleLabel.frame = CGRect(x: x0, y: titleLabel.frame.minY, width: ts.width, height: 44)
+            titleLabel.frame = CGRect(x: x0, y: titleLabel.frame.minY, width: ts.width, height: 44)._mirrored(rtl, in: bounds.width)
             titleMenuButton.frame = CGRect(x: x0, y: titleLabel.frame.minY, width: total, height: 44)
-            titleChevron.frame = CGRect(x: ts.width + 4, y: (44 - cs.height) / 2, width: cs.width, height: cs.height)
+            titleChevron.frame = CGRect(x: ts.width + 4, y: (44 - cs.height) / 2, width: cs.width, height: cs.height)._mirrored(rtl, in: total)
             titleMenuButton.action = { [weak self] in guard let self else { return }; self.titleMenuButton._isim_present(build(), from: self.titleMenuButton.bounds) }
         }
         let solid = scrolled
-        backgroundColor = solid ? UIColor.systemBackground.withAlphaComponent(0.94) : (l.contentIsList ? l.listColor ?? .systemGroupedBackground : .systemBackground)
+        level?.drawer?.edge()
+        fade.color = l.contentIsList ? l.listColor ?? .systemBackground : .systemBackground
         // .toolbarBackground / .toolbarColorScheme (Navigation+More.swift)
-        if l.barBackgroundVisibility == .visible || l.barBackground != nil { backgroundColor = l.barBackground?.uiColor ?? UIColor.systemBackground.withAlphaComponent(0.94); hairline.isHidden = false }
-        if l.barBackgroundVisibility == .hidden { backgroundColor = .clear; hairline.isHidden = true }
+        backgroundColor = l.barFill(scrolled: scrolled) ?? .clear
         overrideUserInterfaceStyle = l.barScheme == .dark ? .dark : l.barScheme == .light ? .light : .unspecified
-        hairline.isHidden = !solid
+        hairline.isHidden = !solid || l.barBackgroundVisibility == .hidden
         fade.isHidden = true
-        if _isimGlassLook && l.barBackgroundVisibility != .visible && l.barBackground == nil {
+        if _isimGlassLook && l.barBackgroundVisibility != .visible && (l.barBackgroundVisibility == .hidden || l.barBackground == nil) {
             backgroundColor = solid ? .clear : backgroundColor        // iOS 26+: a scroll-edge fade instead of the bar background
-            fade.isHidden = !solid; hairline.isHidden = true
+            fade.isHidden = !solid || l.search?.always == true && l.drawer != nil; hairline.isHidden = true      // (or the drawer's)
             fade.setNeedsDisplay()
             if solid && l.edgeTop == 1 {                                // scrollEdgeEffectStyle(.hard): an opaque edge with a divider
                 backgroundColor = UIColor.systemBackground.withAlphaComponent(0.97); fade.isHidden = true; hairline.isHidden = false
@@ -1061,7 +1443,7 @@ public struct NavigationLink<Label: View, Destination: View>: View, _PrimitiveVi
             _ = v
         }
         let inList = ctx.environment._inList
-        let labelNode = _resolve(label, ctx.child("label").with { if !inList { $0._foreground = $0._foreground ?? $0._tint ?? .accentColor } })
+        let labelNode = _resolve(label, ctx.child("label").with { if !inList { $0._foreground = $0._foreground ?? $0._tint ?? $0._plainAccent } })
         let node = _ButtonNode(path: ctx.path, child: labelNode, action: { push?(AnyView(EmptyView())) }, inList: inList, enabled: ctx.environment.isEnabled)
         // navigationLinkIndicatorVisibility(.hidden): no chevron
         let chevron = inList && ctx.environment._navigationLinkIndicator != .hidden
@@ -1131,13 +1513,18 @@ extension View {
                     // a Label in a bar shows its icon only, as on iOS (unless the app chose a label style)
                     var env = ctx.environment
                     if env._labelStyle == nil && env._labelStyleKind == 0 { env._labelStyle = { $0.icon }; env._labelStyleKind = 2 }
+                    env._inToolbar = true
+                    if _isimGlassLook {
+                        env.imageScale = .large                          // iOS 26 bars draw larger symbols
+                        env.dynamicTypeSize = .large                     // and keep their size with larger text
+                    }
                     let ictx = _Context(graph: ctx.graph, path: ctx.path + "/toolbar\(i)", environment: env, nav: nil)
                     let view = item.defaultSearch
                         ? AnyView(Button { [weak lv] in lv?.search?.bar?.begin(); _ = lv?.search?.bar?.field.becomeFirstResponder() } label: {
                             Image(systemName: "magnifyingglass") }.accessibilityIdentifier("toolbar-search"))
                         : item.view
                     let n = _resolve(view, ictx)
-                    n.toolbarPriority = item.priority; n.toolbarSpacer = item.spacer
+                    n.toolbarPriority = item.priority; n.toolbarSpacer = item.spacer; n.isDefaultSearch = item.defaultSearch
                     lv.toolbar.append((item.placement, n))
                 }
             }

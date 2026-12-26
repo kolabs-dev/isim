@@ -150,10 +150,12 @@ static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
         UISegmentedControl *sc = (UISegmentedControl *)v;
         NSInteger n = sc.numberOfSegments;
         for (NSInteger i = 0; i < n; i++) {
-            CGFloat sw = r.size.width / (n ? n : 1);
-            NSInteger slot = sc.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft ? n - 1 - i : i;  /* right to left: 0 on the right */
-            [out appendFormat:@"%d\tbutton\t%g\t%g\t%g\t%g\t\t%@\t\t\te%@%@\n", depth + 1, r.origin.x + sw * slot, r.origin.y, sw, r.size.height,
-                esc([sc titleForSegmentAtIndex:i]), sc.selectedSegmentIndex == i ? @"s" : @"", hittable ? @"h" : @""];
+            CGRect s = [sc convertRect:[sc _segmentRect:(NSUInteger)i] toView:nil];
+            if (w) s = CGRectOffset(s, w.frame.origin.x, w.frame.origin.y);
+            BOOL on = enabled && [sc isEnabledForSegmentAtIndex:(NSUInteger)i];
+            NSString *name = [sc titleForSegmentAtIndex:(NSUInteger)i] ?: [sc imageForSegmentAtIndex:(NSUInteger)i].accessibilityLabel;
+            [out appendFormat:@"%d\tbutton\t%g\t%g\t%g\t%g\t\t%@\t\t\t%@%@%@\n", depth + 1, s.origin.x, s.origin.y, s.size.width, s.size.height,
+                esc(name), on ? @"e" : @"", sc.selectedSegmentIndex == i && !sc.momentary ? @"s" : @"", on && hittable ? @"h" : @""];
         }
     }
     if (leaf) return;

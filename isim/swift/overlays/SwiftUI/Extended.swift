@@ -240,7 +240,7 @@ extension View {
             return _resolve(c, ctx.child("sb"))
         }
     }
-    public func monospacedDigit() -> some View { self }
+    public func monospacedDigit() -> some View { _env { $0._textStyle.tabularDigits = true } }
     /// Plays haptic feedback when `trigger` changes (adapted: like the iOS Simulator there are no haptics; UIKit's
     /// feedback generators run and log "isim: haptic …").
     public func sensoryFeedback<T: Equatable>(_ feedback: SensoryFeedback, trigger: T) -> some View {
@@ -419,12 +419,12 @@ final class _OverlayNode: _WrapperNode {
         children.append(overlay)
     }
     override var layoutPriority: Double { child.layoutPriority }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? { child.textHeight(fitting: height) }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
     override func place(_ rect: CGRect) {
         frame = rect
         child.place(CGRect(origin: .zero, size: rect.size))
-        let s = overlay.sizeThatFits(_Proposal(width: rect.width, height: rect.height))
-        overlay.place(_align(CGSize(width: min(s.width, rect.width), height: min(s.height, rect.height)), in: CGRect(origin: .zero, size: rect.size), alignment))
+        overlay.place(_align(_sizeIn(rect.size, overlay), in: CGRect(origin: .zero, size: rect.size), alignment))
     }
     override func mountChildren(_ g: _Graph, in view: UIView) { g.mount(child, in: view, order: 0); g.mount(overlay, in: view, order: 1) }
 }
@@ -443,7 +443,7 @@ extension View {
             let bg: _Node = (style as? Material).map { _MaterialNode(path: ctx.path + "/bgs", kind: kind, material: $0) }
                 ?? _styleBackgroundNode(style, shape: shape, ctx, fillStyle: fillStyle)
                 ?? _ShapeNode(path: ctx.path + "/bgs", kind: kind, color: _color(of: style, ctx.environment))
-            return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: bg, child: _resolve(c, ctx.child("b")))
+            return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: bg, child: _resolve(c, ctx.child("b")._over(style)))
         }
     }
     @_disfavoredOverload public func background<V: View>(_ v: V, alignment: Alignment = .center) -> some View { background(alignment: alignment) { v } }
@@ -520,8 +520,7 @@ final class _GeometryNode: _Node {
         let node = build(proxy, ctx)
         children = [node]
         // content is placed at the top-leading corner, like SwiftUI's GeometryReader
-        let s = node.sizeThatFits(_Proposal(width: rect.width, height: rect.height))
-        node.place(CGRect(x: 0, y: 0, width: min(s.width, rect.width), height: min(s.height, rect.height)))
+        node.place(CGRect(origin: .zero, size: _sizeIn(rect.size, node)))
     }
 }
 
@@ -543,6 +542,9 @@ final class _ScrollNode: _WrapperNode {
     var contentSize = CGSize.zero
     /// content insets from an enclosing safeAreaInset / safeAreaPadding, indicator insets from contentMargins
     var extraInsets = UIEdgeInsets.zero, indicatorMargins = UIEdgeInsets.zero
+    /// from the bars it runs under (_runUnderBars)
+    var barInsets = UIEdgeInsets.zero
+    var tracksTitle = false
     init(path: String, axes: Axis.Set, indicators: Bool, child: _Node) { self.axes = axes; self.indicators = indicators; super.init(path: path, child: child) }
     func contentProposal(_ p: _Proposal) -> _Proposal {
         _Proposal(width: axes.contains(.horizontal) ? nil : p.width, height: axes.contains(.vertical) ? nil : p.height)
@@ -575,15 +577,22 @@ final class _ScrollNode: _WrapperNode {
     }
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { _SUIScrollView(frame: .zero) }
+        // Children register their current pins on mount. The scroll view may no longer run under the title.
+        v.pinGroups.removeAll(keepingCapacity: true)
+        if !tracksTitle, v.titleExtent > 0 {
+            v.titleExtent = 0
+            v._setBarStops(nil, title: 0)
+        }
         v.showsVerticalScrollIndicator = indicators
         v.showsHorizontalScrollIndicator = indicators
         v.alwaysBounceVertical = axes.contains(.vertical)
         v.alwaysBounceHorizontal = axes.contains(.horizontal)
         if v.contentSize != contentSize { v.contentSize = contentSize }
-        var ci = extraInsets
+        v.barInsets = barInsets
+        var ci = extraInsets.adding(barInsets)
         if v.behavior?.refresher?.refreshing == true { ci.top += 50 }          // (the pull-to-refresh spinner's room)
-        if v.contentInset != ci { v.contentInset = ci }
-        let ind = indicatorMargins.adding(extraInsets)
+        v._setInsets(ci)
+        let ind = indicatorMargins.adding(extraInsets).adding(barInsets)
         if v.verticalScrollIndicatorInsets != ind { v.verticalScrollIndicatorInsets = ind; v.horizontalScrollIndicatorInsets = ind }
         _applyScrollOptions(self, v, g)
         return v
@@ -594,6 +603,9 @@ final class _SUIScrollView: UIScrollView {
     /// defaultScrollAnchor and scrollIndicatorsFlash (Scroll+Position.swift): the content size last anchored, the last
     /// flash trigger value, whether the appearance flash happened
     var anchoredSize: CGSize?
+    /// the height of the large title that scrolls away with the content
+    var titleExtent: CGFloat = 0
+    var barInsets = UIEdgeInsets.zero
     var flashValue: Any?
     var flashedOnAppear = false
     /// pinned section headers / footers of the lazy stacks and grids inside (Lazy+Pinned.swift)
@@ -612,16 +624,7 @@ public struct ScrollViewProxy {
             while let x = s, !(x is UIScrollView) { s = x.superview }
             guard let sv = s as? UIScrollView else { return }
             let r = v.convert(v.bounds, to: sv)
-            let a = anchor ?? .center
-            var off = sv.contentOffset
-            let maxY = max(0, sv.contentSize.height - sv.bounds.height), maxX = max(0, sv.contentSize.width - sv.bounds.width)
-            if sv.contentSize.height > sv.bounds.height {
-                off.y = min(maxY, max(0, r.minY + r.height * a.y - sv.bounds.height * a.y))
-            }
-            if sv.contentSize.width > sv.bounds.width {
-                off.x = min(maxX, max(0, r.minX + r.width * a.x - sv.bounds.width * a.x))
-            }
-            sv.contentOffset = off
+            sv.contentOffset = sv._offset(placing: r, at: anchor ?? .center)
         }
     }
 }
@@ -689,10 +692,12 @@ public struct ButtonStyleConfiguration {
 }
 struct _AnyButtonStyle {
     let make: @MainActor (ButtonStyleConfiguration) -> any View
+    var contentOnly = false             // takes touches only where the label is (_takesTouch): plain buttons and an app's own style
+    var centers = true                  // the lines of the label's text; plain buttons and an app's own style leave them alone
 }
 extension View {
     public func buttonStyle<S: ButtonStyle>(_ style: S) -> some View {
-        _env { $0._buttonStyle = _AnyButtonStyle(make: { style.makeBody(configuration: $0) }) }
+        _env { $0._buttonStyle = _AnyButtonStyle(make: { style.makeBody(configuration: $0) }, contentOnly: true, centers: !_isimGlassLook) }
     }
 }
 /// The built-in styles are primitive styles, as on iOS. Applied with `.buttonStyle(_:)` they draw through the
@@ -714,7 +719,7 @@ struct _LookButton: View {
 public struct PlainButtonStyle: PrimitiveButtonStyle, _BuiltinButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View { _button(configuration) }
-    var _look: _AnyButtonStyle? { _AnyButtonStyle(make: { _dimmedLabel($0) }) }
+    var _look: _AnyButtonStyle? { _AnyButtonStyle(make: { _dimmedLabel($0) }, contentOnly: true, centers: !_isimGlassLook) }
 }
 public struct BorderlessButtonStyle: PrimitiveButtonStyle, _BuiltinButtonStyle {
     public init() {}

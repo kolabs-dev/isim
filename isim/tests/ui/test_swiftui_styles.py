@@ -18,7 +18,7 @@ def test_styles_and_focused_object(launch):
     assert re.search(r"id=isim-nav-subtitle text=4 containers", tree), "navigationSubtitle under the large title"
     f = screen_frames(tree)
     x, y, w, h = f["card-box"]                                               # the custom GroupBoxStyle's purple card
-    app.wait_shot(lambda img: img.getpixel((int(x + w - 10), int(y + h / 2)))[:3] == (175, 82, 222))
+    app.wait_shot(lambda img: img.getpixel((int(x + w - 10), int(y + h / 2)))[:3] == (203, 48, 224))
     sl = tree.split("id=stacked-labeled", 1)[1]                              # the LabeledContentStyle: label above value
     assert sl.index("text=Version") < sl.index("text=2.1")
     assert "id=badge-view text=Badge 3" in tree                              # EquatableView shows its content

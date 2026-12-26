@@ -93,7 +93,7 @@ static NSString *const kOffsetX = @"_isimContentOffsetX", *const kOffsetY = @"_i
     UIEdgeInsets in = self.adjustedContentInset;
     o.x = MAX(-in.left, MIN(o.x, MAX(-in.left, cs.width - b.width + in.right)));
     o.y = MAX(-in.top, MIN(o.y, MAX(-in.top, cs.height - b.height + in.bottom)));
-    self.contentOffset = o;
+    [self _isim_physicsOffset:o];    /* restore the exact position left by deceleration, without rounding it again */
 }
 @end
 static NSArray *model_ids(UIView *v, id ds, NSArray<NSIndexPath *> *paths) {

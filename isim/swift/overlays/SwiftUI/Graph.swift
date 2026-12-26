@@ -26,6 +26,7 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     var evaluations = 0
     var safeArea = UIEdgeInsets.zero
     var keyboardHeight: CGFloat = 0
+    var dismissals: [() -> Void] = []
     var postRender: [() -> Void] = []
     var changeValues: [String: Any] = [:]
     var measuring = false                                         // measure(): resolving without lasting effects
@@ -153,7 +154,10 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     var geometryPasses = 0, geometryPass = false
     var scrollGeometryObserver: NSObjectProtocol?
 
-    init(root: @escaping () -> any View) { self.root = root; installURLObserver(); installActivityObserver(); installAppObservers() }
+    init(root: @escaping () -> any View, observesApplication: Bool = true) {
+        self.root = root
+        if observesApplication { installURLObserver(); installActivityObserver(); installAppObservers() }
+    }
 
     /// Callable from any context (bindings, UIKit callbacks); state changes happen on the main thread.
     nonisolated func invalidate() {
@@ -191,16 +195,21 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         withObservationTracking { resolved = _resolve(root(), ctx) } onChange: { [weak self] in self?.invalidate() }
         let node = resolved!
         // layout: content that does not manage the safe area itself stays inside it
-        let area = node.ignoresSafeArea ? bounds : bounds.inset(by: safeArea)
+        // A root image negotiates its aspect ratio in the safe area before
+        // expanding, just like the same view inside a ZStack.
+        let managesInsets = node.ignoresSafeArea && !((node as? _IgnoreSafeAreaNode)?.child is _AspectNode)
+        let area = managesInsets ? bounds : bounds.inset(by: safeArea)
         _containerSizes = [bounds.inset(by: safeArea).size]          // containerRelativeFrame (CustomLayout.swift)
-        let size = node.sizeThatFits(_Proposal(width: area.width, height: area.height))
-        let origin = CGPoint(x: area.minX + (area.width - min(size.width, area.width)) / 2,
-                             y: node.ignoresSafeArea ? area.minY : area.minY + (area.height - min(size.height, area.height)) / 2)
-        node.place(CGRect(origin: origin, size: node.ignoresSafeArea ? area.size : size))
+        let size = _sizeIn(area.size, node)
+        // (content larger than the safe area is centered on it too)
+        let origin = managesInsets ? CGPoint(x: area.minX + max(0, area.width - size.width) / 2, y: area.minY)
+            : CGPoint(x: area.minX + (area.width - size.width) / 2, y: area.minY + (area.height - size.height) / 2)
+        node.place(CGRect(origin: origin, size: managesInsets ? area.size : size))
         _containerSizes = []
         extendIntoSafeArea(node, offset: .zero, safe: bounds.inset(by: safeArea), bounds: bounds)
         matchTargets(node)
         mirrorRTL(node, rtl: false, width: bounds.width)
+        if _isimGlassLook { snapToPixels(node, exact: .zero, placed: .zero) }
         fresh = []; mountedViews = []; newMatched = [:]; originShift = [:]; oldSizes = [:]
         let oldTransitions = transitions, oldMatchedKeys = matchedKeys
         transitions = [:]; matchedKeys = [:]
@@ -215,8 +224,8 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         for (k, t) in tasks where !usedTasks.contains(k) { t.cancel(); tasks[k] = nil }
         for k in subscriptions.keys where !usedSubscriptions.contains(k) { subscriptions[k] = nil; receiveActions[k] = nil }
         for k in appeared where !usedAppear.contains(k) { appeared.remove(k); disappearActions.removeValue(forKey: k)?() }
-        let work = postRender
-        postRender = []
+        let work = dismissals + postRender
+        dismissals = []; postRender = []
         for w in work { w() }
         verifyGeometry()
         if pending { pending = false; hostView?.setNeedsLayout() }
@@ -253,8 +262,10 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     }
 
     /// .ignoresSafeArea(): a view that reaches a safe-area edge grows to the screen edge (like SwiftUI).
-    func extendIntoSafeArea(_ n: _Node, offset: CGPoint, safe: CGRect, bounds: CGRect) {
+    /// `nav`: the navigation level around the node, until its first scroll view takes over the large title.
+    func extendIntoSafeArea(_ n: _Node, offset: CGPoint, safe: CGRect, bounds: CGRect, nav: _NavLevel? = nil, nested: Bool = false, inScroll: Bool = false) {
         let abs = n.frame.offsetBy(dx: offset.x, dy: offset.y)
+        if !inScroll { _runUnderBars(n, abs, safe: safe, bounds: bounds, nav: nav) }
         if let i = n as? _IgnoreSafeAreaNode {
             var f = abs
             let e = i.edges, eps: CGFloat = 0.5
@@ -264,23 +275,121 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
             if e.contains(.trailing), f.maxX >= safe.maxX - eps, f.maxX < bounds.maxX { f.size.width = bounds.maxX - f.minX }
             if f != abs {
                 n.frame = f.offsetBy(dx: -offset.x, dy: -offset.y)
-                n.children[0].place(CGRect(origin: .zero, size: f.size))
+                i.fill(f.size, extending: true)
             }
+            // nothing in it extends any further, but bars inside still have content under them
+            if _isimGlassLook { for c in n.children { extendIntoSafeArea(c, offset: f.origin, safe: f, bounds: f, nested: true) } }
             return
         }
         // stacks and other containers splice group children with container-relative frames
         let base = n.transparent ? offset : CGPoint(x: abs.minX, y: abs.minY)
-        for c in n.children { extendIntoSafeArea(c, offset: base, safe: safe, bounds: bounds) }
+        func clamp(_ r: CGRect, minX: CGFloat? = nil, maxX: CGFloat? = nil, minY: CGFloat? = nil, maxY: CGFloat? = nil) -> CGRect {
+            let x0 = minX.map { max(r.minX, $0) } ?? r.minX, x1 = maxX.map { min(r.maxX, $0) } ?? r.maxX
+            let y0 = minY.map { max(r.minY, $0) } ?? r.minY, y1 = maxY.map { min(r.maxY, $0) } ?? r.maxY
+            return CGRect(x: x0, y: y0, width: max(0, x1 - x0), height: max(0, y1 - y0))
+        }
+        if let tab = n as? _TabViewNode, case .bar = tab.style {
+            let tabSafe = clamp(safe, minX: abs.minX + tab.sidebarWidth, maxY: abs.maxY - tab.barHeight)
+            let tabBounds = tab.sidebarWidth > 0 ? clamp(bounds, minX: abs.minX + tab.sidebarWidth) : bounds
+            for c in tab.children { extendIntoSafeArea(c, offset: base, safe: tabSafe, bounds: tabBounds, nested: nested) }
+            return
+        }
+        if let nav = n as? _NavStackNode {
+            let bounds = nested ? bounds.intersection(abs) : bounds      // (in a sheet card: its own edges)
+            for (level, content) in zip(nav.levels, nav.nodes) {
+                let topInset = nav.safeTop + (level.barHidden ? 0 : nav.barHeight) + (!content.ignoresSafeArea ? level.titleRoom : 0)
+                let bottomInset = nav.safeBottom + level.bottomRoom(nav.safeBottom)
+                let navSafe = clamp(safe, minY: abs.minY + topInset, maxY: abs.maxY - bottomInset)
+                extendIntoSafeArea(content, offset: base, safe: navSafe, bounds: bounds, nav: level)
+            }
+            return
+        }
+        // Scroll content lies in its own coordinate space. An inner list can be far beyond the window.
+        // Keep walking for explicit ignoresSafeArea and for any navigation bars of its own.
+        let scrolling = inScroll || n is _ListNode || (n as? _ScrollNode)?.axes.contains(.vertical) == true
+        for c in n.children { extendIntoSafeArea(c, offset: base, safe: safe, bounds: bounds, nav: nav, nested: nested, inScroll: scrolling) }
+        // a gesture on a view that ignores the safe area covers all of that view
+        if n is _GestureNode || (n as? _ButtonNode)?.accessibilityButton == false, let c = n.children.first as? _IgnoreSafeAreaNode {
+            n.frame = c.frame.offsetBy(dx: n.frame.minX, dy: n.frame.minY); c.frame.origin = .zero
+        }
+        if let b = (n as? _BackgroundNode)?.background { extendIntoSafeArea(b, offset: base, safe: safe, bounds: bounds, inScroll: inScroll) }
+    }
+
+    private func extraNodes(_ n: _Node) -> [_Node?] {
+        let section = n as? _SectionNode
+        return [section?.header, section?.footer, (n as? _BackgroundNode)?.background,
+                (n as? _AlphaMaskNode)?.mask, (n as? _PaintedTextNode)?.text]
     }
 
     /// Right to left: SwiftUI lays out in the leading-to-trailing direction, so in a right-to-left environment each
     /// container's children are mirrored within it (stacks run right to left, leading alignment and padding are on
     /// the right, offsets mirror); content drawn by a view (text, images, shapes) is not mirrored.
     func mirrorRTL(_ n: _Node, rtl parentRTL: Bool, width: CGFloat) {
-        if parentRTL { n.frame.origin.x = width - n.frame.maxX }
-        let w = n.transparent ? width : n.frame.width
-        for c in n.children { mirrorRTL(c, rtl: n.isRTL, width: w) }
-        if let b = (n as? _BackgroundNode)?.background { mirrorRTL(b, rtl: n.isRTL, width: n.frame.width) }
+        if n.direction == nil { n.direction = parentRTL ? .rightToLeft : .leftToRight }
+        if parentRTL { n.frame.origin.x = width - n.frame.maxX + ((n as? _LabeledControlNode)?.overhang ?? 0) }
+        // the container of a group or section places its views: they mirror in it, as it does
+        let section = n as? _SectionNode, spliced = n.transparent || section?.placed == false
+        let rtl = spliced ? parentRTL : n.isRTL, w = spliced ? width : n.frame.width
+        for c in n.children { mirrorRTL(c, rtl: rtl, width: w) }
+        // what is not among its children
+        for c in extraNodes(n) {
+            if let c { mirrorRTL(c, rtl: rtl, width: w) }
+        }
+        if let list = n as? _ListNode {
+            for r in list.rows { mirrorRTL(r.node, rtl: rtl, width: r.rect.width) }
+            for h in list.headers { mirrorRTL(h.node, rtl: rtl, width: list.banded(list.sections[h.section]) ? h.band.width : w) }
+            for f in list.footers { mirrorRTL(f.0, rtl: rtl, width: w) }
+            if let scopes = list.level?.search?.scopeNode { mirrorRTL(scopes, rtl: rtl, width: w) }
+        }
+        if let nav = n as? _NavStackNode {
+            for c in nav.nodes.dropLast() { mirrorRTL(c, rtl: rtl, width: w) }
+            for (_, item) in nav.top.toolbar { mirrorRTL(item, rtl: rtl, width: item.frame.width) }     // (the bar places them)
+        }
+    }
+
+    /// Like SwiftUI, views are laid out exactly, but shown with every edge on the nearest whole pixel of the screen (halves
+    /// go right and down). Rows and scrolled content start on whole pixels. Whether something is on half a pixel depends on
+    /// the last bits, so this adds and rounds in the order that gives a phone's results: a stack counts on from its own place
+    /// on the screen, view by view (`at`).
+    func snapToPixels(_ n: _Node, exact: CGPoint, placed: CGPoint, at: [ObjectIdentifier: CGPoint] = [:]) {
+        let f = CGRect(origin: at[ObjectIdentifier(n)] ?? CGPoint(x: n.frame.minX + exact.x, y: n.frame.minY + exact.y), size: n.frame.size)
+        let scale = _pixels, pixel = 1 / scale
+        func near(_ v: CGFloat) -> CGFloat { v.isFinite ? ((v + pixel / 2) / pixel).rounded(.down) / scale : v }
+        let x = near(f.minX), y = near(f.minY)
+        if !n.transparent {
+            // text and pictures keep their size: a pixel less would cut a word off
+            let fixed = n is _TextNode || n is _RichTextNode || (n as? _ImageNode)?.resizable == false
+            func whole(_ v: CGFloat) -> Bool { fixed && abs(v * scale - (v * scale).rounded()) < 1e-6 }
+            n.frame = CGRect(x: x - placed.x, y: y - placed.y, width: whole(f.width) ? f.width : near(f.maxX) - x, height: whole(f.height) ? f.height : near(f.maxY) - y)
+        }
+        let own = n is _ListNode || n is _ScrollNode
+        // what is on glass is a layer of its own: it counts from the glass's edges on the screen
+        let glass = (n as? _BackgroundNode)?.background is _GlassNode
+        let from = n.transparent ? exact : own || glass ? .zero : f.origin, to = n.transparent ? placed : own || glass ? .zero : CGPoint(x: x, y: y)
+        var at = n.transparent ? at : [:]
+        if let stack = n as? _StackNode, !n.transparent {
+            var next: CGFloat?
+            for (i, c) in _flatten(stack.children).enumerated() where i < stack.steps.count {
+                var p = CGPoint(x: c.frame.minX + from.x, y: c.frame.minY + from.y)
+                if stack.axis == .vertical { if let v = next, abs(v - p.y) < 1e-6 { p.y = v }; next = (p.y + c.frame.height) + stack.steps[i] }
+                else { if let v = next, abs(v - p.x) < 1e-6 { p.x = v }; next = (p.x + c.frame.width) + stack.steps[i] }
+                // A centered HStack child is placed from the stack's center on screen. Adding the local
+                // offset instead can put a half-pixel edge on the other side of the rounding boundary.
+                // A labelled control places its own fixed-size view within the space assigned by the stack.
+                if stack.axis == .horizontal, stack.alignment.vertical == .center,
+                   !(c is _LabeledControlNode), c.frame.midY == f.height / 2 {
+                    p.y = f.midY - c.frame.height / 2
+                }
+                at[ObjectIdentifier(c)] = p
+            }
+        }
+        for c in n.children { snapToPixels(c, exact: from, placed: to, at: at) }
+        for case let c? in extraNodes(n) { snapToPixels(c, exact: from, placed: to) }
+        if let list = n as? _ListNode {                      // its rows, which are not its children
+            for row in list.rows { snapToPixels(row.node, exact: .zero, placed: .zero) }
+            for footer in list.footers { snapToPixels(footer.0, exact: .zero, placed: .zero) }
+            for h in list.headers where !list.banded(list.sections[h.section]) { snapToPixels(h.node, exact: CGPoint(x: 0, y: 0.01), placed: .zero) }
+        }
     }
 
     /// matchedGeometryEffect(isSource: false): such views take their source's geometry (both laid out in the host's
@@ -412,11 +521,7 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
             matchedKeys[m.viewKey] = m.matchKey
             newMatched[m.matchKey] = parent.convert(node.frame, to: hostView)
         }
-        if node.isRTL != (UIApplication.shared.userInterfaceLayoutDirection == .rightToLeft) {
-            v.semanticContentAttribute = node.isRTL ? .forceRightToLeft : .forceLeftToRight     // UIKit controls inside follow
-        } else if v.semanticContentAttribute == .forceRightToLeft || v.semanticContentAttribute == .forceLeftToRight {
-            v.semanticContentAttribute = .unspecified
-        }
+        v._setDirection(rtl: node.isRTL)                           // UIKit controls inside follow
         if let id = node.accessibilityIdentifier { v.accessibilityIdentifier = id }
         if let label = node.accessibilityLabel { v.accessibilityLabel = label }
         for apply in node.accessibilityApply { apply(v) }          // accessibility modifiers (Accessibility.swift)
@@ -427,7 +532,23 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     }
 }
 
+extension CGRect {
+    /// The frame at the same distance from the other side of a container, when that is laid out right to left.
+    func _mirrored(_ rtl: Bool, in width: CGFloat) -> CGRect { rtl ? CGRect(x: width - maxX, y: minY, width: self.width, height: height) : self }
+}
+extension UIImage {
+    /// Chevrons and the like point the other way right to left.
+    func _directed(_ rtl: Bool) -> UIImage { rtl ? withHorizontallyFlippedOrientation() : self }
+}
 extension UIView {
+    /// The view's own direction, where it differs from the app's.
+    func _setDirection(rtl: Bool) {
+        if rtl != (UIApplication.shared.userInterfaceLayoutDirection == .rightToLeft) {
+            semanticContentAttribute = rtl ? .forceRightToLeft : .forceLeftToRight
+        } else if semanticContentAttribute == .forceRightToLeft || semanticContentAttribute == .forceLeftToRight {
+            semanticContentAttribute = .unspecified
+        }
+    }
     /// The frame the view has without its transform (its center and bounds size).
     var _untransformedFrame: CGRect { CGRect(x: center.x - bounds.width / 2, y: center.y - bounds.height / 2, width: bounds.width, height: bounds.height) }
     /// Moves and sizes the view through its center and bounds, so a transform (a scale transition) stays about it.
@@ -446,7 +567,9 @@ extension UIView {
     var source: (view: any View, path: String)?
     var frame: CGRect = .zero
     /// in a right-to-left environment: its children are mirrored, leading text aligns right
-    var isRTL = false
+    var isRTL: Bool { direction == .rightToLeft }
+    /// nil until resolved; nodes a control makes for itself (a Toggle's switch) take their parent's (Graph.mirrorRTL)
+    var direction: LayoutDirection?
     var accessibilityIdentifier: String?
     var accessibilityLabel: String?
     var accessibilityApply: [(UIView) -> Void] = []
@@ -471,12 +594,15 @@ extension UIView {
     /// ArrangementView sizing preferences (Arrangement.swift)
     var arrangementSizing: _ArrangementSizing?
     var toolbarPriority = 0
+    var isDefaultSearch = false
     var toolbarSpacer: CGFloat?
     /// action when this node is a whole list row (Button, NavigationLink, Link)
     var rowAction: (() -> Void)?
     var rowAccessory: String? { children.count == 1 ? children[0].rowAccessory : nil }
     var transparent: Bool { false }
     var ignoresSafeArea: Bool { children.count == 1 ? children[0].ignoresSafeArea : false }
+    /// Height of the lines that fit, including modifiers. Only text can shrink to fit a smaller proposal.
+    func textHeight(fitting height: CGFloat) -> CGFloat? { children.count == 1 ? children[0].textHeight(fitting: height) : nil }
     /// Spacer-like flexibility along a stack axis
     var isSpacer: Bool { false }
     var layoutPriority: Double { children.count == 1 ? children[0].layoutPriority : 0 }
@@ -550,10 +676,17 @@ final class _GroupNode: _Node {
 
 // MARK: - Stack layout (proposal-based, flexibility-ordered like SwiftUI)
 
-@MainActor func _stackSizes(_ nodes: [_Node], axis: Axis, spacing: CGFloat, _ p: _Proposal) -> [CGSize] {
+/// The size of a node in a room that does not limit it (a frame, an overlay, a background): it may be larger, but
+/// text is cut to the lines that fit, at least one.
+@MainActor func _sizeIn(_ room: CGSize, _ n: _Node) -> CGSize {
+    var s = n.sizeThatFits(_Proposal(width: room.width, height: room.height))
+    if s.height > room.height, let fit = n.textHeight(fitting: room.height) { s.height = min(s.height, fit) }
+    return s
+}
+
+@MainActor func _stackSizes(_ nodes: [_Node], axis: Axis, gaps: [CGFloat], _ p: _Proposal) -> [CGSize] {
     let n = nodes.count
     if n == 0 { return [] }
-    let gaps = spacing * CGFloat(n - 1)
     // spacers take space only along the stack axis
     func spacerSize(_ s: _SpacerNode, _ main: CGFloat?) -> CGSize {
         let m = max(s.minLength, main ?? s.minLength)
@@ -568,22 +701,29 @@ final class _GroupNode: _Node {
     }
     // flexibility = max - min along the axis; least flexible first, higher layout priority first
     func prop(_ v: CGFloat) -> _Proposal { axis == .vertical ? _Proposal(width: p.width, height: v) : _Proposal(width: v, height: p.height) }
-    let flex = nodes.map { $0.isSpacer ? CGFloat.infinity : min($0.sizeThatFits(prop(1e6))[axis], 1e6) - $0.sizeThatFits(prop(0))[axis] }
+    var order = (0..<n).filter { !nodes[$0].isSpacer }
+    let priorities = nodes.map { $0.layoutPriority.isNaN ? 0 : $0.layoutPriority }
+    // A squeezed label can be narrower than its ellipsis. The sibling with
+    // higher priority gets the first offer and may leave only part of a glyph.
+    let minima = nodes.map { $0.isSpacer ? 0 : $0.sizeThatFits(prop(0))[axis] }
+    let flex = (0..<n).map { nodes[$0].isSpacer ? CGFloat.infinity : min(nodes[$0].sizeThatFits(prop(1e6))[axis], 1e6) - minima[$0] }
     // like SwiftUI: spacers reserve their minimum length and take what the other views leave;
     // the other views are offered an equal share of the rest, least flexible first
     let spacerIdx = (0..<n).filter { nodes[$0].isSpacer }
     let spacerMin = spacerIdx.reduce(CGFloat(0)) { $0 + ((nodes[$1] as? _SpacerNode)?.minLength ?? 8) }
-    var order = (0..<n).filter { !nodes[$0].isSpacer }
-    order.sort { (nodes[$0].layoutPriority, -flex[$0]) > (nodes[$1].layoutPriority, -flex[$1]) }
-    var remaining = max(0, total - gaps - spacerMin)
+    order.sort { (priorities[$0], -flex[$0]) > (priorities[$1], -flex[$1]) }
+    var remaining = max(0, total - gaps.reduce(0, +) - spacerMin)
     var sizes = [CGSize](repeating: .zero, count: n)
-    var left = order.count
-    for i in order {
-        let share = remaining / CGFloat(left)
-        let s = measure(nodes[i], prop(share))
+    // Each priority shares what is left after the minimum lengths of the lower ones, so a view of a higher
+    // priority shrinks only once they are at theirs.
+    var reserved = [CGFloat](repeating: 0, count: order.count + 1)         // the minima from each view of `order` on
+    for k in order.indices.reversed() { reserved[k] = reserved[k + 1] + minima[order[k]] }
+    var end = 0
+    for k in order.indices {
+        if k == end { repeat { end += 1 } while end < order.count && priorities[order[end]] == priorities[order[k]] }
+        let i = order[k], s = measure(nodes[i], prop(max(0, remaining - reserved[end]) / CGFloat(end - k)))
         sizes[i] = s
         remaining = max(0, remaining - s[axis])
-        left -= 1
     }
     remaining += spacerMin
     for (k, i) in spacerIdx.enumerated() {
@@ -594,19 +734,29 @@ final class _GroupNode: _Node {
     }
     return sizes
 }
-@MainActor func _stackSize(_ children: [_Node], axis: Axis, spacing: CGFloat, _ p: _Proposal, alignment: Alignment? = nil) -> CGSize {
+/// The gaps after each of a stack's views but the last.
+@MainActor func _stackGaps(_ nodes: [_Node], _ axis: Axis, _ spacing: CGFloat, _ automatic: Bool) -> [CGFloat] {
+    nodes.count < 2 ? [] : (0..<nodes.count - 1).map { automatic ? _stackGap(nodes[$0], nodes[$0 + 1], axis) : spacing }
+}
+@MainActor func _stackSize(_ children: [_Node], axis: Axis, spacing: CGFloat, automatic: Bool = false, _ p: _Proposal, alignment: Alignment? = nil) -> CGSize {
     let nodes = _flatten(children)
-    let sizes = _stackSizes(nodes, axis: axis, spacing: spacing, p)
-    let main = sizes.reduce(0) { $0 + $1[axis] } + spacing * CGFloat(max(0, nodes.count - 1))
+    let gaps = _stackGaps(nodes, axis, spacing, automatic)
+    let sizes = _stackSizes(nodes, axis: axis, gaps: gaps, p)
+    let main = sizes.reduce(0) { $0 + $1[axis] } + gaps.reduce(0, +)
     var cross = sizes.map { $0[axis == .vertical ? .horizontal : .vertical] }.max() ?? 0
     // alignment guides (CustomLayout.swift) can widen the stack across its axis
     if let a = alignment, let g = _guidedAxis(nodes, sizes, horizontal: axis == .vertical, axis == .vertical ? a.horizontal.id : a.vertical.id) { cross = g.extent }
     return axis == .vertical ? CGSize(width: cross, height: main) : CGSize(width: main, height: cross)
 }
 /// Places children inside `rect`; with relative = true frames are relative to rect's origin.
-@MainActor func _stackPlace(_ children: [_Node], axis: Axis, spacing: CGFloat, alignment: Alignment, in rect: CGRect, relative: Bool) {
+/// Returns the space after each view.
+@discardableResult
+@MainActor func _stackPlace(_ children: [_Node], axis: Axis, spacing: CGFloat, automatic: Bool = false, alignment: Alignment, in rect: CGRect, relative: Bool) -> [CGFloat] {
     let nodes = _flatten(children)
-    let sizes = _stackSizes(nodes, axis: axis, spacing: spacing, _Proposal(width: rect.width, height: rect.height))
+    let gaps = _stackGaps(nodes, axis, spacing, automatic)
+    // (a lone text is cut to the stack's room, which _sizeIn may have cut for it)
+    let sizes = nodes.count == 1 && !nodes[0].isSpacer ? [_sizeIn(rect.size, nodes[0])]
+        : _stackSizes(nodes, axis: axis, gaps: gaps, _Proposal(width: rect.width, height: rect.height))
     var pos: CGFloat = 0
     let base = relative ? CGPoint.zero : rect.origin
     let guided = _guidedAxis(nodes, sizes, horizontal: axis == .vertical, axis == .vertical ? alignment.horizontal.id : alignment.vertical.id)
@@ -626,24 +776,26 @@ final class _GroupNode: _Node {
             f = CGRect(x: base.x + pos, y: base.y + y, width: s.width, height: s.height)
         }
         node.place(f)
-        pos += s[axis] + spacing
+        pos += s[axis] + (i < gaps.count ? gaps[i] : 0)
     }
+    return nodes.indices.map { $0 < gaps.count ? gaps[$0] : 0 }
 }
 
 final class _StackNode: _Node {
-    let axis: Axis, spacing: CGFloat, alignment: Alignment
+    let axis: Axis, spacing: CGFloat, automatic: Bool, alignment: Alignment
+    var steps: [CGFloat] = []                       // the space after each view, as placed (snapToPixels)
     var pinned: PinnedScrollableViews = []          // LazyVStack / LazyHStack (Lazy+Pinned.swift)
     var lazy = false
     init(path: String, axis: Axis, spacing: CGFloat?, alignment: Alignment, children: [_Node]) {
         self.axis = axis; self.alignment = alignment
-        self.spacing = spacing ?? 8
+        self.spacing = spacing ?? 8; automatic = spacing == nil
         super.init(path: path, children: children)
         rowAction = nil
     }
-    override func sizeThatFits(_ p: _Proposal) -> CGSize { _stackSize(children, axis: axis, spacing: spacing, p, alignment: alignment) }
+    override func sizeThatFits(_ p: _Proposal) -> CGSize { _stackSize(children, axis: axis, spacing: spacing, automatic: automatic, p, alignment: alignment) }
     override func place(_ rect: CGRect) {
         frame = rect
-        _stackPlace(children, axis: axis, spacing: spacing, alignment: alignment, in: rect, relative: true)
+        steps = _stackPlace(children, axis: axis, spacing: spacing, automatic: automatic, alignment: alignment, in: rect, relative: true)
     }
     override func mountChildren(_ g: _Graph, in view: UIView) {
         for (i, c) in _flatten(children).enumerated() { g.mount(c, in: view, order: i) }
@@ -667,7 +819,7 @@ final class _ZStackNode: _Node {
     override func place(_ rect: CGRect) {
         frame = rect
         let nodes = _flatten(children)
-        let sizes = nodes.map { cs in let s = cs.sizeThatFits(_Proposal(width: rect.width, height: rect.height)); return CGSize(width: min(s.width, rect.width), height: min(s.height, rect.height)) }
+        let sizes = nodes.map { _sizeIn(rect.size, $0) }
         let hg = _guidedAxis(nodes, sizes, horizontal: true, alignment.horizontal.id), vg = _guidedAxis(nodes, sizes, horizontal: false, alignment.vertical.id)
         for (i, c) in nodes.enumerated() {
             var f = _align(sizes[i], in: CGRect(origin: .zero, size: rect.size), alignment)
@@ -683,10 +835,11 @@ final class _ZStackNode: _Node {
     }
 }
 
+/// A single view on a text baseline goes to the top (first) or the bottom (last); _guidedAxis lines up several.
 func _align(_ s: CGSize, in r: CGRect, _ a: Alignment) -> CGRect {
     var x: CGFloat = r.minX + (r.width - s.width) / 2, y: CGFloat = r.minY + (r.height - s.height) / 2
     if a.horizontal == .leading { x = r.minX } else if a.horizontal == .trailing { x = r.maxX - s.width }
-    if a.vertical == .top { y = r.minY } else if a.vertical == .bottom { y = r.maxY - s.height }
+    if a.vertical == .top || a.vertical == .firstTextBaseline { y = r.minY } else if a.vertical == .bottom || a.vertical == .lastTextBaseline { y = r.maxY - s.height }
     return CGRect(x: x, y: y, width: s.width, height: s.height)
 }
 
@@ -712,6 +865,7 @@ class _WrapperNode: _Node {
 final class _PaddingNode: _WrapperNode {
     let insets: EdgeInsets
     init(path: String, insets: EdgeInsets, child: _Node) { self.insets = insets; super.init(path: path, child: child) }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? { child.textHeight(fitting: height - insets.top - insets.bottom).map { $0 + insets.top + insets.bottom } }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         let s = child.sizeThatFits(p.inset(insets))
         return CGSize(width: s.width + insets.leading + insets.trailing, height: s.height + insets.top + insets.bottom)
@@ -725,20 +879,36 @@ final class _PaddingNode: _WrapperNode {
 final class _FrameNode: _WrapperNode {
     var width: CGFloat?, height: CGFloat?
     var minWidth: CGFloat?, maxWidth: CGFloat?, minHeight: CGFloat?, maxHeight: CGFloat?
+    var idealWidth: CGFloat?, idealHeight: CGFloat?
     var alignment: Alignment = .center
+    override func textHeight(fitting height: CGFloat) -> CGFloat? {
+        guard self.height == nil else { return nil }
+        // A flexible frame fills its proposal even when its text only uses part of the last line.
+        let room = min(height, maxHeight ?? .infinity)
+        return child.textHeight(fitting: room).map { max($0, minHeight ?? 0, maxHeight == nil ? 0 : room) }
+    }
+    var symbolColumn = false                        // a list label's icon column: a symbol beside a line of text
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
+        let p0 = p
+        var p = p
+        if p.width == nil { p.width = idealWidth }
+        if p.height == nil { p.height = idealHeight }
         var proposal = p
         if let w = width { proposal.width = w } else if let pw = p.width { proposal.width = min(max(pw, minWidth ?? 0), maxWidth ?? .infinity) }
         if let h = height { proposal.height = h } else if let ph = p.height { proposal.height = min(max(ph, minHeight ?? 0), maxHeight ?? .infinity) }
         let cs = child.sizeThatFits(proposal)
         var w = width ?? cs.width, h = height ?? cs.height
         if width == nil {
-            if let mx = maxWidth, mx == .infinity, let pw = p.width { w = max(cs.width, pw) }
+            if let mn = minWidth, let mx = maxWidth, let pw = p.width { w = max(mn, min(pw, mx)) }      // both: whatever the content
+            else if minWidth == nil, maxWidth == nil, let i = idealWidth, p0.width == nil { w = i }
+            else if let mx = maxWidth, mx == .infinity, let pw = p.width { w = max(cs.width, pw) }
             else if let mx = maxWidth { w = min(max(cs.width, p.width.map { min($0, mx) } ?? cs.width), mx) }
             if let mn = minWidth { w = max(w, mn) }
         }
         if height == nil {
-            if let mx = maxHeight, mx == .infinity, let ph = p.height { h = max(cs.height, ph) }
+            if let mn = minHeight, let mx = maxHeight, let ph = p.height { h = max(mn, min(ph, mx)) }
+            else if minHeight == nil, maxHeight == nil, let i = idealHeight, p0.height == nil { h = i }
+            else if let mx = maxHeight, mx == .infinity, let ph = p.height { h = max(cs.height, ph) }
             else if let mx = maxHeight { h = min(max(cs.height, p.height.map { min($0, mx) } ?? cs.height), mx) }
             if let mn = minHeight { h = max(h, mn) }
         }
@@ -746,14 +916,19 @@ final class _FrameNode: _WrapperNode {
     }
     override func place(_ rect: CGRect) {
         frame = rect
-        let cs = child.sizeThatFits(_Proposal(width: rect.width, height: rect.height))
-        child.place(_align(CGSize(width: min(cs.width, rect.width), height: min(cs.height, rect.height)), in: CGRect(origin: .zero, size: rect.size), alignment))
+        // A frame constrains itself, not its contents: they keep their size and overflow it, aligned.
+        // A list symbol column is an internal line box, not a user frame.
+        var size = _sizeIn(rect.size, child)
+        if symbolColumn { size = CGSize(width: min(size.width, rect.width), height: min(size.height, rect.height)) }
+        child.place(_align(size, in: CGRect(origin: .zero, size: rect.size), alignment))
     }
 }
 
 final class _BackgroundNode: _WrapperNode {
     let color: Color?, cornerRadius: CGFloat
     let background: _Node?
+    /// of a background made of views, which keep their own size; nil: a style, which fills the view
+    var alignment: Alignment?
     init(path: String, color: Color?, cornerRadius: CGFloat, background: _Node?, child: _Node) {
         self.color = color; self.cornerRadius = cornerRadius; self.background = background
         super.init(path: path, child: child)
@@ -761,7 +936,9 @@ final class _BackgroundNode: _WrapperNode {
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
     override func place(_ rect: CGRect) {
         frame = rect
-        background?.place(CGRect(origin: .zero, size: rect.size))
+        if let b = background, let a = alignment {
+            b.place(_align(_sizeIn(rect.size, b), in: CGRect(origin: .zero, size: rect.size), a))
+        } else { background?.place(CGRect(origin: .zero, size: rect.size)) }
         child.place(CGRect(origin: .zero, size: rect.size))
     }
     override func mountView(_ g: _Graph) -> UIView {
@@ -792,24 +969,31 @@ final class _ViewPropsNode: _WrapperNode {
     }
 }
 
+/// Takes no touches where it is clear (_takesTouch).
+final class _SUIColorView: UIView {}
 /// Fills the proposed space with a color.
 final class _ColorNode: _Node {
     let color: Color
     init(path: String, color: Color) { self.color = color; super.init(path: path, children: []) }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: p.width ?? 10, height: p.height ?? 10) }
     override func mountView(_ g: _Graph) -> UIView {
-        let v = g.view(viewKey) { UIView() }
+        let v = g.view(viewKey) { _SUIColorView() }
         v.backgroundColor = color.uiColor
         v.isUserInteractionEnabled = false
         return v
     }
 }
 
+@MainActor private let _dividerColor = UIColor { t in
+    t.userInterfaceStyle == .dark ? UIColor(red: 84 / 255, green: 84 / 255, blue: 88 / 255, alpha: 0.6)
+        : UIColor(red: 60 / 255, green: 60 / 255, blue: 67 / 255, alpha: 0.29)
+}
 final class _DividerNode: _Node {
     override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: p.width ?? 10, height: 1 / max(1, UIScreen.main.scale)) }
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { UIView() }
-        v.backgroundColor = .separator
+        // iOS 26 made UIKit's separator colour lighter, but not SwiftUI's dividers
+        v.backgroundColor = _isimGlassLook ? _dividerColor : .separator
         return v
     }
 }

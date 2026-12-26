@@ -355,7 +355,7 @@ NSNotificationName const PDFThumbnailViewDocumentEditedNotification = @"PDFThumb
             if (!CGRectEqualToRect(v.frame, f)) { v.frame = f; [v setNeedsDisplay]; }
             BOOL shadow = _pageShadowsEnabled && _displaysPageBreaks;
             v.layer.shadowOpacity = shadow ? 0.25 : 0;
-            v.layer.shadowRadius = shadow ? 3 : 0;
+            v.layer.shadowRadius = shadow ? 1.5 : 0;
             v.layer.shadowOffset = CGSizeMake(0, shadow ? 1 : 0);
             [views addObject:v];
         }

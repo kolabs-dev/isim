@@ -311,6 +311,7 @@ struct AppShortcutsView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 16).frame(minHeight: 52)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("\(prefix)-\(item.0.split(separator: ".").last.map(String.init) ?? item.0)")

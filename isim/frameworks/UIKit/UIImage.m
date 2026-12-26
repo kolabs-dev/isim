@@ -136,6 +136,7 @@ enum { SYM_MODE_UNSPECIFIED, SYM_MODE_MONOCHROME, SYM_MODE_HIERARCHICAL, SYM_MOD
     UIImageRenderingMode _mode;
     BOOL _symbol;
     double _unitW, _unitH;              /* symbols: size per 1pt */
+    double _baseline;                   /* symbols: above the bottom, if iOS's is known */
     UIImageSymbolConfiguration *_config;
     UIColor *_tint;
     NSString *_name;
@@ -176,7 +177,7 @@ enum { SYM_MODE_UNSPECIFIED, SYM_MODE_MONOCHROME, SYM_MODE_HIERARCHICAL, SYM_MOD
 - (UIImage *)_copy {
     UIImage *i = [UIImage new];
     i->_data = _data; i->_size = _size; i->_scale = _scale; i->_mode = _mode; i->_symbol = _symbol;
-    i->_unitW = _unitW; i->_unitH = _unitH; i->_config = _config; i->_tint = _tint; i->_name = _name; i->_crop = _crop;
+    i->_unitW = _unitW; i->_unitH = _unitH; i->_baseline = _baseline; i->_config = _config; i->_tint = _tint; i->_name = _name; i->_crop = _crop;
     i->_flipsRTL = _flipsRTL;
     i->_orient = _orient; i->_caps = _caps; i->_rmode = _rmode; i->_resizable = _resizable; i->_frames = _frames; i->_duration = _duration;
     i->_asset = _asset;
@@ -364,19 +365,48 @@ static CGFloat scale_from_name(NSString *path) {
     i->_symbol = YES; i->_unitW = w; i->_unitH = h; i->_scale = isim_ui_device()->scale; i->_name = name;
     i->_mode = UIImageRenderingModeAlwaysTemplate;
     i->_config = [config isKindOfClass:[UIImageSymbolConfiguration class]] ? (UIImageSymbolConfiguration *)config : nil;
+    // Forward and backward follow the view's reading direction. Left and right are absolute.
+    i->_flipsRTL = [name isEqualToString:@"chevron.forward"] || [name isEqualToString:@"chevron.backward"] ||
+                   [name isEqualToString:@"arrow.forward"] || [name isEqualToString:@"arrow.backward"];
     [i _isim_updateSymbolSize];
     return i;
 }
 - (void)_isim_updateSymbolSize {
     CGFloat pt = _config._isim_pointSize > 0 ? _config._isim_pointSize : 17;
     CGFloat k = _config._isim_scale == UIImageSymbolScaleSmall ? 0.8 : _config._isim_scale == UIImageSymbolScaleLarge ? 1.3 : 1;
-    _size = CGSizeMake(round(_unitW * pt * k), round(_unitH * pt * k));
+    double known[3];
+    _baseline = 0;
+    if (!isim_ui_glass()) {
+        if (isim_image_symbol_size(_data.handle, pt * k, 0, 0, known))
+            _size = CGSizeMake(round(known[0]), round(known[1]));
+        else
+            _size = CGSizeMake(round(_unitW * pt * k), round(_unitH * pt * k));
+        return;
+    }
+    CGFloat dp = _scale ?: 1;
+    if (isim_image_symbol_size(_data.handle, pt, (int)_config._isim_weight, k < 1 ? 1 : k > 1 ? 3 : 2, known)) {
+        _size = CGSizeMake(round(known[0] * dp) / dp, round(known[1] * dp) / dp); _baseline = round(known[2] * dp) / dp;
+        return;
+    }
+    /* iOS 26: heavier symbols are a little larger; whole pixels, with a hair of room around the drawing */
+    static const CGFloat grow[] = { 1, .98, .985, .99, 1, 1.012, 1.025, 1.04, 1.055, 1.07 };
+    NSInteger weight = _config._isim_weight;
+    if (weight > 0 && weight <= 9) k *= grow[weight];
+    CGFloat px = _scale ?: 1;
+    _size = CGSizeMake(round((_unitW * pt * k + .5) * px) / px, round((_unitH * pt * k + 2 / 3.) * px) / px);
 }
 
 - (CGFloat)scale { return _scale ?: 1; }
 - (CGSize)size { return _size; }
 - (UIImageRenderingMode)renderingMode { return _mode; }
 - (BOOL)isSymbolImage { return _symbol; }
+- (CGFloat)_isim_symbolBaseline { return _symbol ? _baseline : 0; }
+/* how far the middle of the image's alignment rect is below its top: a symbol's is a line of text around its baseline (iOS 26) */
+- (CGFloat)_isim_middle {
+    if (!_symbol || !_baseline || !isim_ui_glass()) return self.size.height / 2;     /* (not known for every symbol) */
+    CGFloat px = isim_ui_device()->scale; UIFont *line = [UIFont systemFontOfSize:_config._isim_pointSize ?: 17];
+    return self.size.height - _baseline - round(line.ascender * px) / px + ceil(line.lineHeight * px - .01) / px / 2;
+}
 - (UIImageSymbolConfiguration *)symbolConfiguration { return _config; }
 - (BOOL)_isim_isTemplate { return _mode == UIImageRenderingModeAlwaysTemplate; }
 - (NSString *)_isim_symbolName { return _symbol ? _name : nil; }
@@ -471,12 +501,17 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
         return;
     }
     if (_symbol) {
+        int style = (int)_config._isim_weight;
+        if (isim_ui_glass()) {
+            CGFloat pt = _config._isim_pointSize > 0 ? _config._isim_pointSize : 17;
+            style |= (MAX(0, (int)_config._isim_scale) & 3) << 8 | (int)lround(MIN(pt, 4096) * 32) << 10;
+        }
         NSArray<UIColor *> *layers = [self _isim_layerColors:c ?: tint ?: UIColor.labelColor];
         if (layers) {                                   /* hierarchical, palette, multicolor: a colour per layer */
             double two[8];
             isim_ui_rgba(layers[0], two); isim_ui_rgba(layers.count > 1 ? layers[1] : layers[0], two + 4);
-            isim_image_draw_symbol_layered(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, two, alpha, (int)_config._isim_weight);
-        } else isim_image_draw_symbol(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, t, alpha, (int)_config._isim_weight);
+            isim_image_draw_symbol_layered(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, two, alpha, style);
+        } else isim_image_draw_symbol(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, t, alpha, style);
     }
     else isim_image_draw(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, t, alpha);
 }
@@ -514,6 +549,9 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
 @end
 
 /* ---------------- UIImageView ---------------- */
+@protocol IsimSwiftUIImage
+- (CGFloat)_isimRoomBelow;
+@end
 @implementation UIImageView { CADisplayLink *_animLink; double _animStart; NSInteger _isimPrefRange; }
 @dynamic adjustsImageSizeForAccessibilityContentSizeCategory;      /* UIAccessibilityExtras.m */
 /* stored + 2 so that 0 (a new view) reads as unspecified */
@@ -603,6 +641,11 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
         if (m == UIViewContentModeBottom || m == UIViewContentModeBottomLeft || m == UIViewContentModeBottomRight) y = b.size.height - s.height;
         if (m == UIViewContentModeLeft || m == UIViewContentModeTopLeft || m == UIViewContentModeBottomLeft) x = 0;
         if (m == UIViewContentModeRight || m == UIViewContentModeTopRight || m == UIViewContentModeBottomRight) x = b.size.width - s.width;
+        BOOL swiftUI = [self respondsToSelector:@selector(_isimRoomBelow)];
+        if (swiftUI) y -= [(id<IsimSwiftUIImage>)self _isimRoomBelow] / 2;
+        if (swiftUI || img.symbolImage) {                               /* on whole pixels of the view, halves right and down */
+            CGFloat u = isim_ui_device()->scale; x = floor(x * u + .5 + 1e-4) / u; y = floor(y * u + .5 + 1e-4) / u;
+        }
         r = CGRectMake(x, y, s.width, s.height);
     } }
     /* symbols keep their aspect even with scaleToFill (as on iOS) */

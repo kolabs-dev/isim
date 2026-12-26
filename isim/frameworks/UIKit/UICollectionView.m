@@ -72,7 +72,7 @@ static CGFloat list_content(UIView *content, UIListContentConfiguration *cfg, NS
     if (apply) {
         CGFloat H = content.bounds.size.height, y = (H - (h + m.top + m.bottom)) / 2 + m.top;
         UILabel *tl = views[@"t"]; if (!tl) { tl = [UILabel new]; views[@"t"] = tl; [content addSubview:tl]; }
-        isim_ui_list_label(tl, atext, text, cfg.textProperties); tl.numberOfLines = cfg.textProperties.numberOfLines; tl.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment);
+        tl.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment); tl.numberOfLines = cfg.textProperties.numberOfLines; isim_ui_list_label(tl, atext, text, cfg.textProperties);
         tl.frame = CGRectMake(x, side ? y + (h - ts.height) / 2 : y, ts.width, ts.height); tl.hidden = !text.length;
         UILabel *dl = views[@"d"]; if (!dl && detail.length) { dl = [UILabel new]; views[@"d"] = dl; [content addSubview:dl]; }
         isim_ui_list_label(dl, adetail, detail, cfg.secondaryTextProperties); dl.numberOfLines = side ? 1 : 0;
@@ -551,7 +551,12 @@ static BOOL acc_leading(UICellAccessory *a) {
         else if ([a isKindOfClass:[UICellAccessoryOutlineDisclosure class]]) { sym = [self _isim_outlineState] == 2 ? @"chevron.down" : @"chevron.right"; h = 13; def = self.tintColor ?: UIColor.systemBlueColor; }
         if (sym) {
             UIImage *im = [UIImage systemImageNamed:sym]; CGSize i = im.size; double k = h / fmax(1, i.height);
-            [im _isim_drawInRect:CGRectMake(right - 12 - i.width * k + 4, (s.height - h) / 2, i.width * k, h) tint:tint ?: def alpha:1];
+            if (isim_ui_glass() && [sym hasPrefix:@"chevron."]) {               /* the symbol's own size */
+                im = [UIImage systemImageNamed:sym withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold scale:UIImageSymbolScaleSmall]];
+                i = im.size; h = i.height; k = 1;
+            }
+            CGFloat u = isim_ui_device()->scale, y = (s.height - h) / 2;
+            [im _isim_drawInRect:CGRectMake(right - 12 - i.width * k + 4, isim_ui_glass() ? ceil(y * u - .51) / u : y, i.width * k, h) tint:tint ?: def alpha:1];
         } else if ([a isKindOfClass:[UICellAccessoryPopUpMenu class]]) {
             NSString *t = popup_title((UICellAccessoryPopUpMenu *)a); UIFont *f = [UIFont systemFontOfSize:17]; CGSize ts = isim_ui_measure(t, f, 300, 1);
             UIImage *ch = [UIImage systemImageNamed:@"chevron.up.chevron.down"]; CGSize ci = ch.size; double k = 14 / fmax(1, ci.height);

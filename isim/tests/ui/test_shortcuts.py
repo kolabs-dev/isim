@@ -211,6 +211,7 @@ def test_app_intents_discovery(launch):
     opens = len(re.findall(r"SpringBoard: Coffee Club opens", dev.log))
     dev.wait_tap_id("action-DirectionsIntent")                           # OpenURLIntent(urlRepresentable:): the app's URL
     siri(dev, r"id=siri-option-1 text=Harbor")
+    dismissals = dev.log.count("isim shell: Siri hidden")
     dev.tap_id("siri-option-1")
     dev.wait_log(r"HelloSiri: directions to Harbor")
     dev.wait_log(r"HelloSiri: opened coffeeclub://cafe/Harbor")
@@ -218,9 +219,9 @@ def test_app_intents_discovery(launch):
 
     # an indexed entity in Spotlight runs the app's OpenIntent for it
     dev.wait_view(r"id=cafe text=Cafe:")
-    # Siri's card closes after the URL opened and brings the app forward once more: press Home after that
-    dev.wait_until(lambda: dev.log.rfind("isim shell: Siri hidden") > dev.log.rfind("HelloSiri: opened coffeeclub://cafe/Harbor"),
-                   what="the Siri card closes after the app opened the URL")
+    # The shell and the app log independently. Wait for this card to close
+    # and the URL to open before pressing Home, in either order.
+    dev.wait_log(r"isim shell: Siri hidden", count=dismissals + 1)
     dev.wait_still()
     dev.send("home")
     dev.wait_view(r"id=home-dock")                                       # Spotlight opens from the home screen

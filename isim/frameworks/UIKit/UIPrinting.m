@@ -543,7 +543,7 @@ static NSInteger draw_item(id item, CGRect paper, CGRect printable, BOOL draw) {
     [stack addArrangedSubview:count];
     UIImageView *preview = [UIImageView new];
     preview.contentMode = UIViewContentModeScaleAspectFit; preview.tag = 77; preview.accessibilityIdentifier = @"print-preview";
-    preview.layer.shadowOpacity = 0.2; preview.layer.shadowRadius = 6;
+    preview.layer.shadowOpacity = 0.2; preview.layer.shadowRadius = 3;
     [stack addArrangedSubview:preview];
     [NSLayoutConstraint activateConstraints:@[
         [stack.topAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.topAnchor constant:16],

@@ -67,6 +67,34 @@ NSComparisonResult UIContentSizeCategoryCompareToCategory(UIContentSizeCategory 
     NSInteger x = category_index(a), y = category_index(b); return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame;
 }
 
+/* Size and leading of each text style per category, in points (Human Interface Guidelines, Typography, iOS Dynamic
+   Type sizes; the headline's 51 at 47 pt and caption 1's 27 at 22 pt as measured on an iPhone with iOS 27.3.1). Only the
+   leading's excess over the font's line height, which is negative at large sizes, is added, between lines. */
+static const unsigned char style_metrics[11][12][2] = {
+    { {31,38}, {32,39}, {33,40}, {34,41}, {36,43}, {38,46}, {40,48}, {44,52}, {48,57}, {52,61}, {56,66}, {60,70} },   /* large title */
+    { {25,31}, {26,32}, {27,33}, {28,34}, {30,37}, {32,39}, {34,41}, {38,46}, {43,51}, {48,57}, {53,62}, {58,68} },   /* title 1 */
+    { {19,24}, {20,25}, {21,26}, {22,28}, {24,30}, {26,32}, {28,34}, {34,41}, {39,47}, {44,52}, {50,59}, {56,66} },   /* title 2 */
+    { {17,22}, {18,23}, {19,24}, {20,25}, {22,28}, {24,30}, {26,32}, {31,38}, {37,44}, {43,51}, {49,58}, {55,65} },   /* title 3 */
+    { {14,19}, {15,20}, {16,21}, {17,22}, {19,24}, {21,26}, {23,29}, {28,34}, {33,40}, {40,48}, {47,51}, {53,62} },   /* headline */
+    { {14,19}, {15,20}, {16,21}, {17,22}, {19,24}, {21,26}, {23,29}, {28,34}, {33,40}, {40,48}, {47,56}, {53,62} },   /* body */
+    { {13,18}, {14,19}, {15,20}, {16,21}, {18,23}, {20,25}, {22,28}, {26,32}, {32,39}, {38,46}, {44,52}, {51,60} },   /* callout */
+    { {12,16}, {13,18}, {14,19}, {15,20}, {17,22}, {19,24}, {21,28}, {25,31}, {30,37}, {36,43}, {42,50}, {49,58} },   /* subhead */
+    { {12,16}, {12,16}, {12,16}, {13,18}, {15,20}, {17,22}, {19,24}, {23,29}, {27,33}, {33,40}, {38,46}, {44,52} },   /* footnote */
+    { {11,13}, {11,13}, {11,13}, {12,16}, {14,19}, {16,21}, {18,23}, {22,27}, {26,32}, {32,39}, {37,44}, {43,51} },   /* caption 1 */
+    { {11,13}, {11,13}, {11,13}, {11,13}, {13,18}, {15,20}, {17,22}, {20,25}, {24,30}, {29,35}, {34,41}, {40,48} },   /* caption 2 */
+};
+static const unsigned char *metrics_for_style(NSString *style, NSInteger category) {
+    static NSArray *styles;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        styles = @[UIFontTextStyleLargeTitle, UIFontTextStyleTitle1, UIFontTextStyleTitle2, UIFontTextStyleTitle3, UIFontTextStyleHeadline,
+                   UIFontTextStyleBody, UIFontTextStyleCallout, UIFontTextStyleSubheadline, UIFontTextStyleFootnote,
+                   UIFontTextStyleCaption1, UIFontTextStyleCaption2];
+    });
+    NSUInteger i = style ? [styles indexOfObject:style] : NSNotFound;
+    return i == NSNotFound ? NULL : style_metrics[i][category];
+}
+
 extern NSDictionary *isim_global_preferences(void);
 static BOOL env_flag(const char *name) { const char *v = getenv(name); return v && *v && strcmp(v, "0"); }
 static BOOL pref(NSString *key, const char *env) { return [isim_global_preferences()[key] boolValue] || (env && env_flag(env)); }
@@ -79,6 +107,22 @@ static NSString *settings_category(void) {
 }
 NSString *isim_ui_content_size_category(void) { return settings_category(); }
 CGFloat isim_ui_content_size_multiplier(void) { return body_sizes[category_index(settings_category())] / 17.0; }
+/* a text style's font size, in a category (nil: the current one); the extra large titles scale with the body text (adapted) */
+CGFloat isim_ui_text_style_size(NSString *style, NSString *category) {
+    NSInteger c = category_index(category ?: settings_category());
+    const unsigned char *m = metrics_for_style(style, c);
+    CGFloat large = [style isEqualToString:UIFontTextStyleExtraLargeTitle] ? 48 : [style isEqualToString:UIFontTextStyleExtraLargeTitle2] ? 40 : 17;
+    return m ? m[0] : round(large * body_sizes[c] / 17.0);
+}
+/* the space between lines that a text style's published leading adds to its font's line height; 0 for a size of its own */
+CGFloat isim_ui_text_style_leading(NSString *style, CGFloat size, CGFloat line_height) {
+    if (!isim_ui_glass()) return 0;
+    for (NSInteger c = 0; style && c < 12; c++) {
+        const unsigned char *m = metrics_for_style(style, c);
+        if (m && m[0] == size) return m[1] - line_height;
+    }
+    return 0;
+}
 /* readableContentGuide's maximum width per category: iOS's widths for the standard categories; the accessibility
    categories scale the Large width with the body text size (adapted) */
 CGFloat isim_ui_readable_width(NSString *category) {
@@ -125,7 +169,7 @@ NSString *isim_ui_font_text_style(UIFont *f) { return font_style(f); }
     UIFont *f = [self preferredFontForTextStyle:style];
     NSString *c = t ? t.preferredContentSizeCategory : nil;
     if (!c || [c isEqualToString:UIContentSizeCategoryUnspecified] || [c isEqualToString:settings_category()]) return f;
-    UIFont *g = [f fontWithSize:round(f.pointSize / isim_ui_content_size_multiplier() * body_sizes[category_index(c)] / 17.0)];
+    UIFont *g = [f fontWithSize:isim_ui_text_style_size(style, c)];
     isim_ui_font_set_text_style(g, style);
     return g;
 }
@@ -140,7 +184,10 @@ static char k_adjusts;
 + (UIFontMetrics *)defaultMetrics { return [[self alloc] initForTextStyle:UIFontTextStyleBody]; }
 + (instancetype)metricsForTextStyle:(UIFontTextStyle)s { return [[self alloc] initForTextStyle:s]; }
 - (instancetype)initForTextStyle:(UIFontTextStyle)s { if ((self = [super init])) _style = [s copy] ?: UIFontTextStyleBody; return self; }
-- (CGFloat)_factorFor:(NSString *)c { if ([c isEqualToString:UIContentSizeCategoryUnspecified]) c = nil; return body_sizes[category_index(c ?: settings_category())] / 17.0; }
+- (CGFloat)_factorFor:(NSString *)c {
+    if ([c isEqualToString:UIContentSizeCategoryUnspecified]) c = nil;
+    return isim_ui_text_style_size(_style, c) / isim_ui_text_style_size(_style, UIContentSizeCategoryLarge);
+}
 - (UIFont *)scaledFontForFont:(UIFont *)f { return [self scaledFontForFont:f maximumPointSize:0]; }
 - (UIFont *)scaledFontForFont:(UIFont *)f maximumPointSize:(CGFloat)max {
     CGFloat s = round(f.pointSize * [self _factorFor:nil]);
@@ -167,7 +214,8 @@ static UIFont *refreshed_font(UIFont *f) {
 }
 static void adjust_fonts(UIView *v) {
     BOOL adjusts = [v respondsToSelector:@selector(adjustsFontForContentSizeCategory)] && [(id)v adjustsFontForContentSizeCategory];
-    if (adjusts && [v respondsToSelector:@selector(font)]) {
+    if (adjusts && [v isKindOfClass:[UILabel class]]) [(UILabel *)v _isim_mapFonts:^(UIFont *f) { return refreshed_font(f); }];
+    else if (adjusts && [v respondsToSelector:@selector(font)]) {
         UIFont *g = refreshed_font([(id)v font]);
         if (g) { [(id)v setFont:g]; [v invalidateIntrinsicContentSize]; [v setNeedsLayout]; }
     }
@@ -281,7 +329,7 @@ static NSString *default_value(id e) {
     if ([e isKindOfClass:[UISlider class]]) { UISlider *s = e; double f = s.maximumValue > s.minimumValue ? (s.value - s.minimumValue) / (s.maximumValue - s.minimumValue) : 0; return [NSString stringWithFormat:@"%.0f%%", f * 100]; }
     if ([e isKindOfClass:[UITextField class]]) return ((UITextField *)e).text;
     if ([e isKindOfClass:[UITextView class]]) return ((UITextView *)e).text;
-    if ([e isKindOfClass:[UISegmentedControl class]]) { UISegmentedControl *s = e; return s.selectedSegmentIndex >= 0 ? [s titleForSegmentAtIndex:(NSUInteger)s.selectedSegmentIndex] : nil; }
+    if ([e isKindOfClass:[UISegmentedControl class]]) { UISegmentedControl *s = e; return s.selectedSegmentIndex >= 0 && !s.momentary ? [s titleForSegmentAtIndex:(NSUInteger)s.selectedSegmentIndex] : nil; }
     return nil;
 }
 static UIAccessibilityTraits effective_traits(id e) {

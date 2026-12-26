@@ -10,6 +10,7 @@
 #include <stdlib.h>
 
 cairo_t *isim_host_cairo(void);
+void isim_host_wide_gradient(cairo_pattern_t *shown, cairo_pattern_t *beyond, int whole);
 
 /* stroke style of the current graphics state: cap 0 butt, 1 round, 2 square; join 0 miter, 1 round, 2 bevel
    (Core Graphics' enum values); dash lengths in points (ndash 0 = solid) */
@@ -106,6 +107,37 @@ static cairo_pattern_t *make_conic(cairo_t *cr, const double *geom, int n, const
     return mesh;
 }
 
+static cairo_pattern_t *make_gradient(cairo_t *cr, int kind, const double *geom, int n, const double *locs, const double *rgba, int extend, const cairo_matrix_t *toUser) {
+    cairo_pattern_t *p;
+    if (kind == 2) p = make_conic(cr, geom, n, locs, rgba, extend, toUser);
+    else {
+        p = kind == 1 ? cairo_pattern_create_radial(geom[0], geom[1], fmax(0, geom[2]), geom[3], geom[4], fmax(0, geom[5]))
+                      : cairo_pattern_create_linear(geom[0], geom[1], geom[2], geom[3]);
+        for (int i = 0; i < n; i++)
+            cairo_pattern_add_color_stop_rgba(p, fmin(1, fmax(0, locs[i])), rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2], rgba[4 * i + 3]);
+        cairo_pattern_set_extend(p, extend == 1 ? CAIRO_EXTEND_PAD : extend == 2 ? CAIRO_EXTEND_REPEAT : extend == 3 ? CAIRO_EXTEND_REFLECT : CAIRO_EXTEND_NONE);
+    }
+    cairo_matrix_t inv = *toUser;
+    if (cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS) cairo_pattern_set_matrix(p, &inv);
+    return p;
+}
+/* An opaque gradient through colours outside sRGB is clipped on screen, but glass over it works from the full
+   colours, as a wide-gamut display does. Hand it what the clipping removes, stored as .5 + 2 x the difference.
+   Other opaque gradients hide what was there. */
+static void keep_wide(cairo_t *cr, cairo_pattern_t *shown, int whole, int kind, const double *geom, int n, const double *locs, const double *rgba, int extend, const cairo_matrix_t *toUser) {
+    int wide = 0;
+    for (int i = 0; i < 4 * n; i++) {
+        if (i % 4 == 3 ? rgba[i] < 1 : !isfinite(rgba[i])) return;
+        if (i % 4 < 3 && (rgba[i] < -.01 || rgba[i] > 1.01)) wide = 1;
+    }
+    double *beyond = wide && cairo_get_operator(cr) == CAIRO_OPERATOR_OVER ? malloc(sizeof *beyond * 4 * (size_t)n) : NULL;
+    for (int i = 0; beyond && i < 4 * n; i++) beyond[i] = i % 4 == 3 ? 1 : .5 + 2 * (rgba[i] - fmin(1, fmax(0, rgba[i])));
+    cairo_pattern_t *p = beyond ? make_gradient(cr, kind, geom, n, locs, beyond, extend, toUser) : NULL;
+    isim_host_wide_gradient(shown, p, whole);
+    cairo_pattern_destroy(p);
+    free(beyond);
+}
+
 /* Paints the current path (kept) with a gradient: mode 0 fill, 1 stroke (line width lw), 2 paint the clip area.
    kind 0 linear (geom x0 y0 x1 y1), 1 radial (cx0 cy0 r0 cx1 cy1 r1), 2 conic (cx cy startAngle endAngle; radians,
    y-down, so increasing angles turn clockwise on screen). n stops: locations locs[n] (ascending, 0...1) and
@@ -117,24 +149,13 @@ ISIM_GUEST_ABI void isim_path_gradient(int mode, int kind, const double *geom, i
     cairo_matrix_t toUser;
     if (matrix) cairo_matrix_init(&toUser, matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]);
     else cairo_matrix_init_identity(&toUser);
-    cairo_pattern_t *p;
-    if (kind == 2) p = make_conic(cr, geom, n, locs, rgba, extend, &toUser);
-    else {
-        p = kind == 1 ? cairo_pattern_create_radial(geom[0], geom[1], fmax(0, geom[2]), geom[3], geom[4], fmax(0, geom[5]))
-                      : cairo_pattern_create_linear(geom[0], geom[1], geom[2], geom[3]);
-        for (int i = 0; i < n; i++)
-            cairo_pattern_add_color_stop_rgba(p, fmin(1, fmax(0, locs[i])), rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2], rgba[4 * i + 3]);
-        cairo_pattern_set_extend(p, extend == 1 ? CAIRO_EXTEND_PAD : extend == 2 ? CAIRO_EXTEND_REPEAT : extend == 3 ? CAIRO_EXTEND_REFLECT : CAIRO_EXTEND_NONE);
-    }
-    if (matrix) {
-        cairo_matrix_t inv = toUser;
-        if (cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS) cairo_pattern_set_matrix(p, &inv);
-    }
+    cairo_pattern_t *p = make_gradient(cr, kind, geom, n, locs, rgba, extend, &toUser);
     cairo_save(cr);
     cairo_set_source(cr, p);
     if (mode == 1) { cairo_set_line_width(cr, lw); cairo_stroke_preserve(cr); }
     else if (mode == 2) cairo_paint(cr);
     else cairo_fill_preserve(cr);
     cairo_restore(cr);
+    if (mode != 1) keep_wide(cr, p, mode == 2, kind, geom, n, locs, rgba, extend, &toUser);
     cairo_pattern_destroy(p);
 }

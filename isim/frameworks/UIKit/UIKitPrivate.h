@@ -86,7 +86,15 @@ void isim_ui_draw_glass(CGRect r, CGFloat radius, UIColor *_Nullable tint, int f
 
 /* text */
 void isim_ui_register_app_fonts(void);
+/* a label's text: its line limit covers all its paragraphs. The other styles say how it ends or breaks its lines (default:
+   an ellipsis at the end); the same bits as the host's */
+typedef NS_OPTIONS(int, IsimLabelStyle) { IsimLabelText = 8, IsimLabelTruncateHead = 64, IsimLabelTruncateMiddle = 128, IsimLabelBreakCharacters = 192, IsimLabelHyphenates = 256 };
+CGSize isim_ui_measure_label(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines, IsimLabelStyle style);
+void isim_ui_draw_label(NSString *text, UIFont *font, UIColor *color, CGRect rect, NSTextAlignment align, NSInteger lines, CGFloat alpha, IsimLabelStyle style);
 CGSize isim_ui_measure(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines);
+BOOL isim_ui_behind_sheet(UIView *v);     /* is a sheet over it that dims the page? (UIView.m) */
+UIColor *isim_ui_glass_ink(void);        /* what is written on glass by default: nearly black or white (UINavigation.m) */
+CGFloat isim_ui_centered(CGFloat space, CGFloat length);   /* where UIKit puts something it centres: half of what is left over, on a pixel */
 CGPoint isim_ui_text_end_point(NSString *text, UIFont *font, CGFloat maxWidth);  /* where a caret after the text goes */
 void isim_ui_draw_text(NSString *text, UIFont *font, UIColor *color, CGRect rect, NSTextAlignment align, NSInteger lines, CGFloat alpha);
 /* attributed text (Pango markup); font/color are the defaults where the string has none */
@@ -96,6 +104,8 @@ NSString *isim_ui_shadow_markup(NSAttributedString *s, UIFont *_Nullable font, U
 void isim_ui_shadow_begin(void);
 void isim_ui_shadow_end(NSShadow *shadow, CGFloat alpha);
 CGSize isim_ui_measure_attributed(NSAttributedString *s, UIFont *_Nullable font, UIColor *_Nullable color, CGFloat maxWidth, NSInteger lines);
+CGSize isim_ui_measure_attributed_label(NSAttributedString *s, UIFont *_Nullable font, UIColor *_Nullable color, CGFloat maxWidth, NSInteger lines, IsimLabelStyle style);
+void isim_ui_draw_attributed_label(NSAttributedString *s, UIFont *_Nullable font, UIColor *_Nullable color, CGRect rect, NSTextAlignment align, NSInteger lines, CGFloat alpha, IsimLabelStyle style);
 UIEdgeInsets isim_ui_ink_overhang(NSAttributedString *s, UIFont *_Nullable font, UIColor *_Nullable color, CGFloat maxWidth, NSInteger lines);
 void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UIColor *_Nullable color, CGRect rect, NSTextAlignment align, NSInteger lines, CGFloat alpha);
 
@@ -105,8 +115,11 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UICo
 @property (nonatomic, readonly) int _isim_style;          /* host text style mask: 1 mono, 2 italic, 4 tabular digits */
 @property (nonatomic, readonly) BOOL _isim_italic;
 @property (nonatomic, readonly) BOOL _isim_tabular;
+@property (nonatomic, readonly) CGFloat _isim_leadingChange;
+@property (nonatomic, readonly) BOOL _isim_rounded;
 @property (nonatomic, readonly, nullable) NSString *_isim_design;
 - (UIFont *)_isim_variantWeight:(CGFloat)w italic:(BOOL)italic mono:(BOOL)mono tabular:(BOOL)tabular design:(nullable NSString *)design;
+- (UIFont *)_isim_fontWithLeadingChange:(CGFloat)change;
 @property (nonatomic, readonly, nullable) NSString *_isim_family;   /* nil = system font */
 @end
 
@@ -116,11 +129,13 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UICo
 - (void)_isim_renderAsSublayer;
 @end
 @interface UIView (IsimPrivate)
+- (void)_isim_dimForSheet:(BOOL)on;
 - (CGRect)_isim_layoutFrame;                         /* the frame without the transform (isim layout) */
 - (UIViewController *)_isim_viewController;
 - (void)_isim_setViewController:(UIViewController *)vc;
 - (void)_isim_render;
 - (void)_isim_drawContent;                  /* subclass content (label text, button title, ...) */
+- (BOOL)_isim_contentCastsShadow;
 - (CGRect)_isim_presentedFrame:(CGFloat *)alpha radius:(CGFloat *)radius;   /* frame / alpha / corner radius as drawn now */
 - (BOOL)_isim_cornerRadii:(double *)out size:(CGSize)size radius:(double)radius;   /* per-corner radii; YES if they differ */
 - (CGFloat)_isim_uniformRadius;             /* the corner radius for single-radius shapes (glass) */
@@ -167,7 +182,12 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UICo
 - (void)_isim_copyExtrasTo:(UIButtonConfiguration *)c;
 - (NSDirectionalEdgeInsets)_isim_defaultContentInsets;
 @end
+@interface UILabel (IsimPrivate)
+- (void)_isim_mapFonts:(UIFont *_Nullable (^)(UIFont *font))map;
+- (nullable NSAttributedString *)_isim_ownAttributedText;      /* nil for a plain text */
+@end
 @interface UISegmentedControl (IsimExtrasPrivate)
+- (CGRect)_segmentRect:(NSUInteger)i;                /* where a segment is, in the control */
 - (void)_isim_segmentInsertedAt:(NSUInteger)i;
 - (void)_isim_segmentRemovedAt:(NSUInteger)i;
 - (void)_isim_segmentsRemoved;
@@ -361,12 +381,15 @@ void isim_ui_timeline_finish(id timeline, int position);          /* 0 end, 1 st
 void isim_ui_timeline_settle(id timeline, int position);          /* after finishing at the current position: jump to the start/end values */
 /* materials (UIVisualEffect.m): blur radius in points and tint for a UIBlurEffectStyle */
 void isim_ui_material(NSInteger style, BOOL dark, double *radius, double tint[4]);                      /* hides the keyboard if its text input went away */
+enum { IsimBarMaterial = 1000 };        /* a private blur style: UINavigationBar over scrolled content (UIVisualEffect.m) */
 NSString *isim_ui_system_apps_dir(void);
 NSString *isim_ui_installed_apps_dir(void);
 @interface UIWindow (IsimSystem)
 - (BOOL)_isim_isSystemWindow;
 @end
 @interface UIScrollView (IsimPrivate)
+- (void)_isim_physicsOffset:(CGPoint)o;                     /* preserve the exact offset, including subpixel positions */
+- (void)_isim_setBarStops:(NSArray<NSNumber *> *)stops;      /* where a bar above may rest: how far the content is scrolled */
 - (void)_isim_markContentFromLayout;
 - (void)_isim_stopZoomAnimation;                    /* UIScrollViewZoom.m */
 @end
@@ -402,6 +425,7 @@ UIEdgeInsets isim_ui_safe_insets_for_rect(UIView *v, CGRect inWindow);
 
 /* modal presentation (UIPresentation.m): YES if it handled the presentation / dismissal (all but alerts) */
 BOOL isim_ui_present(UIViewController *presenter, UIViewController *vc, BOOL animated, void (^ _Nullable completion)(void));
+UIViewController *isim_ui_presentation_host(UIViewController *presenter, UIModalPresentationStyle style);
 BOOL isim_ui_dismiss(UIViewController *caller, BOOL animated, void (^ _Nullable completion)(void));
 /* animations started while capturing join the timeline (interactive transitions) */
 void isim_ui_timeline_capture_begin(id timeline);

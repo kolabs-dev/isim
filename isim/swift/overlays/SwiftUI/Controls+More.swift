@@ -354,7 +354,7 @@ public struct ControlGroup<Content: View>: View, _PrimitiveView {
         }
         let row = _StackNode(path: ctx.path + "/row", axis: .horizontal, spacing: 0, alignment: .center, children: items)
         return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0,
-                               background: _ShapeNode(path: ctx.path + "/bg", kind: .rounded(10), color: Color("control-group") { .tertiarySystemFill }), child: row)
+                               background: _ShapeNode(path: ctx.path + "/bg", kind: .rounded(10, continuous: true), color: Color("control-group") { .tertiarySystemFill }), child: row)
     }
 }
 public protocol ControlGroupStyle {}

@@ -108,28 +108,48 @@ final class _GridLayoutNode: _Node {
         let end = min(widths.count, col + span)
         return widths[col..<end].reduce(0, +) + hSpacing * CGFloat(max(0, end - col - 1))
     }
-    func layout(_ p: _Proposal) -> (widths: [CGFloat], heights: [CGFloat], total: CGFloat) {
+    /// How far down each cell of a row starts for its text baseline (or custom guide) to meet the others', and the height
+    /// they take together. nil: a cell with an anchor of its own, or one that takes the row's height; for the whole row:
+    /// nothing to line up.
+    func guided(_ r: Row, _ sizes: [CGSize]) -> (offsets: [CGFloat?], extent: CGFloat)? {
+        let id = (r.alignment ?? alignment.vertical).id
+        guard id >= 3, let cells = r.cells else { return nil }
+        let own = cells.indices.filter { i in
+            let info = _gridCell(cells[i].node)
+            return info?.anchor == nil && info?.unsized.contains(.vertical) != true
+        }
+        guard let g = _guidedAxis(own.map { cells[$0].node }, own.map { sizes[$0] }, horizontal: false, id) else { return nil }
+        var offsets = [CGFloat?](repeating: nil, count: cells.count)
+        for (k, i) in own.enumerated() { offsets[i] = g.offsets[k] }
+        return (offsets, g.extent)
+    }
+    func layout(_ p: _Proposal) -> (widths: [CGFloat], heights: [CGFloat], total: CGFloat, guides: [(offsets: [CGFloat?], extent: CGFloat)?]) {
         let widths = columnWidths(p.width.map { min($0, 1e6) })
         var total = widths.reduce(0, +) + hSpacing * CGFloat(max(0, widths.count - 1))
+        var guides: [(offsets: [CGFloat?], extent: CGFloat)?] = []
         let heights = rows.map { r -> CGFloat in
             guard let cells = r.cells else {
+                guides.append(nil)
                 let s = r.node.sizeThatFits(_Proposal(width: p.width ?? total, height: nil))
                 total = max(total, s.width)
                 return s.height
             }
-            return cells.map { c in
-                _gridCell(c.node)?.unsized.contains(.vertical) == true ? 0 : c.node.sizeThatFits(_Proposal(width: cellWidth(widths, c.col, c.span), height: nil)).height
-            }.max() ?? 0
+            let sizes = cells.map { c in
+                _gridCell(c.node)?.unsized.contains(.vertical) == true ? .zero : c.node.sizeThatFits(_Proposal(width: cellWidth(widths, c.col, c.span), height: nil))
+            }
+            let g = guided(r, sizes)
+            guides.append(g)
+            return max(sizes.map(\.height).max() ?? 0, g?.extent ?? 0)
         }
-        return (widths, heights, total)
+        return (widths, heights, total, guides)
     }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
-        let (_, heights, total) = layout(p)
+        let (_, heights, total, _) = layout(p)
         return CGSize(width: total, height: heights.reduce(0, +) + vSpacing * CGFloat(max(0, heights.count - 1)))
     }
     override func place(_ rect: CGRect) {
         frame = rect
-        let (widths, heights, total) = layout(_Proposal(width: rect.width, height: rect.height))
+        let (widths, heights, total, guides) = layout(_Proposal(width: rect.width, height: rect.height))
         // column alignment: the first gridColumnAlignment in a column wins
         var colAlign = [HorizontalAlignment](repeating: alignment.horizontal, count: widths.count)
         var seen = Set<Int>()
@@ -139,7 +159,7 @@ final class _GridLayoutNode: _Node {
             let h = heights[ri]
             if let cells = r.cells {
                 r.node.place(CGRect(x: 0, y: y, width: total, height: h))      // the row is transparent: cells relative to it
-                for c in cells {
+                for (i, c) in cells.enumerated() {
                     let x = (0..<c.col).reduce(CGFloat(0)) { $0 + widths[$1] + hSpacing }
                     let w = cellWidth(widths, c.col, c.span)
                     let info = _gridCell(c.node)
@@ -148,11 +168,14 @@ final class _GridLayoutNode: _Node {
                     if info?.unsized.contains(.vertical) == true { s.height = h }
                     s = CGSize(width: min(s.width, w), height: min(s.height, h))
                     let cellRect = CGRect(x: x, y: 0, width: w, height: h)
-                    let f: CGRect
+                    var f: CGRect
                     if let a = info?.anchor {
                         f = CGRect(x: cellRect.minX + (w - s.width) * a.x, y: (h - s.height) * a.y, width: s.width, height: s.height)
                     } else {
-                        f = _align(s, in: cellRect, Alignment(horizontal: c.span == 1 ? colAlign[c.col] : alignment.horizontal, vertical: r.alignment ?? alignment.vertical))
+                        let a = Alignment(horizontal: c.span == 1 ? colAlign[c.col] : alignment.horizontal, vertical: r.alignment ?? alignment.vertical)
+                        f = _align(s, in: cellRect, a)
+                        // (a cell that grows to the row's height has no room to move)
+                        if let g = guides[ri], let down = g.offsets[i] { f.origin.y = min(_align(CGSize(width: 0, height: g.extent), in: cellRect, a).minY + down, h - s.height) }
                     }
                     c.node.place(f)
                 }

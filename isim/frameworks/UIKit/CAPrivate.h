@@ -34,6 +34,10 @@ CGPoint ca_project(CATransform3D t, double x, double y, double *_Nullable w);
 - (void)_isim_drawContentWithModel:(CALayer *)model;               /* subclass content in bounds coordinates */
 - (void)_isim_renderSublayersOf:(CALayer *)model;                  /* sublayers (replicators repeat them) */
 - (void)_isim_markRendered;
+- (BOOL)_isim_panelCurve;                                          /* a glass panel's continuous corner (sheets, popovers) */
+- (void)_isim_setPanelCurve:(BOOL)on;
+- (void)_isim_corner:(double *)room;                              /* for isim_gfx_corner_room */
+- (void)_isim_setCornerRooms:(nullable NSArray<NSNumber *> *)rooms;   /* half the first and last row of a list's card */
 - (nullable id<CAAction>)_isim_implicitAction:(NSString *)key;   /* the action to run for a change of key, if any */
 @end
 

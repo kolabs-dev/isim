@@ -57,6 +57,7 @@ void isim_ui_image_copy_extras(UIImage *from, UIImage *to) {
 - (NSNumber *)_isimBaseline {
     NSNumber *b = objc_getAssociatedObject(self, &kBaseline);
     if (b) return [b isKindOfClass:[NSNull class]] ? nil : b;
+    if (self.isSymbolImage && self._isim_symbolBaseline != 0) return @(self._isim_symbolBaseline);
     if (self.isSymbolImage) {
         CGFloat pt = self.size.height > 0 ? self.size.height : 17;
         return @(round(-[UIFont systemFontOfSize:pt].descender * 0.5 * 2) / 2);

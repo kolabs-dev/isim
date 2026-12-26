@@ -1026,7 +1026,7 @@ static double math_expr(const char **p, BOOL *ok) {
         _popup = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
         _popup.backgroundColor = dyn(1, 0.42);
         _popup.layer.cornerRadius = 8;
-        _popup.layer.shadowColor = UIColor.blackColor.CGColor; _popup.layer.shadowOpacity = 0.35; _popup.layer.shadowRadius = 4;
+        _popup.layer.shadowColor = UIColor.blackColor.CGColor; _popup.layer.shadowOpacity = 0.35; _popup.layer.shadowRadius = 2;
         _popup.accessibilityIdentifier = @"isim-kb-accents";
         NSMutableArray *ks = [NSMutableArray array];
         for (NSUInteger i = 0; i < vs.count; i++) {
@@ -1340,7 +1340,7 @@ static BOOL is_system(NSString *ident) { return [system_boards() containsObject:
     }
     if (kb_ipad() && (is_system([self _ident]) || !_hostedView))      /* the keys, over the home indicator's band */
         return ipad_metrics([self _language]).height + ([_keys showsBar] ? 44 : 0) + isim_ui_device()->safe_bottom;
-    if (is_system([self _ident]) || !_hostedView) return 216 + ([_keys showsBar] ? 44 : 0);
+    if (is_system([self _ident]) || !_hostedView) return (isim_ui_glass() && [_keys _pad] && [self _barVisible] ? 223 : 216) + ([_keys showsBar] ? 44 : 0);
     UIView *v = _hostedView;
     CGFloat W = isim_ui_device()->width;
     CGSize s = [v systemLayoutSizeFittingSize:CGSizeMake(W, 216) withHorizontalFittingPriority:UILayoutPriorityRequired verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
@@ -1431,7 +1431,22 @@ enum { FLOAT_W = 320, FLOAT_HANDLE = 20 };
         NSLog(@"isim: keyboard moved (%.0f,%.0f)", w.origin.x, w.origin.y);
     }
 }
+/* The system keyboard has its own window. Match the focused field even
+   when a controller overrides the device appearance. An explicit keyboard
+   appearance wins. Do not carry that style into an app's custom input view. */
+- (void)_updateKeyboardStyle {
+    UIUserInterfaceStyle style = UIUserInterfaceStyleUnspecified;
+    UIView *field = _target;
+    if (!_inputOverride && !_hostedView && [field isKindOfClass:[UIView class]] && field.window != _window) {
+        UIKeyboardAppearance a = [field respondsToSelector:@selector(keyboardAppearance)]
+            ? [(id<UITextInputTraits>)field keyboardAppearance] : UIKeyboardAppearanceDefault;
+        style = a == UIKeyboardAppearanceDark ? UIUserInterfaceStyleDark
+              : a == UIKeyboardAppearanceLight ? UIUserInterfaceStyleLight : field.traitCollection.userInterfaceStyle;
+    }
+    _window.overrideUserInterfaceStyle = style;
+}
 - (void)_relayout {
+    [self _updateKeyboardStyle];
     if ([self _floatingNow]) { [self _layoutFloating]; return; }
     _window.layer.cornerRadius = 0;
     _handle.hidden = YES; _accessory.hidden = NO;
@@ -1551,7 +1566,7 @@ enum { FLOAT_W = 320, FLOAT_HANDLE = 20 };
     UIView *t = (UIView *)_target;
     if (!t || isim_ui_first_responder() != (id)t || ([t isKindOfClass:[UIView class]] && !t.window)) {
         if (t && isim_ui_first_responder() == (id)t) [t resignFirstResponder]; else [self _hide];
-    }
+    } else [self _updateKeyboardStyle];
 }
 - (void)_hide {
     if (!_shown) return;
@@ -1645,7 +1660,7 @@ enum { FLOAT_W = 320, FLOAT_HANDLE = 20 };
     _menu = [[UIView alloc] initWithFrame:CGRectMake(8, MAX(8, _bar.frame.origin.y - h - 4), w, h)];
     _menu.backgroundColor = dyn(0.98, 0.22);
     _menu.layer.cornerRadius = 12; _menu.layer.cornerCurve = kCACornerCurveContinuous;
-    _menu.layer.shadowColor = UIColor.blackColor.CGColor; _menu.layer.shadowOpacity = 0.25; _menu.layer.shadowRadius = 8;
+    _menu.layer.shadowColor = UIColor.blackColor.CGColor; _menu.layer.shadowOpacity = 0.25; _menu.layer.shadowRadius = 4;
     for (NSUInteger i = 0; i < names.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         [b setTitle:names[i] forState:UIControlStateNormal];

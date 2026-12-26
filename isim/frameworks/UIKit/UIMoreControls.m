@@ -4,12 +4,28 @@
 #include <math.h>
 
 static UIColor *tint_of(UIView *v) { return v.tintColor ?: UIColor.systemBlueColor; }
+static BOOL track_fill;         /* fill() draws a shape with smooth edges rather than a layer on whole pixels */
 static void fill(UIColor *c, double x, double y, double w, double h, double r, double alpha) {
-    double rgba[4]; isim_ui_rgba(c, rgba); rgba[3] *= alpha; isim_gfx_fill_rounded(x, y, w, h, r, rgba);
+    double rgba[4]; isim_ui_rgba(c, rgba); rgba[3] *= alpha;
+    if (track_fill) { isim_path_begin(); isim_path_rect(x, y, w, h, r); isim_path_fill(rgba); isim_path_begin(); }
+    else isim_gfx_fill_rounded(x, y, w, h, r, rgba);
+}
+
+/* r with its edges on whole device pixels, where Core Animation puts a plain layer's edges */
+static CGRect on_pixels(UIView *v, CGRect r) {
+    /* Converting an axis-aligned bounding box back through a rotation or shear expands it. */
+    for (UIView *p = v; p; p = p.superview) {
+        CGAffineTransform t = p.transform;
+        if (t.b || t.c || !t.a || !t.d) return r;
+    }
+    CGFloat px = v.window.screen.scale ?: UIScreen.mainScreen.scale;
+    CGRect w = [v convertRect:r toView:nil];
+    CGFloat x = round(w.origin.x * px) / px, y = round(w.origin.y * px) / px;
+    return [v convertRect:CGRectMake(x, y, round(CGRectGetMaxX(w) * px) / px - x, round(CGRectGetMaxY(w) * px) / px - y) fromView:nil];
 }
 
 /* ================= UISlider ================= */
-/* iOS 17/18: 4 pt track, 28 pt round white thumb. iOS 26/27 (Liquid Glass): 6 pt track, a 38 x 24 white capsule thumb
+/* iOS 17/18: 4 pt track, 28 pt round white thumb. iOS 26/27 (Liquid Glass): 6 pt track, a 37 x 24 white capsule thumb
    that turns into clear glass and grows while dragged; stepped sliders (trackConfiguration) show tick dots; the
    thumbless style is a thicker track the finger drags anywhere. */
 @implementation UISliderTick
@@ -66,17 +82,17 @@ static void fill(UIColor *c, double x, double y, double w, double h, double r, d
 }
 @end
 
-@implementation UISlider { BOOL _dragging; double _grab; NSMutableDictionary<NSNumber *, UIImage *> *_thumbImages, *_minTrackImages, *_maxTrackImages;
+@implementation UISlider { BOOL _dragging; double _startX; float _startValue; NSMutableDictionary<NSNumber *, UIImage *> *_thumbImages, *_minTrackImages, *_maxTrackImages;
     UISliderStyle _sliderStyle; UISliderTrackConfiguration *_trackConfiguration; }
 - (instancetype)initWithFrame:(CGRect)f {
-    if ((self = [super initWithFrame:CGRectMake(f.origin.x, f.origin.y, f.size.width, f.size.height ?: 31)])) {
+    if ((self = [super initWithFrame:CGRectMake(f.origin.x, f.origin.y, f.size.width, f.size.height ?: (isim_ui_glass() ? 34 : 31))])) {
         _maximumValue = 1; _continuous = YES;
         _thumbImages = [NSMutableDictionary dictionary]; _minTrackImages = [NSMutableDictionary dictionary]; _maxTrackImages = [NSMutableDictionary dictionary];
     }
     return self;
 }
 - (CGFloat)_height {
-    CGFloat h = 31;
+    CGFloat h = isim_ui_glass() ? 34 : 31;
     for (UIImage *i in @[_minimumValueImage ?: (id)NSNull.null, _maximumValueImage ?: (id)NSNull.null, self.currentThumbImage ?: (id)NSNull.null])
         if ([i isKindOfClass:[UIImage class]]) h = fmax(h, i.size.height);
     return h;
@@ -111,44 +127,60 @@ static void set_state_image(NSMutableDictionary *d, UIImage *i, UIControlState s
 - (void)setTrackConfiguration:(UISliderTrackConfiguration *)c { _trackConfiguration = [c copy]; self.value = _value; isim_ui_set_needs_display(); }
 - (BOOL)_glassLook { return isim_ui_glass(); }
 - (BOOL)_thumbless { return _sliderStyle == UISliderStyleThumbless; }
-/* the default thumb: 28 pt circle (iOS 17/18), 38 x 24 capsule (iOS 26+), or the custom image's size */
+/* the default thumb: 28 pt circle (iOS 17/18), 37 x 24 capsule (iOS 26+), or the custom image's size */
 - (CGSize)_thumbSize {
     UIImage *i = self.currentThumbImage;
     if (i) return i.size;
     if ([self _thumbless]) return CGSizeZero;
-    return [self _glassLook] ? CGSizeMake(38, 24) : CGSizeMake(28, 28);
+    return [self _glassLook] ? CGSizeMake(37, 24) : CGSizeMake(28, 28);
+}
+/* Value symbols share a 20 pt slot so unequal glyph widths don't shift the thumb.
+   Keep the aspect ratio of the artwork and the original size of custom bitmaps. */
+static CGFloat slider_slot(UIImage *image) {
+    return image.isSymbolImage ? 20 : image.size.width;
+}
+static CGRect slider_value_rect(UIImage *image, CGRect bounds, BOOL right) {
+    if (!image) return CGRectZero;
+    CGSize s = image.size;
+    CGFloat slot = slider_slot(image);
+    CGFloat scale = s.width > slot ? slot / s.width : 1;
+    CGFloat center = right ? CGRectGetMaxX(bounds) - slot / 2 : CGRectGetMinX(bounds) + slot / 2;
+    return CGRectMake(center - s.width * scale / 2, CGRectGetMidY(bounds) - s.height * scale / 2, s.width * scale, s.height * scale);
 }
 - (CGRect)minimumValueImageRectForBounds:(CGRect)b {
-    UIImage *i = _minimumValueImage; if (!i) return CGRectZero;
-    CGSize s = i.size; BOOL rtl = [self _isim_isRTL];
-    return CGRectMake(rtl ? CGRectGetMaxX(b) - s.width : b.origin.x, CGRectGetMidY(b) - s.height / 2, s.width, s.height);
+    return slider_value_rect(_minimumValueImage, b, [self _isim_isRTL]);
 }
 - (CGRect)maximumValueImageRectForBounds:(CGRect)b {
-    UIImage *i = _maximumValueImage; if (!i) return CGRectZero;
-    CGSize s = i.size; BOOL rtl = [self _isim_isRTL];
-    return CGRectMake(rtl ? b.origin.x : CGRectGetMaxX(b) - s.width, CGRectGetMidY(b) - s.height / 2, s.width, s.height);
+    return slider_value_rect(_maximumValueImage, b, ![self _isim_isRTL]);
 }
 - (CGRect)trackRectForBounds:(CGRect)b {
-    CGFloat lead = _minimumValueImage ? _minimumValueImage.size.width + 8 : 0, trail = _maximumValueImage ? _maximumValueImage.size.width + 8 : 0;
+    CGFloat lead = _minimumValueImage ? slider_slot(_minimumValueImage) + 8 : 0;
+    CGFloat trail = _maximumValueImage ? slider_slot(_maximumValueImage) + 8 : 0;
     if ([self _isim_isRTL]) { CGFloat t = lead; lead = trail; trail = t; }
     CGFloat th = [self _thumbless] ? 10 : [self _glassLook] ? 6 : 4;
+    if ([self _glassLook] && !lead && !trail && !self.currentThumbImage) return CGRectMake(b.origin.x + lead, CGRectGetMidY(b) - th / 2, fmax(0, b.size.width - lead - trail), th);
     return CGRectMake(b.origin.x + lead + 2, CGRectGetMidY(b) - th / 2, fmax(0, b.size.width - lead - trail - 4), th);
 }
-- (double)_fractionOf:(float)v { return _maximumValue > _minimumValue ? (v - _minimumValue) / (_maximumValue - _minimumValue) : 0; }
+- (double)_fractionOf:(float)v { return _maximumValue > _minimumValue ? ((double)v - _minimumValue) / ((double)_maximumValue - _minimumValue) : 0; }
 - (double)_fraction { return [self _fractionOf:_value]; }
+/* the thumb's centre at either end, in from the track's end; the iOS 26 thumb stays on the track */
+- (CGFloat)_thumbInset { return fmax(0, [self _thumbSize].width / 2 - ([self _glassLook] ? 0 : 2)); }
+/* the thumb's centre for a value, from the start of a track; _valueAtX: is its inverse */
+- (double)_thumbCenterFor:(float)v width:(CGFloat)w {
+    double f = [self _fractionOf:v]; if ([self _isim_isRTL]) f = 1 - f;
+    CGFloat inset = [self _thumbInset];
+    return inset + f * fmax(0, w - 2 * inset);
+}
 - (CGRect)thumbRectForBounds:(CGRect)b trackRect:(CGRect)r value:(float)v {
     CGSize s = [self _thumbSize];
-    double f = [self _fractionOf:v]; if ([self _isim_isRTL]) f = 1 - f;
-    CGFloat inset = s.width / 2 - 2, cx = r.origin.x + inset + f * fmax(0, r.size.width - 2 * inset);
-    return CGRectMake(cx - s.width / 2, CGRectGetMidY(r) - s.height / 2, s.width, s.height);
+    CGFloat x = [self _thumbCenterFor:v width:r.size.width] - s.width / 2;
+    CGFloat y = CGRectGetMidY(r) - s.height / 2;
+    if ([self _glassLook]) { x = round(x); y = round(y - b.origin.y) + b.origin.y; }      /* on whole points; dragging does not round */
+    return CGRectMake(r.origin.x + x, y, s.width, s.height);
 }
 - (CGRect)_track { return [self trackRectForBounds:self.bounds]; }
 - (double)_thumbX { CGRect t = [self thumbRectForBounds:self.bounds trackRect:[self _track] value:_value]; return CGRectGetMidX(t); }
-/* the value under x: the track's thumb travel mapped to the range, clamped to the enabled range, snapped to ticks */
-- (float)_valueAtX:(double)x {
-    CGRect r = [self _track]; CGFloat inset = [self _thumbSize].width / 2 - 2;
-    double f = fmin(1, fmax(0, (x - r.origin.x - fmax(0, inset)) / fmax(1, r.size.width - 2 * fmax(0, inset))));
-    if ([self _isim_isRTL]) f = 1 - f;
+- (double)_constrainedFraction:(double)f {
     UISliderTrackConfiguration *c = _trackConfiguration;
     if (c) {
         f = fmin(fmax(f, c.minimumEnabledValue), c.maximumEnabledValue);
@@ -159,32 +191,51 @@ static void set_state_image(NSMutableDictionary *d, UIImage *i, UIControlState s
             f = best;
         }
     }
-    return _minimumValue + (float)f * (_maximumValue - _minimumValue);
+    return f;
+}
+/* the value under x: the track's thumb travel mapped to the range, clamped to the enabled range, snapped to ticks */
+- (float)_valueAtX:(double)x {
+    CGRect r = [self _track]; CGFloat inset = [self _thumbInset];
+    double f = fmin(1, fmax(0, (x - r.origin.x - inset) / fmax(1, r.size.width - 2 * inset)));
+    if ([self _isim_isRTL]) f = 1 - f;
+    f = [self _constrainedFraction:f];
+    return _minimumValue + f * ((double)_maximumValue - _minimumValue);
 }
 - (BOOL)beginTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e {
     CGPoint p = [t locationInView:self];
     double tx = [self _thumbX];
-    if ([self _thumbless]) _grab = 0;                                    /* thumbless: the finger drags the value anywhere */
-    else if (fabs(p.x - tx) > fmax(22, [self _thumbSize].width / 2 + 6)) return NO;   /* like iOS: grab the thumb */
-    else _grab = p.x - tx;
+    if (![self _thumbless] && fabs(p.x - tx) > fmax(22, [self _thumbSize].width / 2 + 6)) return NO;
+    _startX = p.x; _startValue = _value;
     _dragging = YES; isim_ui_set_needs_display();
     if ([self _thumbless]) [self continueTrackingWithTouch:t withEvent:e];
     return YES;
 }
 - (BOOL)continueTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e {
-    float v = [self _valueAtX:[t locationInView:self].x - _grab];
+    double x = [t locationInView:self].x, dx = x - _startX;
+    float v = _startValue;      /* avoid a round trip through the track even for a range that crosses zero */
+    if ([self _thumbless]) v = [self _valueAtX:x];
+    else if (dx != 0) {
+        CGRect r = [self _track];
+        v = [self _valueAtX:r.origin.x + [self _thumbCenterFor:_startValue width:r.size.width] + dx];
+    } else if (_trackConfiguration && _value != _startValue) {
+        /* Returning to the grab point after a drag must still respect ticks and enabled bounds.
+           Keep the exact start value if it was already allowed. */
+        double f = [self _fractionOf:_startValue], allowed = [self _constrainedFraction:f];
+        if (allowed != f) v = _minimumValue + allowed * ((double)_maximumValue - _minimumValue);
+    }
     if (v != _value) { self.value = v; if (_continuous) [self _isim_sendEvents:UIControlEventValueChanged withEvent:e]; }
     return YES;
 }
 - (void)endTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e {
     _dragging = NO; isim_ui_set_needs_display();
-    if (!_continuous) [self _isim_sendEvents:UIControlEventValueChanged withEvent:e];
+    if (!_continuous && _value != _startValue) [self _isim_sendEvents:UIControlEventValueChanged withEvent:e];
 }
 - (void)cancelTrackingWithEvent:(UIEvent *)e { _dragging = NO; isim_ui_set_needs_display(); }
 - (void)_isim_drawContent {
     CGRect b = self.bounds, tr = [self _track];
     double alpha = self.enabled ? 1 : 0.45, tx = [self _thumbX], rad = tr.size.height / 2;
     UIColor *minC = _minimumTrackTintColor ?: tint_of(self), *maxC = _maximumTrackTintColor ?: UIColor.tertiarySystemFillColor;
+    if (!_maximumTrackTintColor && [self _glassLook]) maxC = [UIColor.labelColor colorWithAlphaComponent:.1];
     BOOL rtl = [self _isim_isRTL];
     if (_minimumValueImage) [_minimumValueImage _isim_drawInRect:[self minimumValueImageRectForBounds:b] tint:UIColor.secondaryLabelColor alpha:alpha];
     if (_maximumValueImage) [_maximumValueImage _isim_drawInRect:[self maximumValueImageRectForBounds:b] tint:UIColor.secondaryLabelColor alpha:alpha];
@@ -192,6 +243,9 @@ static void set_state_image(NSMutableDictionary *d, UIImage *i, UIControlState s
     CGRect lead = CGRectMake(tr.origin.x, tr.origin.y, fmax(0, tx - tr.origin.x), tr.size.height);
     CGRect trail = CGRectMake(tx, tr.origin.y, fmax(0, CGRectGetMaxX(tr) - tx), tr.size.height);
     CGRect minR = rtl ? trail : lead, maxR = rtl ? lead : trail;
+    /* The track is a rounded shape in a clip of the same shape, so its edge is smoothed twice (Cairo skips a clip that is what it fills, but not for a group). */
+    BOOL twice = [self _glassLook] && !maxI && !minI;
+    if (twice) { isim_gfx_save(); isim_gfx_clip_rounded(tr.origin.x, tr.origin.y, tr.size.width, tr.size.height, rad); isim_gfx_push_group(); track_fill = YES; }
     if (maxI) [maxI _isim_drawInRect:maxR tint:nil alpha:alpha];
     else fill(maxC, tr.origin.x, tr.origin.y, tr.size.width, tr.size.height, rad, alpha);
     UISliderTrackConfiguration *c = _trackConfiguration;
@@ -208,10 +262,11 @@ static void set_state_image(NSMutableDictionary *d, UIImage *i, UIControlState s
         double nx = tr.origin.x + nf * tr.size.width, x0 = fmin(nx, tx), x1 = fmax(nx, tx);
         fill(minC, x0, tr.origin.y, x1 - x0, tr.size.height, rad, alpha);
     } else fill(minC, minR.origin.x, tr.origin.y, minR.size.width + (rtl ? 0 : rad), tr.size.height, rad, alpha);
+    if (twice) { isim_gfx_pop_group(1); isim_gfx_restore(); track_fill = NO; }
     if (c.ticks.count && !minI && !maxI) {                             /* stepped slider: tick dots on the track */
         double dot = fmin(4, tr.size.height - 2);
         for (UISliderTick *t in c.ticks) {
-            double f = rtl ? 1 - t.position : t.position, inset = fmax(rad, [self _thumbSize].width / 2 - 2);
+            double f = rtl ? 1 - t.position : t.position, inset = fmax(rad, [self _thumbInset]);
             double x = tr.origin.x + inset + f * fmax(0, tr.size.width - 2 * inset);
             double rgba[4]; isim_ui_rgba(UIColor.systemBackgroundColor, rgba); rgba[3] *= 0.75 * alpha;
             isim_gfx_fill_ellipse(x - dot / 2, CGRectGetMidY(tr) - dot / 2, dot, dot, rgba);
@@ -227,10 +282,14 @@ static void set_state_image(NSMutableDictionary *d, UIImage *i, UIControlState s
             isim_ui_draw_glass(g, g.size.height / 2, _thumbTintColor, 2);
             return;
         }
-        double shadow[4] = { 0, 0, 0, 0.14 * alpha };
-        isim_gfx_fill_rounded(th.origin.x, th.origin.y + 1.5, th.size.width, th.size.height, th.size.height / 2, shadow);
-        double ring[4] = { 0, 0, 0, 0.05 }; isim_gfx_fill_rounded(th.origin.x - 0.5, th.origin.y - 0.5, th.size.width + 1, th.size.height + 1, th.size.height / 2 + 0.5, ring);
-        double tc[4]; isim_ui_rgba(_thumbTintColor ?: UIColor.whiteColor, tc);
+        double tc[4], shadow[4] = { 0, 0, 0, .14 * alpha };
+        isim_ui_rgba(_thumbTintColor ?: UIColor.whiteColor, tc);
+        isim_gfx_save();
+        isim_gfx_clip_rounded(th.origin.x - 16, th.origin.y - 16, th.size.width + 32, th.size.height + 34, 0);
+        isim_gfx_push_group();
+        isim_gfx_fill_rounded(th.origin.x, th.origin.y, th.size.width, th.size.height, th.size.height / 2, (double[4]){ 0, 0, 0, 1 });
+        isim_gfx_pop_group_shadow(shadow, 10, 0, 1);
+        isim_gfx_restore();
         isim_gfx_fill_rounded(th.origin.x, th.origin.y, th.size.width, th.size.height, th.size.height / 2, tc);
         return;
     }
@@ -244,13 +303,23 @@ static void set_state_image(NSMutableDictionary *d, UIImage *i, UIControlState s
 @end
 
 /* ================= UIStepper ================= */
+static double stepper_width(void) { return isim_ui_glass() ? 93 : 94; }
+/* Draw each sign as a single path. A layer's pixel clip cuts off fractional edges, and painting the two
+   bars separately applies a disabled plus's translucent colour twice where they cross. */
+static void stepper_sign(double x, double y, double length, double line, BOOL plus, UIColor *color, double alpha) {
+    double rgba[4]; isim_ui_rgba(color, rgba); rgba[3] *= alpha;
+    isim_path_begin();
+    isim_path_rect(x - length / 2, y - line / 2, length, line, line / 2);
+    if (plus) isim_path_rect(x - line / 2, y - length / 2, line, length, line / 2);
+    isim_path_fill(rgba); isim_path_begin();
+}
 @implementation UIStepper { int _pressed; }   /* -1 minus, 1 plus */
 - (instancetype)initWithFrame:(CGRect)f {
-    if ((self = [super initWithFrame:CGRectMake(f.origin.x, f.origin.y, 94, 32)])) { _maximumValue = 100; _stepValue = 1; _continuous = YES; _autorepeat = YES; }
+    if ((self = [super initWithFrame:CGRectMake(f.origin.x, f.origin.y, stepper_width(), 32)])) { _maximumValue = 100; _stepValue = 1; _continuous = YES; _autorepeat = YES; }
     return self;
 }
-- (CGSize)intrinsicContentSize { return CGSizeMake(94, 32); }
-- (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(94, 32); }
+- (CGSize)intrinsicContentSize { return CGSizeMake(stepper_width(), 32); }
+- (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(stepper_width(), 32); }
 - (void)setValue:(double)v { _value = fmax(_minimumValue, fmin(_maximumValue, v)); isim_ui_set_needs_display(); }
 - (void)setMinimumValue:(double)v { _minimumValue = v; self.value = _value; }
 - (void)setMaximumValue:(double)v { _maximumValue = v; self.value = _value; }
@@ -266,29 +335,50 @@ static void set_state_image(NSMutableDictionary *d, UIImage *i, UIControlState s
 - (void)cancelTrackingWithEvent:(UIEvent *)e { _pressed = 0; isim_ui_set_needs_display(); }
 - (void)_isim_drawContent {
     double r = isim_ui_glass() ? 16 : 8;                                /* iOS 26: a capsule */
-    fill(UIColor.tertiarySystemFillColor, 0, 0, 94, 32, r, 1);
-    if (_pressed) fill(UIColor.tertiarySystemFillColor, _pressed < 0 ? 0 : 47, 0, 47, 32, r, 1);
-    fill(UIColor.separatorColor, 46.5, 8, 1, 16, 0, 1);
+    BOOL glass = isim_ui_glass(), dark = isim_ui_style() == UIUserInterfaceStyleDark;
+    double top = on_pixels(self, self.bounds).origin.y, mid = top + (glass ? 16.12 : 16);
+    BOOL contrast = isim_ui_current_traits().accessibilityContrast == UIAccessibilityContrastHigh;
+    fill(!glass ? UIColor.tertiarySystemFillColor : dark ? [UIColor colorWithRed:235 / 255. green:235 / 255. blue:245 / 255. alpha:contrast ? .2 : .08]
+         : [UIColor colorWithRed:60 / 255. green:60 / 255. blue:67 / 255. alpha:contrast ? .4 : .089], 0, top, stepper_width(), 32, r, 1);
+    if (_pressed) fill(UIColor.tertiarySystemFillColor, _pressed < 0 ? 0 : 47 - glass, top, 47 - (glass && _pressed < 0), 32, r, 1);
+    if (glass) fill(UIColor.tertiaryLabelColor, 46, top + 4, 1, 24, .5, 1);
+    else fill(UIColor.separatorColor, 46.5, top + 8, 1, 16, 0, 1);
     BOOL canDec = self.enabled && (_wraps || _value > _minimumValue), canInc = self.enabled && (_wraps || _value < _maximumValue);
-    UIColor *c = UIColor.labelColor;
+    UIColor *c = UIColor.labelColor, *off = glass ? UIColor.tertiaryLabelColor : c;       /* off: a glyph that cannot be used */
+    double faint = glass ? 1 : .3, left = glass ? 23.2 : 23.5, right = glass ? 69.5 : 70.5, length = glass ? 13 : 14, line = glass ? 1.75 : 1.5;      /* the glyphs */
+    if (glass && self.transform.a < 0) { double x = left; left = 93 - right; right = 93 - x; }       /* mirrored, its glyphs stay where they were */
     UIImage *dec = [self decrementImageForState:canDec ? (_pressed < 0 ? UIControlStateHighlighted : UIControlStateNormal) : UIControlStateDisabled];
     UIImage *inc = [self incrementImageForState:canInc ? (_pressed > 0 ? UIControlStateHighlighted : UIControlStateNormal) : UIControlStateDisabled];
-    if (dec) [dec _isim_drawInRect:CGRectMake(round(23.5 - dec.size.width / 2), round(16 - dec.size.height / 2), dec.size.width, dec.size.height) tint:c alpha:canDec ? 1 : 0.3];   /* custom glyphs */
-    else fill(c, 23.5 - 7, 15.25, 14, 1.5, 0.75, canDec ? 1 : 0.3);                  /* − */
-    if (inc) [inc _isim_drawInRect:CGRectMake(round(70.5 - inc.size.width / 2), round(16 - inc.size.height / 2), inc.size.width, inc.size.height) tint:c alpha:canInc ? 1 : 0.3];
-    else { fill(c, 70.5 - 7, 15.25, 14, 1.5, 0.75, canInc ? 1 : 0.3);                 /* + */
-           fill(c, 70.5 - 0.75, 9, 1.5, 14, 0.75, canInc ? 1 : 0.3); }
+    if (dec) [dec _isim_drawInRect:CGRectMake(round(left - dec.size.width / 2), top + round(16 - dec.size.height / 2), dec.size.width, dec.size.height) tint:canDec ? c : off alpha:canDec ? 1 : faint];   /* custom glyphs */
+    else stepper_sign(left, mid, length, line, NO, canDec ? c : off, canDec ? 1 : faint);
+    if (inc) [inc _isim_drawInRect:CGRectMake(round(right - inc.size.width / 2), top + round(16 - inc.size.height / 2), inc.size.width, inc.size.height) tint:canInc ? c : off alpha:canInc ? 1 : faint];
+    else stepper_sign(right, mid, length, line, YES, canInc ? c : off, canInc ? 1 : faint);
 }
 @end
 
 /* ================= UISegmentedControl ================= */
 const NSInteger UISegmentedControlNoSegment = -1;
+/* iOS 26's pill behind the segments is stretched from its two ends: they stay where the control is, with smooth edges, while
+   the straight part between them covers whole pixels. */
+static void fill_pill(UIView *v, UIColor *color) {
+    CGRect b = v.bounds, on = on_pixels(v, b);
+    double px = 1 / fmax(1, UIScreen.mainScreen.scale), r = b.size.height / 2, end = fmin(round(1.528665 * r / px) * px, b.size.width / 2);
+    double rgba[4]; isim_ui_rgba(color, rgba);
+    for (int side = 0; side < 2; side++) {
+        isim_gfx_save();
+        isim_gfx_clip_rounded(on.origin.x + (side ? on.size.width - end : -px), -px, end + px, b.size.height + 2 * px, 0);
+        isim_path_begin(); isim_path_corners(b.origin.x, b.origin.y, b.size.width, b.size.height, (double[4]){ r, r, r, r });
+        isim_path_fill(rgba); isim_path_begin();
+        isim_gfx_restore();
+    }
+    if (b.size.width > 2 * end) isim_gfx_fill_rounded(on.origin.x + end, on.origin.y, on.size.width - 2 * end, on.size.height, 0, rgba);
+}
 @implementation UISegmentedControl { NSMutableArray *_items; NSMutableSet<NSNumber *> *_disabled; UIView *_thumb; NSInteger _pressedIndex; NSMutableDictionary<NSNumber *, NSNumber *> *_widths;
     NSMutableDictionary<NSNumber *, NSDictionary *> *_titleAttrs; }
 - (void)setTitleTextAttributes:(NSDictionary *)a forState:(UIControlState)s {
     if (!_titleAttrs) _titleAttrs = [NSMutableDictionary dictionary];
     if (a) _titleAttrs[@(s)] = [a copy]; else [_titleAttrs removeObjectForKey:@(s)];
-    [self invalidateIntrinsicContentSize]; isim_ui_set_needs_display();
+    [self _isim_segmentsChanged];
 }
 - (NSDictionary *)titleTextAttributesForState:(UIControlState)s { return _titleAttrs[@(s)]; }
 - (NSDictionary *)_attrs:(UIControlState)s { return _titleAttrs[@(s)] ?: _titleAttrs[@(UIControlStateNormal)]; }
@@ -298,7 +388,7 @@ const NSInteger UISegmentedControlNoSegment = -1;
         _selectedSegmentIndex = UISegmentedControlNoSegment; _pressedIndex = -1;
         _thumb = [[UIView alloc] initWithFrame:CGRectZero];
         _thumb.layer.cornerRadius = 7; _thumb.userInteractionEnabled = NO;   /* iOS 26: capsule (_placeThumb) */
-        _thumb.layer.shadowColor = UIColor.blackColor.CGColor; _thumb.layer.shadowOpacity = 0.12; _thumb.layer.shadowRadius = 4; _thumb.layer.shadowOffset = CGSizeMake(0, 2);
+        _thumb.layer.shadowColor = UIColor.blackColor.CGColor; _thumb.layer.shadowOpacity = isim_ui_glass() ? 0 : .12; _thumb.layer.shadowRadius = 2; _thumb.layer.shadowOffset = CGSizeMake(0, 2);
         _thumb.hidden = YES;
         [self addSubview:_thumb];
         CGSize s = [self sizeThatFits:CGSizeZero]; self.frame = CGRectMake(0, 0, s.width, s.height);
@@ -308,15 +398,46 @@ const NSInteger UISegmentedControlNoSegment = -1;
 - (instancetype)initWithFrame:(CGRect)f { if ((self = [self initWithItems:nil])) self.frame = f; return self; }
 - (UIFont *)_font:(BOOL)sel {
     UIFont *f = [self _attrs:sel ? UIControlStateSelected : UIControlStateNormal][NSFontAttributeName];
-    return [f isKindOfClass:[UIFont class]] ? f : [UIFont systemFontOfSize:13 weight:sel ? UIFontWeightSemibold : UIFontWeightMedium];
+    if ([f isKindOfClass:[UIFont class]]) return f;
+    if (isim_ui_glass()) return [UIFont systemFontOfSize:13 weight:sel ? UIFontWeightMedium : UIFontWeightRegular];
+    return [UIFont systemFontOfSize:13 weight:sel ? UIFontWeightSemibold : UIFontWeightMedium];
 }
+/* the segments' titles, number or widths changed */
+- (void)_isim_segmentsChanged { [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; isim_ui_set_needs_display(); }
+/* what is kept by segment index moves along when a segment is inserted (by 1) or removed (by -1) */
+static NSUInteger moved_index(NSUInteger k, NSUInteger at, int by) {
+    if (k < at) return k;
+    if (by > 0) return k + 1;
+    return k == at ? NSNotFound : k - 1;
+}
+- (void)_isim_moveSegmentsAt:(NSUInteger)at by:(int)by {
+    NSMutableDictionary *widths = [NSMutableDictionary dictionary]; NSMutableSet *disabled = [NSMutableSet set];
+    for (NSNumber *k in _widths) { NSUInteger to = moved_index(k.unsignedIntegerValue, at, by); if (to != NSNotFound) widths[@(to)] = _widths[k]; }
+    for (NSNumber *k in _disabled) { NSUInteger to = moved_index(k.unsignedIntegerValue, at, by); if (to != NSNotFound) [disabled addObject:@(to)]; }
+    _widths = widths; _disabled = disabled;
+    if (_selectedSegmentIndex >= 0) {
+        NSUInteger to = moved_index((NSUInteger)_selectedSegmentIndex, at, by);
+        _selectedSegmentIndex = to == NSNotFound ? UISegmentedControlNoSegment : (NSInteger)to;
+    }
+}
+- (void)setApportionsSegmentWidthsByContent:(BOOL)b { if (b == _apportionsSegmentWidthsByContent) return; _apportionsSegmentWidthsByContent = b; [self _isim_segmentsChanged]; }
+- (void)setMomentary:(BOOL)b { if (b == _momentary) return; _momentary = b; [self _placeThumb]; isim_ui_set_needs_display(); }
 - (CGSize)_contentSize:(NSUInteger)i {
     id it = _items[i];
     if ([it isKindOfClass:[UIImage class]]) return ((UIImage *)it).size;
     return isim_ui_measure([it description], [self _font:YES], 1000, 1);
 }
+/* a segment's own width: the one it was given, or its content's */
+- (CGFloat)_naturalWidth:(NSUInteger)i {
+    CGFloat given = _widths[@(i)].doubleValue;
+    return given > 0 ? given : [self _contentSize:i].width + (isim_ui_glass() ? 18 : 24);
+}
 - (CGSize)intrinsicContentSize {
-    CGFloat w = 0; for (NSUInteger i = 0; i < _items.count; i++) w = fmax(w, [self _contentSize:i].width + 24);
+    if (_apportionsSegmentWidthsByContent || _widths.count) {
+        CGFloat total = 0; for (NSUInteger i = 0; i < _items.count; i++) total += [self _naturalWidth:i];
+        return CGSizeMake(fmax(1, ceil(total)), 32);
+    }
+    CGFloat w = 0; for (NSUInteger i = 0; i < _items.count; i++) w = fmax(w, isim_ui_glass() ? ceil([self _contentSize:i].width) + 18 : [self _contentSize:i].width + 24);
     return CGSizeMake(fmax(1, w * _items.count), 32);
 }
 - (CGSize)sizeThatFits:(CGSize)s { return [self intrinsicContentSize]; }
@@ -330,19 +451,20 @@ const NSInteger UISegmentedControlNoSegment = -1;
     CGFloat W = self.bounds.size.width, n = fmax(1, _items.count), x = 0;
     if (_apportionsSegmentWidthsByContent || _widths.count) {
         CGFloat total = 0, ws[_items.count];
-        for (NSUInteger k = 0; k < _items.count; k++) { NSNumber *fw = _widths[@(k)]; ws[k] = fw.doubleValue > 0 ? fw.doubleValue : [self _contentSize:k].width + 24; total += ws[k]; }
+        for (NSUInteger k = 0; k < _items.count; k++) { ws[k] = [self _naturalWidth:k]; total += ws[k]; }
         CGFloat scale = total > 0 ? W / total : 1;
         for (NSUInteger k = 0; k < i; k++) x += ws[k] * scale;
         return CGRectMake(x, 0, ws[i] * scale, self.bounds.size.height);
     }
-    return CGRectMake(i * W / n, 0, W / n, self.bounds.size.height);
+    x = floor(i * W / n);                          /* whole points; the last segment takes what is left */
+    return CGRectMake(x, 0, (i + 1 < n ? floor((i + 1) * W / n) : W) - x, self.bounds.size.height);
 }
 - (void)_placeThumb {
     BOOL show = _selectedSegmentIndex >= 0 && (NSUInteger)_selectedSegmentIndex < _items.count && !_momentary;
     _thumb.hidden = !show;
     if (!show) return;
     _thumb.backgroundColor = _selectedSegmentTintColor ?: [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
-        return t.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.39 alpha:1] : UIColor.whiteColor; }];
+        return t.userInterfaceStyle == UIUserInterfaceStyleDark ? (isim_ui_glass() ? UIColor.tertiaryLabelColor : [UIColor colorWithWhite:0.39 alpha:1]) : UIColor.whiteColor; }];
     _thumb.frame = CGRectInset([self _segmentRect:(NSUInteger)_selectedSegmentIndex], 2, 2);
     _thumb.layer.cornerRadius = isim_ui_glass() ? (_thumb.frame.size.height) / 2 : 7;
 }
@@ -356,29 +478,31 @@ const NSInteger UISegmentedControlNoSegment = -1;
 }
 - (void)setSelectedSegmentTintColor:(UIColor *)c { _selectedSegmentTintColor = c; [self _placeThumb]; }
 - (void)insertSegmentWithTitle:(NSString *)t atIndex:(NSUInteger)i animated:(BOOL)a {
-    i = MIN(i, _items.count); [_items insertObject:t ?: @"" atIndex:i]; [self _isim_segmentInsertedAt:i];
-    [self invalidateIntrinsicContentSize]; [self setNeedsLayout];
+    i = MIN(i, _items.count); [_items insertObject:t ?: @"" atIndex:i]; [self _isim_moveSegmentsAt:i by:1]; [self _isim_segmentInsertedAt:i];
+    [self _isim_segmentsChanged];
 }
 - (void)insertSegmentWithImage:(UIImage *)img atIndex:(NSUInteger)i animated:(BOOL)a {
     if (!img) return;
-    i = MIN(i, _items.count); [_items insertObject:img atIndex:i]; [self _isim_segmentInsertedAt:i];
-    [self invalidateIntrinsicContentSize]; [self setNeedsLayout];
+    i = MIN(i, _items.count); [_items insertObject:img atIndex:i]; [self _isim_moveSegmentsAt:i by:1]; [self _isim_segmentInsertedAt:i];
+    [self _isim_segmentsChanged];
 }
 - (void)removeSegmentAtIndex:(NSUInteger)i animated:(BOOL)a {
     if (i >= _items.count) return;
-    [_items removeObjectAtIndex:i]; [self _isim_segmentRemovedAt:i];
-    if (_selectedSegmentIndex == (NSInteger)i) _selectedSegmentIndex = UISegmentedControlNoSegment;
-    else if (_selectedSegmentIndex > (NSInteger)i) _selectedSegmentIndex--;
-    [self invalidateIntrinsicContentSize]; [self setNeedsLayout];
+    [_items removeObjectAtIndex:i]; [self _isim_moveSegmentsAt:i by:-1]; [self _isim_segmentRemovedAt:i];
+    [self _isim_segmentsChanged];
 }
-- (void)removeAllSegments { [_items removeAllObjects]; [self _isim_segmentsRemoved]; _selectedSegmentIndex = UISegmentedControlNoSegment; [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; }
-- (void)setTitle:(NSString *)t forSegmentAtIndex:(NSUInteger)i { if (i < _items.count) { _items[i] = t ?: @""; isim_ui_set_needs_display(); } }
+- (void)removeAllSegments {
+    [_items removeAllObjects]; [_widths removeAllObjects]; [_disabled removeAllObjects]; [self _isim_segmentsRemoved];
+    _selectedSegmentIndex = UISegmentedControlNoSegment; [self _isim_segmentsChanged];
+}
+- (void)setTitle:(NSString *)t forSegmentAtIndex:(NSUInteger)i { if (i < _items.count) { _items[i] = t ?: @""; [self _isim_segmentsChanged]; } }
 - (NSString *)titleForSegmentAtIndex:(NSUInteger)i { return i < _items.count && [_items[i] isKindOfClass:[NSString class]] ? _items[i] : nil; }
-- (void)setImage:(UIImage *)img forSegmentAtIndex:(NSUInteger)i { if (i < _items.count && img) { _items[i] = img; isim_ui_set_needs_display(); } }
+- (void)setImage:(UIImage *)img forSegmentAtIndex:(NSUInteger)i { if (i < _items.count && img) { _items[i] = img; [self _isim_segmentsChanged]; } }
 - (UIImage *)imageForSegmentAtIndex:(NSUInteger)i { return i < _items.count && [_items[i] isKindOfClass:[UIImage class]] ? _items[i] : nil; }
 - (void)setEnabled:(BOOL)e forSegmentAtIndex:(NSUInteger)i { if (e) [_disabled removeObject:@(i)]; else [_disabled addObject:@(i)]; isim_ui_set_needs_display(); }
 - (BOOL)isEnabledForSegmentAtIndex:(NSUInteger)i { return ![_disabled containsObject:@(i)]; }
-- (void)setWidth:(CGFloat)w forSegmentAtIndex:(NSUInteger)i { _widths[@(i)] = @(w); [self setNeedsLayout]; }
+/* 0: as wide as its content, the default */
+- (void)setWidth:(CGFloat)w forSegmentAtIndex:(NSUInteger)i { if (w > 0) _widths[@(i)] = @(w); else [_widths removeObjectForKey:@(i)]; [self _isim_segmentsChanged]; }
 - (CGFloat)_isim_explicitWidthForSegment:(NSUInteger)i { return _widths[@(i)].doubleValue; }
 /* a value change also runs the selected segment's action */
 - (void)_isim_sendEvents:(UIControlEvents)ev withEvent:(UIEvent *)event {
@@ -399,7 +523,12 @@ const NSInteger UISegmentedControlNoSegment = -1;
     NSInteger i = [self _indexAt:[t locationInView:self]];
     _pressedIndex = -1; _thumb.alpha = 1; isim_ui_set_needs_display();
     if (i < 0 || ![self isEnabledForSegmentAtIndex:(NSUInteger)i] || !CGRectContainsPoint(CGRectInset(self.bounds, -20, -20), [t locationInView:self])) return;
-    if (_momentary) { [self _isim_sendEvents:UIControlEventValueChanged withEvent:e]; return; }
+    if (_momentary) {                              /* shows no selection, but tells the action which segment it was */
+        _selectedSegmentIndex = i;
+        [self _isim_sendEvents:UIControlEventValueChanged withEvent:e];
+        if (_momentary) _selectedSegmentIndex = UISegmentedControlNoSegment;
+        return;
+    }
     if (i != _selectedSegmentIndex) { self.selectedSegmentIndex = i; [self _isim_sendEvents:UIControlEventValueChanged withEvent:e]; }
 }
 - (void)cancelTrackingWithEvent:(UIEvent *)e { _pressedIndex = -1; _thumb.alpha = 1; isim_ui_set_needs_display(); }
@@ -412,10 +541,18 @@ const NSInteger UISegmentedControlNoSegment = -1;
     }
     return YES;
 }
+/* The phone keeps the iOS 26 track in a premultiplied 8-bit bitmap, so its fill is rounded there before it is blended. */
+static UIColor *bitmap_color(UIColor *color) {
+    double c[4]; isim_ui_rgba(color, c);
+    double a = round(c[3] * 255);
+    if (a <= 0) return UIColor.clearColor;
+    return [UIColor colorWithRed:round(c[0] * c[3] * 255) / a green:round(c[1] * c[3] * 255) / a blue:round(c[2] * c[3] * 255) / a alpha:a / 255];
+}
 - (void)_isim_drawContent {
     CGSize s = self.bounds.size;
     BOOL glass = isim_ui_glass();
-    fill(UIColor.tertiarySystemFillColor, 0, 0, s.width, s.height, glass ? s.height / 2 : 9, 1);
+    if (glass) fill_pill(self, bitmap_color(UIColor.tertiarySystemFillColor));
+    else { CGRect t = on_pixels(self, self.bounds); fill(UIColor.tertiarySystemFillColor, t.origin.x, t.origin.y, t.size.width, t.size.height, 9, 1); }
     if (glass) {                                   /* iOS 26: no separators; a held selection is glass, a little larger */
         if (_thumb.alpha == 0 && !_thumb.hidden) {
             CGRect r = [_thumb _isim_presentedFrame:NULL radius:NULL];
@@ -442,10 +579,15 @@ const NSInteger UISegmentedControlNoSegment = -1;
             [img _isim_drawInRect:CGRectMake(CGRectGetMidX(r) - is.width / 2, CGRectGetMidY(r) - is.height / 2, is.width, is.height) tint:UIColor.labelColor alpha:a];
         } else {
             UIFont *f = [self _font:sel];
+            BOOL own = [[self _attrs:sel ? UIControlStateSelected : UIControlStateNormal][NSFontAttributeName] isKindOfClass:[UIFont class]];      /* the app's font */
             UIColor *c = [self _attrs:sel ? UIControlStateSelected : (![self isEnabledForSegmentAtIndex:i] || !self.enabled) ? UIControlStateDisabled : UIControlStateNormal][NSForegroundColorAttributeName];
             if (![c isKindOfClass:[UIColor class]]) c = UIColor.labelColor;
             CGSize ts = isim_ui_measure([it description], f, r.size.width - 8, 1);
-            isim_ui_draw_text([it description], f, c, CGRectMake(r.origin.x + 4, CGRectGetMidY(r) - ts.height / 2, r.size.width - 8, ts.height), NSTextAlignmentCenter, 1, a);
+            CGRect at = CGRectMake(r.origin.x + isim_ui_centered(r.size.width, ts.width), r.origin.y + isim_ui_centered(r.size.height, ts.height), ts.width, ts.height);
+            isim_ui_draw_text([it description], f, c, at, NSTextAlignmentLeft, 1, a);
+            /* iOS 26 draws its own font here a little heavier (as at weights 455 and 540) but as wide as the regular and the
+               medium one: once more over it, for the pixels at the strokes' edges */
+            if (isim_ui_glass() && a == 1 && CGColorGetAlpha(c.CGColor) == 1 && !own) isim_ui_draw_text([it description], f, c, at, NSTextAlignmentLeft, 1, sel ? .5 : .85);
         }
     }
 }
@@ -459,20 +601,32 @@ const NSInteger UISegmentedControlNoSegment = -1;
 - (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(s.width > 0 ? s.width : 150, 4); }
 - (void)setProgress:(float)p { _progress = fmaxf(0, fminf(1, p)); isim_ui_set_needs_display(); }
 - (void)setProgress:(float)p animated:(BOOL)a { self.progress = p; }
+/* the bar grows from the leading edge */
+- (CGRect)_barOfWidth:(CGFloat)w {
+    CGSize s = self.bounds.size; CGRect r = CGRectMake(0, 0, w, s.height);
+    return [self _isim_isRTL] ? isim_ui_mirror_rect(r, s.width) : r;
+}
 - (void)_isim_drawContent {
     CGSize s = self.bounds.size; double r = _progressViewStyle == UIProgressViewStyleBar ? 0 : s.height / 2;
     UIImage *track = self.trackImage, *bar = self.progressImage;          /* custom images, stretched */
     if (track || bar) {
-        if (track) [track _isim_drawInRect:CGRectMake(0, 0, s.width, s.height) tint:nil alpha:1];
-        if (bar && _progress > 0) [bar _isim_drawInRect:CGRectMake(0, 0, s.width * _progress, s.height) tint:nil alpha:1];
-        if (track && bar) return;
-        if (!track) fill(_trackTintColor ?: UIColor.tertiarySystemFillColor, 0, 0, s.width, s.height, r, 1);
-        if (!bar && _progress > 0) fill(_progressTintColor ?: tint_of(self), 0, 0, s.width * _progress, s.height, r, 1);
-        if (!track && bar && _progress > 0) [bar _isim_drawInRect:CGRectMake(0, 0, s.width * _progress, s.height) tint:nil alpha:1];
+        CGRect done = [self _barOfWidth:s.width * _progress];
+        if (track) [track _isim_drawInRect:self.bounds tint:nil alpha:1];
+        else fill(_trackTintColor ?: UIColor.tertiarySystemFillColor, 0, 0, s.width, s.height, r, 1);
+        if (_progress <= 0) return;
+        if (bar) [bar _isim_drawInRect:done tint:nil alpha:1];
+        else fill(_progressTintColor ?: tint_of(self), done.origin.x, 0, done.size.width, s.height, r, 1);
         return;
     }
-    fill(_trackTintColor ?: (_progressViewStyle == UIProgressViewStyleBar ? UIColor.clearColor : UIColor.tertiarySystemFillColor), 0, 0, s.width, s.height, r, 1);
-    if (_progress > 0) fill(_progressTintColor ?: tint_of(self), 0, 0, s.width * _progress, s.height, r, 1);
+    CGRect t = on_pixels(self, self.bounds), f = on_pixels(self, [self _barOfWidth:round(s.width * _progress)]);   /* the bar ends on a whole point */
+    fill(_trackTintColor ?: (_progressViewStyle == UIProgressViewStyleBar ? UIColor.clearColor : (isim_ui_glass() ? UIColor.systemFillColor : UIColor.tertiarySystemFillColor)), t.origin.x, t.origin.y, t.size.width, t.size.height, r, 1);
+    if (f.size.width > 0) fill(_progressTintColor ?: tint_of(self), f.origin.x, f.origin.y, f.size.width, f.size.height, r, 1);
+    if (f.size.width > 0 && isim_ui_glass() && f.size.height > 0) {     /* the bar is a trace darker at its top (measured on a phone, in every colour) */
+        const double shade[8] = { 0, 0, 0, .02, 0, 0, 0, 0 }, at[2] = { 0, 1 };
+        isim_path_begin(); isim_path_rect(f.origin.x, f.origin.y, f.size.width, f.size.height, r);
+        isim_path_gradient(0, 0, (const double[]){ 0, f.origin.y, 0, CGRectGetMaxY(f) }, 2, at, shade, 1, 0, NULL);
+        isim_path_begin();
+    }
 }
 @end
 
@@ -592,7 +746,7 @@ BOOL isim_ui_display_links_active(void) { for (CADisplayLink *l in display_links
 }
 - (BOOL)_progressShown { UIPageControlProgress *p = self.progress; return p && p.progressVisible; }
 - (CGSize)sizeForNumberOfPages:(NSInteger)n {
-    CGFloat along = n > 0 ? n * 16 + 16 + ([self _progressShown] ? 16 : 0) : 0;
+    CGFloat along = n > 0 ? n * (isim_ui_glass() ? 17.67 : 16) + 16 + ([self _progressShown] ? 16 : 0) : 0;
     return [self _vertical] ? CGSizeMake(n > 0 ? 26 : 0, along) : CGSizeMake(along, 26);
 }
 - (CGSize)intrinsicContentSize { return [self sizeForNumberOfPages:_numberOfPages]; }
@@ -607,9 +761,10 @@ BOOL isim_ui_display_links_active(void) { for (CADisplayLink *l in display_links
 /* the indicators' rects along the axis (the current one stretched while a progress shows) */
 - (CGRect)_indicatorRect:(NSInteger)i {
     CGSize s = self.bounds.size; BOOL v = [self _vertical], prog = [self _progressShown];
-    double extra = prog ? 16 : 0, total = _numberOfPages * 16 - 9 + extra, len = v ? s.height : s.width, start = (len - total) / 2;
+    double pitch = isim_ui_glass() ? 17.67 : 16;
+    double extra = prog ? 16 : 0, total = (_numberOfPages - 1) * pitch + 7 + extra, len = v ? s.height : s.width, start = (len - total) / 2;
     NSInteger k = [self _reversed] ? _numberOfPages - 1 - i : i, cur = [self _reversed] ? _numberOfPages - 1 - _currentPage : _currentPage;
-    double pos = start + k * 16 + (prog && k > cur ? extra : 0), size = 7 + (prog && i == _currentPage ? extra : 0), cross = (v ? s.width : s.height) / 2 - 3.5;
+    double pos = start + k * pitch + (prog && k > cur ? extra : 0), size = 7 + (prog && i == _currentPage ? extra : 0), cross = (v ? s.width : s.height) / 2 - 3.5;
     return v ? CGRectMake(cross, pos, 7, size) : CGRectMake(pos, cross, size, 7);
 }
 - (NSInteger)_pageAt:(CGPoint)p {
@@ -670,7 +825,8 @@ BOOL isim_ui_display_links_active(void) { for (CADisplayLink *l in display_links
             continue;
         }
         double rgba[4]; isim_ui_rgba(c, rgba);
-        isim_gfx_fill_ellipse(r.origin.x, r.origin.y, 7, 7, rgba);
+        double pad = isim_ui_glass() && cur ? .5 : 0;
+        isim_gfx_fill_ellipse(r.origin.x - pad, r.origin.y - pad, 7 + 2 * pad, 7 + 2 * pad, rgba);
     }
 }
 @end

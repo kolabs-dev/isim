@@ -24,8 +24,11 @@ void isim_set_phone_compatibility_mode(void);         /* iPhone-only app on an i
 int isim_os_version(void);                            /* the iOS version isim emulates (--os): major*10000 + minor*100 + patch */
 void isim_gfx_glass(double x, double y, double w, double h, double r, const double *tint, int flags);   /* Liquid Glass; flags 1 dark, 2 clear, 4 no shadow, 8 pressed */
 /* several glass shapes (5 doubles each: x y w h corner) that merge when closer than `spacing`; tints 4 each or NULL,
-   pressed per shape or NULL (UIGlassContainerEffect) */
+   pressed per shape or NULL (UIGlassContainerEffect); flags 32: each is instead the pill of a selected tab on the glass that is there,
+   `spacing` 0 to 1 how much of it */
 void isim_gfx_glass_shapes(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags);
+/* a view's own glass over a box, for ink and thin fills on it: beyond is how far nx by ny parts of it lie outside of 0...1 (b, g, r) */
+void isim_gfx_glass_ground(double x, double y, double w, double h, int dark, const float *beyond, int nx, int ny);
 int isim_set_orientation(int interfaceOrientation);   /* the screen takes this UIInterfaceOrientation; 1 if it changed */
 int isim_device_orientation(void);                    /* current UIDeviceOrientation */
 int isim_device_fold_state(void);                     /* 0 not foldable, 1 folded (or letterboxed on the inner display), 2 unfolded */
@@ -48,10 +51,17 @@ void isim_gfx_clip_path(void);
 double isim_gfx_get_alpha(void);
 /* blurs what is drawn under the rounded rect by `radius` points (materials / UIVisualEffectView) */
 void isim_gfx_backdrop_blur(double x, double y, double w, double h, double corner, double radius);
+/* The filter holds the luminance multiplier, offset and chroma multiplier. */
+void isim_gfx_backdrop_material(double x, double y, double w, double h, double r, double radius, const double *filter);
+/* the selected tab's pill on a bar's glass; part 0..1: how much of it is there */
+/* An iOS 26 system material (host.c). 0: the backdrop cannot be read (a PDF page) and nothing was drawn. */
+int isim_gfx_backdrop_tone(double x, double y, double w, double h, double r, double sigma, const double *tone);
+int isim_gfx_backdrop_tones(double x, double y, double w, double h, double r, double sigma, const double *tone, double share, const double *more);   /* more: sigma, tone */
 void isim_gfx_push_group(void);
 void isim_gfx_pop_group(double alpha);
 void isim_gfx_pop_group_masked(double alpha);   /* after push_group (content) + push_group (mask): content through the mask's alpha */
-void isim_gfx_set_blend(int mode);   /* until restore: 0 over, 1 add, 2 subtract, 3 multiply, 4 screen, 5 replace */
+void isim_gfx_set_blend(int mode);   /* until restore: 0 over, 1 add, 2 difference, 3 multiply, 4 screen, 5 replace,
+                                        6 take away but never past black (fills and groups only) */
 void isim_path_begin(void);
 void isim_path_move(double x, double y);
 void isim_path_line(double x, double y);
@@ -61,8 +71,10 @@ void isim_path_close(void);
 void isim_path_rect(double x, double y, double w, double h, double r);
 /* rounded rect with a radius per corner (top-left, top-right, bottom-left, bottom-right) */
 void isim_path_corners(double x, double y, double w, double h, const double *radii);
-/* rounded-rect corners from now on: 1 continuous (the default), 0 circular, -1 unchanged; returns the previous */
+/* rounded-rect corners from now on: 1 continuous (the default), 0 circular, 2 a glass panel's, -1 unchanged; returns the previous */
 int isim_gfx_corner_curve(int continuous);
+/* the most room the sides of a shape give its upper and lower continuous corners from now on (0: half the shape) */
+void isim_gfx_corner_room(double upper, double lower);
 void isim_path_fill(const double *rgba);
 void isim_path_stroke(double lw, const double *rgba);
 /* stroke style of the graphics state: cap 0 butt 1 round 2 square; join 0 miter 1 round 2 bevel; dash lengths (ndash 0 = solid) */
@@ -75,6 +87,8 @@ void isim_path_set_fill_rule(int even_odd);
 void isim_path_gradient(int mode, int kind, const double *geom, int n, const double *locs, const double *rgba, int extend, double lw, const double *_Nullable matrix);
 void isim_text_measure(const char *utf8, double size, double weight, int mono, double maxw, int lines, double *w, double *h);
 void isim_text_end_point(const char *utf8, double size, double weight, int mono, double maxw, double *x, double *y);
+void isim_text_draw_box(const char *text, const double box[4], double size, double weight,
+                        int style, int align, int lines, const double *rgba);
 void isim_text_draw(const char *utf8, double x, double y, double w, double size, double weight, int mono, int align, int lines, const double *rgba);
 /* text with a font family (NULL = system font); fonts registered by the app or installed on the host.
    mono is a style mask: ISIM_TEXT_MONO, ISIM_TEXT_ITALIC, ISIM_TEXT_TABULAR (monospaced digits); 0 / 1 as before */
@@ -113,6 +127,9 @@ void isim_image_draw(int handle, double x, double y, double w, double h, const d
 void isim_image_draw_symbol(int handle, double x, double y, double w, double h, const double *tint_rgba, double alpha, int weight);
 /* symbol rendering modes: layers (2: glyph in an enclosure, else 1) and drawing with rgba[8] (primary, secondary) */
 int isim_image_symbol_layers(int handle);
+/* a symbol's image on iOS: width, height and baseline above the bottom, in points; scale 1 small, 2 medium, 3 large.
+   For the legacy design use scale 0 and pass the already scaled point size. Returns 0 if unknown. */
+int isim_image_symbol_size(int handle, double pt, int weight, int scale, double size[3]);
 void isim_image_draw_symbol_layered(int handle, double x, double y, double w, double h, const double *rgba2, double alpha, int weight);
 int isim_image_is_template(int handle);
 void isim_image_free(int handle);
@@ -307,6 +324,9 @@ void isim_audio_input_stop(void);
    pop a group as a blurred, tinted, offset drop shadow of its alpha */
 void isim_image_draw_quad(int handle, const double *quad, double alpha);
 void isim_gfx_pop_group_shadow(const double *rgba, double radius, double dx, double dy);
+/* the same with a group that reaches as far past the clip as the shadow does; both calls take the same radius and offset */
+void isim_gfx_push_shadow_group(double radius, double dx, double dy);
+void isim_gfx_pop_shadow_group(const double *rgba, double radius, double dx, double dy);
 int isim_gfx_screen_snapshot(double x, double y, double w, double h);   /* what is on the target under the rect (the last frame) */
 void isim_gfx_pop_group_tinted(const double *rgba, double alpha);       /* group painted with its pixels multiplied by rgba */
 /* group painted through SwiftUI-style effects (colour matrix, blur, drop shadow of its alpha, blend mode; layout of
