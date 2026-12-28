@@ -417,7 +417,7 @@ struct _ListExtras {
     }
     if x.editing && x.selection == nil && !row.selectionAction { row.action = nil }          // no navigation while editing
     row.persistentHighlight = selected && x.selection?.multi == false && !x.editing
-    row.backgroundColor = row.persistentHighlight ? .systemGray4 : nil
+    row.backgroundColor = row.persistentHighlight ? .systemGray4 : row.restingBackground
     // leading control in edit mode: delete (minus) or selection circle
     let leadKey = list.path + "|lead\(index)"
     if x.editing, info.delete != nil || (x.selection?.multi == true && info.tag != nil && info.selectable) {

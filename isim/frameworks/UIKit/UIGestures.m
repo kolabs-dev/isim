@@ -20,8 +20,10 @@
     return self;
 }
 /* discrete: recognized once the finger has travelled 40 pt along an allowed direction, mostly straight, within 0.6 s */
+- (CGPoint)locationInView:(UIView *)view { return [self.view.window convertPoint:self.lastPoint toView:view]; }
 - (void)_isim_touch:(UITouch *)touch phase:(UITouchPhase)phase event:(UIEvent *)event {
     CGPoint p = [touch locationInView:self.view.window];
+    if (phase == UITouchPhaseCancelled) { self.state = UIGestureRecognizerStateFailed; return; }
     if (phase == UITouchPhaseBegan) { self.startPoint = p; self.startTime = touch.timestamp; self.state = UIGestureRecognizerStatePossible; self.lastPoint = p; return; }
     if (self.state != UIGestureRecognizerStatePossible) { if (phase == UITouchPhaseEnded) self.state = UIGestureRecognizerStatePossible; return; }
     double dx = p.x - self.startPoint.x, dy = p.y - self.startPoint.y, dt = touch.timestamp - self.startTime;

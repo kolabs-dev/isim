@@ -193,7 +193,7 @@ final class _GridLayoutNode: _Node {
                 g.mountedKeys.insert(r.node.viewKey)
                 if rowView.superview !== view { view.addSubview(rowView) }
                 rowView.frame = r.node.frame
-                for (k, c) in cells.enumerated() { g.mount(c.node, in: rowView, order: k) }
+                g.mountSiblings(cells.map { $0.node }, in: rowView)
             } else { g.mount(r.node, in: view, order: i) }
         }
     }

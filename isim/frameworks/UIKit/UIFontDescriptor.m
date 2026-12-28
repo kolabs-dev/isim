@@ -1,8 +1,8 @@
 /* isim UIKit (ARC): UIFontDescriptor — an attribute dictionary with Apple's keys, and the UIFont it describes.
  * A font's descriptor carries its name, size, text style (Dynamic Type), traits (symbolic traits, weight, design)
  * and features (monospaced digits); UIFont(descriptor:size:) turns them back into a font: bold / weights, italic,
- * monospaced, tabular digits, the serif design (the host's serif face) are drawn; the rounded design and widths use
- * the default face (adapted). */
+ * monospaced, tabular digits and the serif design (the host's serif face) are drawn. System widths are adapted with a
+ * horizontal stretch of the bundled face. */
 #import "UIKitPrivate.h"
 #import <UIKit/UIFontDescriptor.h>
 
@@ -38,6 +38,9 @@ static BOOL has_tabular_feature(NSArray *features) {
     return NO;
 }
 
+static uint32_t width_trait(UIFont *f) {
+    return f._isim_width < 0 ? UIFontDescriptorTraitCondensed : f._isim_width > 0 ? UIFontDescriptorTraitExpanded : 0;
+}
 static uint32_t leading_trait(UIFont *f) {
     return f._isim_leadingChange < 0 ? UIFontDescriptorTraitTightLeading : f._isim_leadingChange > 0 ? UIFontDescriptorTraitLooseLeading : 0;
 }
@@ -74,7 +77,9 @@ static uint32_t leading_trait(UIFont *f) {
     NSDictionary *old = _attrs[UIFontDescriptorTraitsAttribute];
     if ([old isKindOfClass:NSDictionary.class]) {
         traits[kDesignTrait] = old[kDesignTrait];
-        if (!((t ^ self.symbolicTraits) & UIFontDescriptorTraitBold)) traits[UIFontWeightTrait] = old[UIFontWeightTrait];
+        uint32_t changed = t ^ self.symbolicTraits;
+        if (!(changed & UIFontDescriptorTraitBold)) traits[UIFontWeightTrait] = old[UIFontWeightTrait];
+        if (!(changed & (UIFontDescriptorTraitCondensed | UIFontDescriptorTraitExpanded))) traits[UIFontWidthTrait] = old[UIFontWidthTrait];
     }
     return [self _with:UIFontDescriptorTraitsAttribute value:traits];
 }
@@ -108,7 +113,7 @@ static uint32_t leading_trait(UIFont *f) {
     if ([traits isKindOfClass:NSDictionary.class] && traits[UIFontSymbolicTrait]) return [traits[UIFontSymbolicTrait] unsignedIntValue];
     UIFont *f = [UIFont fontWithDescriptor:self size:0];
     return (f._isim_weight >= UIFontWeightBold ? UIFontDescriptorTraitBold : 0) | (f._isim_italic ? UIFontDescriptorTraitItalic : 0) |
-           (f._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (f._isim_family && !f._isim_design ? 0 : UIFontDescriptorTraitUIOptimized) | leading_trait(f);
+           (f._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (f._isim_family && !f._isim_design ? 0 : UIFontDescriptorTraitUIOptimized) | width_trait(f) | leading_trait(f);
 }
 - (NSString *)postscriptName {
     NSString *n = _attrs[UIFontDescriptorNameAttribute];
@@ -155,10 +160,10 @@ static UIFont *font_for_family(NSString *family, CGFloat size) {
     if (!f && family.length) f = font_for_family(family, s);
     if (!f) f = [UIFont systemFontOfSize:s];
     NSDictionary *traits = [a[UIFontDescriptorTraitsAttribute] isKindOfClass:NSDictionary.class] ? a[UIFontDescriptorTraitsAttribute] : nil;
-    NSNumber *sym = traits[UIFontSymbolicTrait], *weight = traits[UIFontWeightTrait];
+    NSNumber *sym = traits[UIFontSymbolicTrait], *weight = traits[UIFontWeightTrait], *width = traits[UIFontWidthTrait];
     NSString *design = traits[kDesignTrait];
     BOOL tabular = f._isim_tabular || has_tabular_feature(a[UIFontDescriptorFeatureSettingsAttribute]);
-    if (!sym && !weight && !design && tabular == f._isim_tabular) return f;
+    if (!sym && !weight && !design && tabular == f._isim_tabular) return width ? [f _isim_fontWithWidth:width.doubleValue] : f;
     CGFloat w = weight ? weight.doubleValue : f._isim_weight;
     BOOL italic = f._isim_italic, mono = f._isim_mono;
     if (sym) {
@@ -171,6 +176,12 @@ static UIFont *font_for_family(NSString *family, CGFloat size) {
     if ([design isEqualToString:UIFontDescriptorSystemDesignMonospaced]) mono = YES;
     else if (design) mono = NO;
     if ([design isEqualToString:UIFontDescriptorSystemDesignDefault]) design = nil;
+    uint32_t proportion = sym.unsignedIntValue & (UIFontDescriptorTraitCondensed | UIFontDescriptorTraitExpanded);
+    if ((width || proportion) && !mono && !design) {
+        CGFloat value = width ? width.doubleValue : proportion == UIFontDescriptorTraitCondensed ? UIFontWidthCondensed :
+                        proportion == UIFontDescriptorTraitExpanded ? UIFontWidthExpanded : UIFontWidthStandard;
+        f = [f _isim_fontWithWidth:value];
+    }
     f = [f _isim_variantWeight:w italic:italic mono:mono tabular:tabular design:design];
     uint32_t leading = sym.unsignedIntValue & (UIFontDescriptorTraitTightLeading | UIFontDescriptorTraitLooseLeading);
     return sym ? [f _isim_fontWithLeadingChange:leading == UIFontDescriptorTraitTightLeading ? -2 : leading == UIFontDescriptorTraitLooseLeading ? 2 : 0] : f;
@@ -184,8 +195,9 @@ static UIFont *font_for_family(NSString *family, CGFloat size) {
     NSString *style = isim_ui_font_text_style(self);
     if (style) a[UIFontDescriptorTextStyleAttribute] = style;
     UIFontDescriptorSymbolicTraits t = (self._isim_weight >= UIFontWeightBold ? UIFontDescriptorTraitBold : 0) | (self._isim_italic ? UIFontDescriptorTraitItalic : 0) |
-                                       (self._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (self._isim_family && !self._isim_design ? 0 : UIFontDescriptorTraitUIOptimized) | leading_trait(self);
+                                       (self._isim_mono ? UIFontDescriptorTraitMonoSpace : 0) | (self._isim_family && !self._isim_design ? 0 : UIFontDescriptorTraitUIOptimized) | width_trait(self) | leading_trait(self);
     NSMutableDictionary *traits = [@{UIFontSymbolicTrait: @(t), UIFontWeightTrait: @(self._isim_weight)} mutableCopy];
+    if (self._isim_width) traits[UIFontWidthTrait] = @(self._isim_width);
     if (self._isim_design) traits[kDesignTrait] = self._isim_design;
     a[UIFontDescriptorTraitsAttribute] = traits;
     if (self._isim_tabular) a[UIFontDescriptorFeatureSettingsAttribute] = @[@{UIFontFeatureTypeIdentifierKey: @6, UIFontFeatureSelectorIdentifierKey: @0}];
@@ -197,6 +209,7 @@ static UIFont *font_for_family(NSString *family, CGFloat size) {
     extern NSArray<NSString *> *isim_ui_app_font_faces(NSString *family);
     return isim_ui_ios_font_families()[family] ?: isim_ui_app_font_faces(family);
 }
-/* widths: the default width (adapted; no condensed / expanded face) */
-+ (UIFont *)systemFontOfSize:(CGFloat)s weight:(UIFontWeight)w width:(UIFontWidth)width { return [self systemFontOfSize:s weight:w]; }
++ (UIFont *)systemFontOfSize:(CGFloat)s weight:(UIFontWeight)w width:(UIFontWidth)width {
+    return [[self systemFontOfSize:s weight:w] _isim_fontWithWidth:width];
+}
 @end

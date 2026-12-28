@@ -434,12 +434,11 @@ public struct DisclosureGroup<Label: View, Content: View>: View, _PrimitiveView 
         }
         let open = binding.wrappedValue
         let inList = ctx.environment._inList
-        let tint = ctx.environment._tint ?? .accentColor
         let header = HStack {
             _NodeView(node: _resolve(label, ctx.child("label").with { $0._inList = inList }))
             Spacer()
             Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(inList ? tint : tint).rotationEffect(.degrees(open ? 90 : 0))
+                .foregroundStyle(.tint).rotationEffect(.degrees(open ? 90 : 0))
         }
         let headerNode = _ButtonNode(path: ctx.path + "/header", child: _resolve(header.foregroundStyle(.primary), ctx.child("hdr")),
                                      action: { withAnimation(.easeInOut(duration: 0.2)) { binding.wrappedValue.toggle() } }, inList: inList, enabled: ctx.environment.isEnabled)
@@ -847,9 +846,10 @@ struct _BorderedButtonBody: View {
             }
         }()
         let fill: Color = prominent ? (configuration.role == .destructive ? .red : (tint ?? .accentColor)) : Color("fill") { .tertiarySystemFill }
+        let ink: Color = prominent ? .white : (configuration.role == .destructive ? .red : (tint ?? .accentColor))
         let label = configuration.label
             .font(size == .large || size == .extraLarge ? .body.weight(prominent ? .semibold : .regular) : nil)
-            .foregroundStyle(prominent ? Color.white : (configuration.role == .destructive ? .red : (tint ?? .accentColor)))
+            ._env { $0._setControlForeground(ink) }
             .padding(.horizontal, shape.kind == .circle ? v : h).padding(.vertical, v)
         return Group {
             switch shape.kind {
@@ -894,7 +894,9 @@ extension View {
 }
 /// Called by Button: a primitive style in the environment builds the button.
 @MainActor func _primitiveButton<L: View>(_ label: L, role: ButtonRole?, action: @escaping () -> Void, _ ctx: _Context) -> _Node? {
-    guard let style = ctx.environment._primitiveButtonStyle, !ctx.environment._inList else { return nil }
+    guard let style = ctx.environment._primitiveButtonStyle else { return nil }
     let body = style.make(PrimitiveButtonStyleConfiguration(role: role, label: .init(make: { c in _resolve(label, c.with { $0._primitiveButtonStyle = nil }) }), action: action))
-    return _resolve(body, ctx.child("pstyle").with { $0._primitiveButtonStyle = nil })
+    let node = _resolve(body, ctx.child("pstyle").with { $0._primitiveButtonStyle = nil })
+    if ctx.environment._inList { node.rowAction = nil }
+    return node
 }

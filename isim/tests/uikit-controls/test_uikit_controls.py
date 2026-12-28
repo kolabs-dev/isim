@@ -9,4 +9,10 @@ from isimtest import need_apps, selftest
 @pytest.mark.os_matrix
 def test_uikit_controls(device_data, ios):
     need_apps("UIKitControlsTest")
-    selftest("UIKitControlsTest", data=device_data, os_version=ios[0])
+    selftest("UIKitControlsTest", data=device_data, os_version=ios[0],
+             env={"ISIM_DEVICE": ios[1] or "iphone16pro"})
+
+
+def test_controls_at_2x(device_data):
+    need_apps("UIKitControlsTest")
+    selftest("UIKitControlsTest", data=device_data, os_version="27", env={"ISIM_DEVICE": "iphonese"})

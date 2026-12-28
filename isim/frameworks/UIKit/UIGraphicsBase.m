@@ -87,6 +87,9 @@ UIOffset UIOffsetFromString(NSString *s) { double v[2]; numbers(s, v, 2); return
 /* ================= UIColor ================= */
 @implementation UIColor {
     double _c[4];
+    unsigned char _displayRed;
+    BOOL _backingPalette;
+    BOOL _zeroRedPalette;
     UIColor * (^_provider)(UITraitCollection *);
     CGColorRef _cg;
     UIColor *_lastResolved;          /* keeps the CGColor of a dynamic color's last resolution alive */
@@ -129,22 +132,86 @@ UIOffset UIOffsetFromString(NSString *s) { double v[2]; numbers(s, v, 2); return
 - (instancetype)initWithDynamicProvider:(UIColor * (^)(UITraitCollection *))p { if ((self = [super init])) _provider = [p copy]; return self; }
 - (void)dealloc { if (_cg) CGColorRelease(_cg); }
 + (UIColor *)colorWithRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a { return [[self alloc] initWithRed:r green:g blue:b alpha:a]; }
-+ (UIColor *)colorWithDisplayP3Red:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a { return [self colorWithRed:r green:g blue:b alpha:a]; }
++ (UIColor *)colorWithDisplayP3Red:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a { return [[self alloc] initWithDisplayP3Red:r green:g blue:b alpha:a]; }
 + (UIColor *)colorWithWhite:(CGFloat)w alpha:(CGFloat)a { return [[self alloc] initWithWhite:w alpha:a]; }
 + (UIColor *)colorWithHue:(CGFloat)h saturation:(CGFloat)s brightness:(CGFloat)b alpha:(CGFloat)a { return [[self alloc] initWithHue:h saturation:s brightness:b alpha:a]; }
-+ (UIColor *)colorWithCGColor:(CGColorRef)cg { if (!cg) return [self clearColor]; double c[4]; isim_cg_color_rgba(cg, c); return [self colorWithRed:c[0] green:c[1] blue:c[2] alpha:c[3]]; }
++ (UIColor *)colorWithCGColor:(CGColorRef)cg {
+    if (!cg) return [self clearColor];
+    /* Use the source components before CoreGraphics clips them for drawing. */
+    if (CGColorGetNumberOfComponents(cg) == 4) {
+        CFStringRef name = CGColorSpaceGetName(CGColorGetColorSpace(cg));
+        const CGFloat *v = CGColorGetComponents(cg);
+        if (v && name && (CFEqual(name, kCGColorSpaceSRGB) || CFEqual(name, kCGColorSpaceExtendedSRGB)))
+            return [self colorWithRed:v[0] green:v[1] blue:v[2] alpha:v[3]];
+        if (v && name && (CFEqual(name, kCGColorSpaceDisplayP3) || CFEqual(name, kCGColorSpaceExtendedDisplayP3)))
+            return [self colorWithDisplayP3Red:v[0] green:v[1] blue:v[2] alpha:v[3]];
+    }
+    double c[4]; isim_cg_color_rgba(cg, c);
+    return [self colorWithRed:c[0] green:c[1] blue:c[2] alpha:c[3]];
+}
 + (UIColor *)colorWithDynamicProvider:(UIColor * (^)(UITraitCollection *))p { return [[self alloc] initWithDynamicProvider:p]; }
 
-static UIColor *rgb255(int r, int g, int b, double a) { return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a]; }
+/* On a P3 display a saturated cyan or blue has two nonzero P3 channels
+   whose difference gives zero sRGB red. After byte quantisation negative
+   differences clip to black. Estimate the central colour without adding
+   noise, retaining the requested components for colour APIs and exports. */
+static double palette_linear(double x) {
+    return x <= .04045 ? x / 12.92 : pow((x + .055) / 1.055, 2.4);
+}
+static double palette_code(double x) {
+    return x <= .0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - .055;
+}
+static unsigned char palette_red(double green, BOOL shaded) {
+    /* D65 sRGB -> Display P3. Blue has zero weight in both equations. */
+    double light = palette_linear(green);
+    double r = 255 * palette_code(.177538031 * light), g = 255 * palette_code(.966805801 * light);
+    double dr = r - floor(r), dg = g - floor(g);
+    /* Visit the four enclosing P3 codes from lowest to highest red
+       after conversion. The red step outweighs the green step. For a
+       flat tint average the middle half as a guard against outliers.
+       Across a shade the weights vary continuously. Use the clipped
+       mean, bounded by the median so a minority of bright returns
+       cannot lift a channel whose most likely value is still zero. */
+    double sum = 0, p = 0, median = 0;
+    for (int i = 0; i < 2; i++) for (int j = 1; j >= 0; j--) {
+        double q = p + (i ? dr : 1 - dr) * (j ? dg : 1 - dg);
+        double w = shaded ? q - p : 2 * (fmin(.75, q) - fmax(.25, p));
+        if (w > 0) {
+            double x = palette_linear((floor(r) + i) / 255);
+            double y = palette_linear((floor(g) + j) / 255);
+            double red = palette_code(fmax(0, 1.224940176 * x - .224940176 * y));
+            sum += w * red;
+            if (p < .5 && q >= .5) median = red;
+        }
+        p = q;
+    }
+    return (unsigned char)lround(255 * (shaded ? fmin(sum, median) : sum));
+}
+static unsigned char display_red_floor(double green) { return palette_red(green, NO); }
+/* Only the system palette has a display appearance. An app's explicit
+   sRGB and extended colours are exact, including at the gamut boundary. */
+static UIColor *rgb255(int r, int g, int b, double a) {
+    UIColor *c = [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
+    c->_backingPalette = a == 1;
+    if (!r && g && a == 1) {
+        c->_zeroRedPalette = YES;
+        c->_displayRed = display_red_floor(c->_c[1]);
+    }
+    return c;
+}
 static UIColor *dyn(UIColor *light, UIColor *dark) {
-    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) { return t.userInterfaceStyle == UIUserInterfaceStyleDark ? dark : light; }];
+    UIColor *c = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) { return t.userInterfaceStyle == UIUserInterfaceStyleDark ? dark : light; }];
+    c->_backingPalette = light && dark && light->_backingPalette && dark->_backingPalette;
+    return c;
 }
 /* with Increase Contrast (accessibilityContrast high) variants, per Apple's Human Interface Guidelines */
 static UIColor *dyn4(UIColor *light, UIColor *dark, UIColor *lightHC, UIColor *darkHC) {
-    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+    UIColor *c = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
         BOOL d = t.userInterfaceStyle == UIUserInterfaceStyleDark, hc = t.accessibilityContrast == UIAccessibilityContrastHigh;
         return d ? (hc ? darkHC : dark) : (hc ? lightHC : light);
     }];
+    c->_backingPalette = light && dark && light->_backingPalette && dark->_backingPalette;
+    return c;
 }
 #define FIXED(name, expr) + (UIColor *)name { static UIColor *c; if (!c) c = (expr); return c; }
 FIXED(blackColor, [UIColor colorWithWhite:0 alpha:1]) FIXED(darkGrayColor, [UIColor colorWithWhite:1.0 / 3 alpha:1])
@@ -202,7 +269,11 @@ FIXED(systemGray6Color, dyn4(rgb255(242, 242, 247, 1), rgb255(28, 28, 30, 1), rg
 + (UIColor *)tintColor { extern UIColor *isim_ui_accent_color(void); return isim_ui_accent_color() ?: [self systemBlueColor]; }
 FIXED(labelColor, dyn(rgb255(0, 0, 0, 1), rgb255(255, 255, 255, 1)))
 FIXED(secondaryLabelColor, dyn4(rgb255(60, 60, 67, 0.6), rgb255(235, 235, 245, 0.6), rgb255(60, 60, 67, 0.8), rgb255(235, 235, 245, 0.7)))
-FIXED(tertiaryLabelColor, dyn4(rgb255(60, 60, 67, 0.3), rgb255(235, 235, 245, 0.3), rgb255(60, 60, 67, 0.7), rgb255(235, 235, 245, 0.55)))
+/* The standard-contrast glass palette uses an eight-bit alpha in both appearances.
+   0.3 instead of 76/255 shifts the last bit of a translucent fill on a solid surface. */
+FIXED(tertiaryLabelColor, dyn4(rgb255(60, 60, 67, isim_ui_glass() ? 76 / 255. : .3),
+                              rgb255(235, 235, 245, isim_ui_glass() ? 76 / 255. : .3),
+                              rgb255(60, 60, 67, .7), rgb255(235, 235, 245, .55)))
 FIXED(quaternaryLabelColor, dyn4(rgb255(60, 60, 67, 45 / 255.), rgb255(235, 235, 245, 40 / 255.), rgb255(60, 60, 67, 0.55), rgb255(235, 235, 245, 0.4)))
 + (UIColor *)linkColor { return [self systemBlueColor]; }
 + (UIColor *)placeholderTextColor { return [self tertiaryLabelColor]; }
@@ -230,14 +301,99 @@ FIXED(lightTextColor, [UIColor colorWithWhite:1 alpha:0.6]) FIXED(darkTextColor,
 }
 - (UIColor *)_resolved { return _provider ? [self resolvedColorWithTraitCollection:isim_ui_current_traits()] : self; }
 - (BOOL)_isim_isDynamic { return _provider != nil; }
-void isim_ui_rgba(UIColor *c, double out[4]) {
-    if (!c) { out[0] = out[1] = out[2] = out[3] = 0; return; }
+/* Opaque literals can contribute to the blur without display resolution.
+   Never evaluate an app's dynamic provider in this extra pass. */
+int isim_ui_palette_sample(UIColor *c, double *out) {
+    if (object_getClass(c) != UIColor.class || (c->_provider && !c->_backingPalette)) return 0;
+    UIColor *r = [c _resolved];
+    if (!r || r->_c[3] != 1) return 0;
+    for (int i = 0; i < 3; ++i) if (!(r->_c[i] >= 0 && r->_c[i] <= 1)) return 0;
+    memcpy(out, r->_c, sizeof r->_c);
+    return r->_backingPalette ? 2 : 1;
+}
+/* A wide material can put its opaque backing on an 8-bit P3 surface.
+   Integrate independent, triangular one-code quantization noise about
+   the nominal P3 value. As with display ramps, approximate compression
+   at the bright end by half a code. */
+void isim_ui_resolve_plate(double *c, double gain) {
+    double r = palette_linear(c[0]), g = palette_linear(c[1]), b = palette_linear(c[2]);
+    if (r == g && g == b) return;
+    double p[3] = { .822461969 * r + .177538031 * g,
+                    .033194199 * r + .966805801 * g,
+                    .017082631 * r + .072397441 * g + .910519928 * b };
+    double v[3][3], w[3][3], mass[3][256] = {{0}}, sum[3] = {0}, sq[3] = {0};
+    for (int k = 0; k < 3; ++k) {
+        double x = 254.5 * palette_code(p[k]), q = round(x), f = x - q;
+        w[k][0] = .5 * (.5 - f) * (.5 - f);
+        w[k][1] = .75 - f * f;
+        w[k][2] = .5 * (.5 + f) * (.5 + f);
+        for (int j = 0; j < 3; ++j) v[k][j] = palette_linear(fmin(255, fmax(0, q + j - 1)) / 255);
+    }
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) for (int k = 0; k < 3; ++k) {
+        double weight = w[0][i] * w[1][j] * w[2][k];
+        double y[3] = { 1.224940176 * v[0][i] - .224940176 * v[1][j],
+                        1.042056955 * v[1][j] - .042056955 * v[0][i],
+                        1.098273601 * v[2][k] - .019637555 * v[0][i] - .078636046 * v[1][j] };
+        for (int h = 0; h < 3; ++h) {
+            int code = (int)round(255 * palette_code(fmin(1, fmax(0, y[h]))));
+            mass[h][code] += weight;
+            sum[h] += weight * code;
+            sq[h] += weight * code * code;
+        }
+    }
+    /* A median minimizes absolute error on narrow peaks. As the spread
+       grows to two codes, approach the mean to retain the light from a
+       clipped tail. Mix with the original before final byte rounding. */
+    for (int k = 0; k < 3; ++k) {
+        double p = 0;
+        int mid = 0;
+        while (mid < 255 && (p += mass[k][mid]) < .5) ++mid;
+        double spread = sqrt(fmax(0, sq[k] - sum[k] * sum[k]));
+        double code = mid + fmin(1, spread / 2) * (sum[k] - mid);
+        c[k] = round(255 * c[k] + gain * (code - 255 * c[k])) / 255;
+    }
+}
+
+static BOOL resolved_rgba(UIColor *c, double out[4], BOOL paint) {
+    if (!c) { out[0] = out[1] = out[2] = out[3] = 0; return NO; }
     UIColor *r = [c _resolved];
     memcpy(out, r->_c, sizeof r->_c);
+    if (paint && r->_zeroRedPalette && out[3] == 1 && isim_ui_display_ink()) {
+        UITraitCollection *traits = isim_ui_current_traits();
+        if (traits.displayGamut == UIDisplayGamutP3 && traits.accessibilityContrast != UIAccessibilityContrastHigh) {
+            out[0] = r->_displayRed / 255.;
+            return YES;
+        }
+    }
+    return NO;
+}
+void isim_ui_rgba(UIColor *c, double out[4]) { resolved_rgba(c, out, NO); }
+void isim_ui_paint_rgba(UIColor *c, double out[4]) { resolved_rgba(c, out, YES); }
+
+/* A thin bar can cross several P3 cells. Sample the shade at full
+   precision before rounding any channel. Keep the tint's own floor
+   under the shade. If the extra lift is within one rounding step,
+   the ordinary two-layer paint is sufficient. */
+BOOL isim_ui_shaded_ink(UIColor *color, double base[4], double depth, int n, double *rgba) {
+    if (!resolved_rgba(color, base, YES)) return NO;
+    BOOL lifted = NO;
+    for (int i = 0; i < n; ++i) {
+        double scale = 1 - depth * (1 - (i + .5) / n);
+        double *p = rgba + 4 * i;
+        p[1] = round(255 * base[1] * scale) / 255;
+        p[2] = round(255 * base[2] * scale) / 255;
+        p[3] = 1;
+        p[0] = fmax(base[0] * scale, palette_red(base[1] * scale, YES) / 255.);
+        if (p[0] > base[0] + 1. / 255) lifted = YES;
+    }
+    return lifted;
 }
 - (UIColor *)colorWithAlphaComponent:(CGFloat)alpha {
     if (_provider) { UIColor *base = self; return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) { return [[base resolvedColorWithTraitCollection:t] colorWithAlphaComponent:alpha]; }]; }
-    return [UIColor colorWithRed:_c[0] green:_c[1] blue:_c[2] alpha:alpha];
+    UIColor *c = [UIColor colorWithRed:_c[0] green:_c[1] blue:_c[2] alpha:alpha];
+    c->_displayRed = _displayRed;
+    c->_zeroRedPalette = _zeroRedPalette;
+    return c;
 }
 - (BOOL)getRed:(CGFloat *)r green:(CGFloat *)g blue:(CGFloat *)b alpha:(CGFloat *)a {
     UIColor *x = [self _resolved];
@@ -259,7 +415,13 @@ void isim_ui_rgba(UIColor *c, double out[4]) {
 - (CGColorRef)CGColor {
     UIColor *x = [self _resolved];
     if (x != self) { _lastResolved = x; return [x CGColor]; }     /* dynamic: the resolved color's (for the current traits) */
-    if (!_cg) _cg = CGColorCreateSRGB(_c[0], _c[1], _c[2], _c[3]);
+    if (!_cg) {
+        if (_c[0] < 0 || _c[0] > 1 || _c[1] < 0 || _c[1] > 1 || _c[2] < 0 || _c[2] > 1) {
+            CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB);
+            _cg = CGColorCreate(space, _c);
+            CGColorSpaceRelease(space);
+        } else _cg = CGColorCreateSRGB(_c[0], _c[1], _c[2], _c[3]);
+    }
     return _cg;
 }
 - (void)set { [self setFill]; [self setStroke]; }
@@ -270,7 +432,12 @@ void isim_ui_rgba(UIColor *c, double out[4]) {
     UIColor *a = [self _resolved], *b = [o _resolved];
     return !memcmp(a->_c, b->_c, sizeof a->_c);
 }
-- (NSUInteger)hash { UIColor *a = [self _resolved]; return (NSUInteger)(a->_c[0] * 255) << 24 | (NSUInteger)(a->_c[1] * 255) << 16 | (NSUInteger)(a->_c[2] * 255) << 8 | (NSUInteger)(a->_c[3] * 255); }
+- (NSUInteger)hash {
+    UIColor *a = [self _resolved]; NSUInteger h = 0;
+    /* Extended RGB can be negative. Limit only the unsigned byte conversion. */
+    for (int i = 0; i < 4; i++) h = (h << 8) | (NSUInteger)(fmax(0, fmin(1, a->_c[i])) * 255);
+    return h;
+}
 - (id)copyWithZone:(NSZone *)z { return self; }
 - (NSString *)description { UIColor *a = [self _resolved]; return [NSString stringWithFormat:@"UIExtendedSRGBColorSpace %g %g %g %g", a->_c[0], a->_c[1], a->_c[2], a->_c[3]]; }
 @end
@@ -312,7 +479,7 @@ void isim_ui_register_app_fonts(void) {
     });
 }
 
-@implementation UIFont { CGFloat _size, _weight; BOOL _mono, _italic, _tabular; CGFloat _extraLeading, _leadingChange; NSString *_name, *_family, *_design; }
+@implementation UIFont { CGFloat _size, _weight, _width; BOOL _mono, _italic, _tabular; CGFloat _extraLeading, _leadingChange; NSString *_name, *_family, *_design; }
 + (UIFont *)_size:(CGFloat)s weight:(CGFloat)w mono:(BOOL)m name:(NSString *)n {
     UIFont *f = [UIFont new]; f->_size = s; f->_weight = w; f->_mono = m; f->_name = n; return f;
 }
@@ -445,7 +612,7 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
 - (UIFont *)fontWithSize:(CGFloat)s { UIFont *f = [self _isim_copy]; f->_size = s; return f; }
 - (UIFont *)_isim_copy {
     UIFont *f = [UIFont _size:_size weight:_weight mono:_mono name:_name];
-    f->_family = _family; f->_italic = _italic; f->_tabular = _tabular; f->_design = _design; f->_extraLeading = _extraLeading; f->_leadingChange = _leadingChange;
+    f->_width = _width; f->_family = _family; f->_italic = _italic; f->_tabular = _tabular; f->_design = _design; f->_extraLeading = _extraLeading; f->_leadingChange = _leadingChange;
     return f;
 }
 /* a variant of this font (UIFontDescriptor): weight, italic, monospaced, tabular digits, design */
@@ -504,6 +671,27 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
     return _extraLeading > 0 ? fmax(_extraLeading, style) : style;
 }
 - (CGFloat)_isim_weight { return _weight; }
+- (CGFloat)_isim_width { return _width; }
+- (UIFont *)_isim_fontWithWidth:(CGFloat)width {
+    if (_family || _mono || _design || ![_name hasPrefix:@".SFUI-"] || !isfinite(width) || width == _width) return self;
+    UIFont *f = [self _isim_fontWithExtraLeading:_extraLeading];
+    f->_width = width;
+    return f;
+}
+/* Adwaita Sans has no width axis. Interpolate the system width trait through the usual 75% and 125% condensed
+   and expanded widths, down to two-thirds for compressed. The host stretches advances and outlines together;
+   tracking and explicit letter spacing stay in points. Only the default proportional system design participates. */
+- (int)_isim_stretch {
+    if (!_width || _family || _mono || _design) return 0;
+    double value = fmax(UIFontWidthCompressed, fmin(_width, UIFontWidthExpanded));
+    double scale;
+    if (value < UIFontWidthCondensed) {
+        double t = (value - UIFontWidthCondensed) / (UIFontWidthCompressed - UIFontWidthCondensed);
+        scale = .75 * (1 - t) + (2. / 3) * t;
+    } else scale = 1 + .25 * value / UIFontWidthExpanded;
+    int stretch = (int)lround(scale * 1000);
+    return stretch == 1000 ? 0 : stretch;
+}
 - (BOOL)_isim_mono { return _mono; }
 - (int)_isim_style { return (_mono ? 1 : 0) | (_italic ? 2 : 0) | (_tabular ? 4 : 0) | (self._isim_rounded ? 32 : 0); }
 - (BOOL)_isim_rounded { return !_family && [_design isEqualToString:@"NSCTFontUIFontDesignRounded"]; }
@@ -511,7 +699,7 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
 - (BOOL)_isim_tabular { return _tabular; }
 - (NSString *)_isim_design { return _design; }
 - (id)copyWithZone:(NSZone *)z { return self; }
-- (BOOL)isEqual:(UIFont *)o { return [o isKindOfClass:[UIFont class]] && o->_size == _size && o->_weight == _weight && o->_mono == _mono && o->_italic == _italic && o->_tabular == _tabular && o->_extraLeading == _extraLeading && o->_leadingChange == _leadingChange && (o->_design == _design || [o->_design isEqualToString:_design]) && (o->_family == _family || [o->_family isEqualToString:_family]); }
+- (BOOL)isEqual:(UIFont *)o { return [o isKindOfClass:[UIFont class]] && o->_size == _size && o->_weight == _weight && o->_width == _width && o->_mono == _mono && o->_italic == _italic && o->_tabular == _tabular && o->_extraLeading == _extraLeading && o->_leadingChange == _leadingChange && (o->_design == _design || [o->_design isEqualToString:_design]) && (o->_family == _family || [o->_family isEqualToString:_family]); }
 - (NSUInteger)hash { return (NSUInteger)(_size * 100) ^ (NSUInteger)(_weight * 1000); }
 - (NSString *)description { return [NSString stringWithFormat:@"<UICTFont: %p> font-family: \"%@\"; font-weight: %g; font-size: %.2fpt", self, self.familyName, _weight, _size]; }
 @end
@@ -520,6 +708,14 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
 /* Private style bits shared with the host runtime. Keep legacy text
    metrics for older systems and apps requesting design compatibility. */
 enum { OpticalSizing = 16 };
+/* The style word already uses all its high bits for signed leading. Pass width in thousandths in a private
+   family token for measure/end-point, and in tagged alignment bits for draw_box (see host.c). The control
+   prefix distinguishes the token from an ordinary family name. Markup uses the existing system-ui family. */
+enum { IsimBoxStretch = 1 << 24, IsimStretchShift = 10 };
+static NSString *text_family(UIFont *font) {
+    int stretch = font._isim_stretch;
+    return stretch ? [NSString stringWithFormat:@"\037system-ui wdth=%d", stretch] : font._isim_family;
+}
 static int text_style(UIFont *font) {
     /* a text style's extra leading, which can be negative, goes above the flags, in 1/64 pt */
     CGFloat leading = font.leading;
@@ -530,7 +726,7 @@ static CGSize text_size(NSString *text, UIFont *font, CGFloat maxWidth, NSIntege
     if (!text.length) return CGSizeZero;
     if (!font) font = [UIFont systemFontOfSize:17];
     double w, h;
-    isim_text_measure_f(text.UTF8String, font._isim_family.UTF8String, font.pointSize, font._isim_weight, text_style(font) | flags, maxWidth, (int)lines, &w, &h);
+    isim_text_measure_f(text.UTF8String, text_family(font).UTF8String, font.pointSize, font._isim_weight, text_style(font) | flags, maxWidth, (int)lines, &w, &h);
     return CGSizeMake(w, h);
 }
 CGSize isim_ui_measure(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines) {
@@ -541,28 +737,33 @@ CGFloat isim_ui_centered(CGFloat space, CGFloat length) {
     return floor((space - length) / 2 * px + .5 + 1e-6) / px;
 }
 CGSize isim_ui_measure_label(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines, IsimLabelStyle style) {
-    return text_size(text, font, maxWidth, lines, style);
+    return text_size(text, font, maxWidth, lines, style & ~IsimLabelGrade);
 }
 CGPoint isim_ui_text_end_point(NSString *text, UIFont *font, CGFloat maxWidth) {
     if (!font) font = [UIFont systemFontOfSize:17];
     double x = 0, y = 0;
-    if (text.length) isim_text_end_point_f(text.UTF8String, font._isim_family.UTF8String, font.pointSize, font._isim_weight, text_style(font), maxWidth, &x, &y);
+    if (text.length) isim_text_end_point_f(text.UTF8String, text_family(font).UTF8String, font.pointSize, font._isim_weight, text_style(font), maxWidth, &x, &y);
     return CGPointMake(x, y);
 }
 static void draw_text(NSString *text, UIFont *font, UIColor *color, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha, int flags) {
     if (!text.length) return;
     if (!font) font = [UIFont systemFontOfSize:17];
-    double c[4]; isim_ui_rgba(color ?: UIColor.labelColor, c); c[3] *= alpha;
+    double c[4]; isim_ui_paint_rgba(color ?: UIColor.labelColor, c); c[3] *= alpha;
     if (align == NSTextAlignmentNatural) align = isim_ui_drawing_rtl ? NSTextAlignmentRight : NSTextAlignmentLeft;   /* natural follows the layout direction */
     int a = align == NSTextAlignmentCenter ? 1 : align == NSTextAlignmentRight ? 2 : 0;
+    int grade = flags & IsimLabelGrade;
+    flags &= ~IsimLabelGrade;        /* drawing only, independent of font leading and layout */
     if (isim_ui_glass() && !font._isim_family) {
+        int stretch = font._isim_stretch;
+        if (stretch) a |= IsimBoxStretch | (stretch << IsimStretchShift);
+        else a |= grade;
         double box[] = {r.origin.x, r.origin.y, r.size.width, r.size.height};
         isim_text_draw_box(text.UTF8String, box, font.pointSize, font._isim_weight, text_style(font) | flags, a, (int)lines, c);
         return;
     }
     CGSize sz = text_size(text, font, lines == 1 ? 0 : r.size.width, lines, flags);
     double y = r.origin.y + (r.size.height - MIN(sz.height, r.size.height)) / 2;
-    isim_text_draw_f(text.UTF8String, font._isim_family.UTF8String, r.origin.x, y, r.size.width, font.pointSize, font._isim_weight, text_style(font) | flags, a, (int)lines, c);
+    isim_text_draw_f(text.UTF8String, text_family(font).UTF8String, r.origin.x, y, r.size.width, font.pointSize, font._isim_weight, text_style(font) | flags, a, (int)lines, c);
 }
 void isim_ui_draw_text(NSString *text, UIFont *font, UIColor *color, CGRect r, NSTextAlignment align, NSInteger lines, CGFloat alpha) {
     draw_text(text, font, color, r, align, lines, alpha, 0);

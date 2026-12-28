@@ -24,7 +24,7 @@ extension View {
         _axApply { v in guard isEnabled else { return }; v.accessibilityElementsHidden = hidden; if hidden { v.isAccessibilityElement = false } }
     }
     public func accessibilityIdentifier(_ identifier: String, isEnabled: Bool) -> ModifiedContent<Self, AccessibilityAttachmentModifier> {
-        _axApply { v in if isEnabled { v.accessibilityIdentifier = identifier } }
+        _axApply { v in if isEnabled { v._setSwiftUIIdentifier(identifier) } }
     }
     public func accessibilityLabel(_ label: Text, isEnabled: Bool) -> ModifiedContent<Self, AccessibilityAttachmentModifier> {
         let s = label.string; return _axApply { v in if isEnabled { v.accessibilityLabel = s } }

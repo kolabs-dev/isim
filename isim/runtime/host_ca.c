@@ -19,6 +19,11 @@
 #include <string.h>
 
 cairo_t *isim_host_cairo(void);
+void isim_host_effect_popped(cairo_pattern_t *pat, double alpha, int changed, cairo_pattern_t *mask);    /* host.c */
+void isim_host_paint_group(cairo_t *ctx, cairo_surface_t *group, double alpha);    /* host.c */
+struct backdrop_layer *isim_host_backdrop_layers(cairo_surface_t *group, int x, int y, int w, int h);    /* host.c */
+uint32_t isim_host_backdrop_pixel(const struct backdrop_layer *layer, int x, int y, uint32_t p);
+cairo_surface_t *isim_host_intrinsic_mask(cairo_surface_t *s);    /* host.c, borrowed */
 cairo_t *isim_host_swap_cairo(cairo_t *n);
 cairo_surface_t *isim_image_surface(int handle);      /* host_image.c: raster surface of a handle (NULL otherwise) */
 
@@ -164,99 +169,163 @@ static uint8_t *blur_workspace(size_t need, int *owned) {
     return sc ? sc->buf : malloc(need);
 }
 
-/* Cache-friendly 8x8 tiled byte transpose of src[y0..y1, x0..x1] into dst[x0..x1, y0..y1]. */
-static void transpose_a8(const uint8_t *restrict src, size_t sstride, uint8_t *restrict dst, size_t dstride,
-                         int x0, int x1, int y0, int y1) {
-    int y = y0;
-    for (; y + 7 < y1; y += 8) {
-        int x = x0;
-        for (; x + 7 < x1; x += 8) {
-            const uint8_t *s0 = src + (size_t)y * sstride + x;
-            uint8_t *d0 = dst + (size_t)x * dstride + y;
-            for (int i = 0; i < 8; i++) {
-                uint8_t *di = d0 + (size_t)i * dstride;
-                di[0] = s0[0 * sstride + i]; di[1] = s0[1 * sstride + i];
-                di[2] = s0[2 * sstride + i]; di[3] = s0[3 * sstride + i];
-                di[4] = s0[4 * sstride + i]; di[5] = s0[5 * sstride + i];
-                di[6] = s0[6 * sstride + i]; di[7] = s0[7 * sstride + i];
-            }
-        }
-        for (; x < x1; x++) {
-            const uint8_t *s0 = src + (size_t)y * sstride + x;
-            uint8_t *di = dst + (size_t)x * dstride + y;
-            for (int j = 0; j < 8; j++) di[j] = s0[(size_t)j * sstride];
-        }
+/* Horizontal box sums in groups of eight channels. For each channel, the new window
+   differs by one incoming byte minus one outgoing byte. Prefix-sum those differences
+   within each group and add the last sum(s) of the preceding group. One lane is a
+   pixel for A8, four interleaved lanes for ARGB. The unsigned differences wrap mod
+   65536, but even 201 taps of 255 plus the rounding bias fit in 16 bits. The
+   reciprocal of the window is exact up to that radius of 100, not at 101. */
+typedef uint8_t ca_bytes __attribute__((vector_size(8)));
+typedef uint16_t ca_sums __attribute__((vector_size(16)));
+typedef uint32_t ca_wide __attribute__((vector_size(32)));
+static inline ca_sums ca_expand(const uint8_t *p) {
+    ca_bytes bytes;
+    memcpy(&bytes, p, sizeof bytes);
+    return __builtin_convertvector(bytes, ca_sums);
+}
+static inline ca_bytes ca_average(ca_sums sum, uint16_t mul, int sh) {
+    ca_wide products = __builtin_convertvector(sum, ca_wide) * (uint32_t)mul;
+    ca_sums hi = __builtin_convertvector(products >> 16, ca_sums);
+    return __builtin_convertvector(hi >> sh, ca_bytes);
+}
+static inline void blur_row(const uint8_t *restrict line, uint8_t *restrict dst, size_t span,
+                            int channels, int r, uint16_t bias, uint16_t mul, int sh) {
+    ca_sums carry = { 0 }, zero = { 0 };
+    int win = 2 * r + 1;
+    /* Start at x = -1 in the padded row. The first difference advances to x = 0. */
+    if (channels == 1) {
+        uint16_t s = bias;
+        for (int k = 0; k < win; k++) s += line[k];
+        carry += s;
+    } else {
+        carry += bias;
+        for (int k = 0; k < win; k++) carry += ca_expand(line + 4 * k);
+        carry = __builtin_shufflevector(carry, carry, 0, 1, 2, 3, 0, 1, 2, 3);
     }
-    for (; y < y1; y++) {
-        const uint8_t *sy = src + (size_t)y * sstride;
-        for (int x = x0; x < x1; x++) dst[(size_t)x * dstride + y] = sy[x];
+    const uint8_t *add = line + win * channels;
+    for (size_t x = 0; x < span; x += 8) {
+        ca_sums d = ca_expand(add + x) - ca_expand(line + x);
+        if (channels == 1) {
+            d += __builtin_shufflevector(zero, d, 0, 8, 9, 10, 11, 12, 13, 14);
+            d += __builtin_shufflevector(zero, d, 0, 1, 8, 9, 10, 11, 12, 13);
+        }
+        d += __builtin_shufflevector(zero, d, 0, 1, 2, 3, 8, 9, 10, 11);
+        d += carry;
+        carry = channels == 1 ? __builtin_shufflevector(d, d, 7, 7, 7, 7, 7, 7, 7, 7)
+                              : __builtin_shufflevector(d, d, 4, 5, 6, 7, 4, 5, 6, 7);
+        ca_bytes pixels = ca_average(d, mul, sh);
+        memcpy(dst + x, &pixels, sizeof pixels); /* private ring rows have room for the last vector */
     }
 }
 
-/* Vectorizable vertical box blur of bytes (zero-padded outside [0..h)).
-   For r <= 100 (win <= 201), uses 16-bit sums and ((uint32_t)(uint16_t)(s + bias) * M) >> (16 + sh),
-   which compiles to SSE2 pmulhuw / NEON umulh (8 bytes per instruction) and is bit-exact for all
-   sums up to 255 * (2*r + 1). */
-static void blur_bytes_v_u16(const uint8_t *restrict src, size_t sstride, uint8_t *restrict dst, size_t dstride,
-                             int h, int r, int y0, int y1, size_t x0, size_t x1, uint16_t *restrict sums,
-                             uint16_t bias, uint16_t mul, int sh) {
-    size_t span = x1 - x0;
-    uint16_t *restrict sum = sums;
-    memset(sum, 0, span * sizeof *sum);
-    int init_lo = y0 - r > 0 ? y0 - r : 0;
-    int init_hi = y0 + r < h - 1 ? y0 + r : h - 1;
-    for (int ky = init_lo; ky <= init_hi; ky++) {
-        const uint8_t *restrict sr = src + (size_t)ky * sstride + x0;
-        for (size_t x = 0; x < span; x++) sum[x] = (uint16_t)(sum[x] + sr[x]);
-    }
-    for (int vy = y0; vy < y1; vy++) {
-        uint8_t *restrict to = dst + (size_t)vy * dstride + x0;
-        /* The last output needs no next sum. Its incoming row can lie outside the initialized strip. */
-        int advance = vy + 1 < y1;
-        int has_in = advance && vy + r + 1 < h, has_out = advance && vy >= r;
-        if (has_in && has_out) {
-            const uint8_t *restrict in = src + (size_t)(vy + r + 1) * sstride + x0;
-            const uint8_t *restrict out = src + (size_t)(vy - r) * sstride + x0;
-            for (size_t x = 0; x < span; x++) {
-                uint16_t s = sum[x];
-                uint16_t q = (uint16_t)(((uint32_t)(uint16_t)(s + bias) * (uint32_t)mul) >> 16);
-                to[x] = (uint8_t)(q >> sh);
-                sum[x] = (uint16_t)(s + (uint16_t)in[x] - (uint16_t)out[x]);
+/* Stream horizontally filtered rows into the vertical window. The original row is
+   no longer needed when we write the row r positions above it. The ring holds
+   at most one window. Shadows expand from a known transparent border. Backdrops
+   repeat the edge and round. Filtered ARGB truncates and may repeat the edge. */
+enum blur_kind { ShadowMask, BackdropBlur, FilterBlur };
+static int blur_stream(uint8_t *px, int w, int h, size_t stride, int base, int wider,
+                       int border, enum blur_kind kind, int clamp) {
+    int channels = kind == ShadowMask ? 1 : 4;
+    int max_win = 2 * (base + (wider != 0)) + 1;
+    size_t pitch = ((size_t)w * channels + 15) & ~(size_t)15;
+    size_t rows = h < max_win ? (size_t)h : (size_t)max_win;
+    /* Two pitches for 16-bit sums, one for zero padding, one for the saved
+       input row. Give that row the padded window and the final vector load. */
+    size_t need = (rows + 4) * pitch + (size_t)max_win * channels + 8;
+    int owned;
+    uint8_t *buf = blur_workspace(need, &owned);
+    if (!buf) return 0;
+    uint16_t *sums = (uint16_t *)buf;
+    uint8_t *zero = buf + 2 * pitch, *ring = zero + pitch, *line = ring + rows * pitch;
+    memset(zero, 0, pitch);
+    for (int pass = 0; pass < 3; pass++) {
+        int r = base + (pass < wider);
+        if (!r) break;
+        int first = border, end = h - first;
+        border = first > r ? first - r : 0;
+        if (first >= w - first || first >= end) continue;
+        size_t span = (size_t)(w - 2 * border) * channels;
+        uint32_t win = 2u * (uint32_t)r + 1u;
+        int sh = 31 - __builtin_clz(win - 1u);
+        uint16_t mul = (uint16_t)(((1u << (16 + sh)) + win - 1u) / win);
+        uint8_t *centre = line + (size_t)(r + 1) * channels;
+        memset(line, 0, span + win * channels + 8);
+        uint16_t bias = kind == FilterBlur ? 0 : (uint16_t)r;
+        for (size_t x = 0; x < span; x++) sums[x] = bias;
+        size_t same = 0, bytes = (size_t)(w - 2 * first) * channels;
+        uint8_t *saved = centre + (size_t)(first - border) * channels;
+        for (int y = first; y < h - border + r; y++) {
+            const uint8_t *in;
+            if (y < end) {
+                const uint8_t *src = px + (size_t)y * stride + (size_t)first * channels;
+                uint8_t *to = ring + (y % rows) * pitch;
+                if (same && !memcmp(saved, src, bytes)) {
+                    /* Long straight edges recur in shadows. Once the ring is full of the
+                       same row, both vertical windows are identical and the sums stay put. */
+                    if (++same > rows) {
+                        uint8_t *dst = px + (size_t)(y - r) * stride + (size_t)border * channels;
+                        memcpy(dst, dst - stride, span);
+                        continue;
+                    }
+                    memcpy(to, ring + ((y - 1) % rows) * pitch, span);
+                } else {
+                    same = 1;
+                    memcpy(saved, src, bytes);
+                    if (clamp) {
+                        for (int k = 0; k <= r; k++) memcpy(line + 4 * k, src, 4);
+                        for (int k = 0; k < r; k++) memcpy(centre + span + 4 * k, src + span - 4, 4);
+                    }
+                    blur_row(line, to, span, channels, r, bias, mul, sh);
+                }
+                in = to;
+            } else in = clamp ? ring + ((h - 1) % rows) * pitch : zero;
+            /* Build up the first window. Then add its last row, write the
+               average and subtract its first row to advance by one. */
+            if (y < border + r) {
+                uint16_t times = (uint16_t)(clamp && !y ? r + 1 : 1);
+                for (size_t x = 0; x < span; x++) sums[x] = (uint16_t)(sums[x] + times * in[x]);
+                continue;
             }
-        } else if (has_in) {
-            const uint8_t *restrict in = src + (size_t)(vy + r + 1) * sstride + x0;
-            for (size_t x = 0; x < span; x++) {
-                uint16_t s = sum[x];
-                uint16_t q = (uint16_t)(((uint32_t)(uint16_t)(s + bias) * (uint32_t)mul) >> 16);
-                to[x] = (uint8_t)(q >> sh);
-                sum[x] = (uint16_t)(s + (uint16_t)in[x]);
+            const uint8_t *out = y - 2 * r >= first ? ring + ((y - 2 * r) % rows) * pitch : clamp ? ring : zero;
+            uint8_t *restrict dst = px + (size_t)(y - r) * stride + (size_t)border * channels;
+            size_t x = 0;
+            for (; x + 8 <= span; x += 8) {
+                ca_sums sum;
+                memcpy(&sum, sums + x, sizeof sum);
+                sum += ca_expand(in + x);
+                ca_bytes pixels = ca_average(sum, mul, sh);
+                memcpy(dst + x, &pixels, sizeof pixels);
+                sum -= ca_expand(out + x);
+                memcpy(sums + x, &sum, sizeof sum);
             }
-        } else if (has_out) {
-            const uint8_t *restrict out = src + (size_t)(vy - r) * sstride + x0;
-            for (size_t x = 0; x < span; x++) {
-                uint16_t s = sum[x];
-                uint16_t q = (uint16_t)(((uint32_t)(uint16_t)(s + bias) * (uint32_t)mul) >> 16);
-                to[x] = (uint8_t)(q >> sh);
-                sum[x] = (uint16_t)(s - (uint16_t)out[x]);
-            }
-        } else {
-            for (size_t x = 0; x < span; x++) {
-                uint16_t q = (uint16_t)(((uint32_t)(uint16_t)(sum[x] + bias) * (uint32_t)mul) >> 16);
-                to[x] = (uint8_t)(q >> sh);
+            for (; x < span; x++) {
+                uint16_t sum = (uint16_t)(sums[x] + in[x]);
+                dst[x] = (uint8_t)((uint16_t)(((uint32_t)sum * mul) >> 16) >> sh);
+                sums[x] = (uint16_t)(sum - out[x]);
             }
         }
     }
+    if (owned) free(buf);
+    return 1;
 }
 
-/* Fallback single-pass blur for very large radii (r > 100, up to 2047). */
-static void blur_a8_large(uint8_t *px, int w, int h, int stride, int r) {
-    uint32_t win = 2u * (uint32_t)r + 1u, half = (uint32_t)r;
-    uint64_t part = (1ull << 32) / win + 1;
+/* Backdrops need rounded averages. For these radii the reciprocal gives
+   exactly (sum + r) / win. Keep the small and very wide kernels in host.c. */
+int isim_host_blur_backdrop(uint32_t *px, int w, int h, int stride, int r) {
+    if (r < 5 || r > 100 || w < 1 || h < 1 || stride < w) return 0;
+    return blur_stream((uint8_t *)px, w, h, 4u * (size_t)stride, r, 0, 0, BackdropBlur, 1);
+}
+
+/* Fallback for very large radii (r > 100, up to 2048). */
+static void blur_a8_large(uint8_t *px, int w, int h, int stride, int base, int wider) {
     size_t row = (size_t)w;
     uint8_t *tmp = malloc(row * (size_t)h);
     uint32_t *sums = malloc(row * sizeof *sums);
     if (!tmp || !sums) { free(tmp); free(sums); return; }
     for (int pass = 0; pass < 3; pass++) {
+        int r = base + (pass < wider);
+        uint32_t win = 2u * (uint32_t)r + 1u, half = (uint32_t)r;
+        uint64_t part = (1ull << 32) / win + 1;
         for (int y = 0; y < h; y++) {
             const uint8_t *restrict src = px + (size_t)y * stride;
             uint8_t *restrict dst = tmp + (size_t)y * row;
@@ -287,56 +356,10 @@ static void blur_a8_large(uint8_t *px, int w, int h, int stride, int r) {
     free(sums);
 }
 
-/* 3-pass separable box blur of an A8 buffer. For r <= 100 (covers up to ~33 pt at 3x), transposes
-   active regions so both H and V passes execute the 8-wide SIMD vertical blur (pmulhuw), and shrinks
-   early passes to the non-zero support inside `pad`. Bit-exact with 3x H+V rounded box averages. */
-static void blur_a8_3pass(uint8_t *px, int w, int h, int stride, int r, int pad) {
-    if (r < 1 || w < 1 || h < 1) return;
-    if (r > 2047) r = 2047;
-    if (r > 100) { blur_a8_large(px, w, h, stride, r); return; }
-    uint32_t win = 2u * (uint32_t)r + 1u;
-    int sh = 31 - __builtin_clz(win - 1u);
-    uint16_t mul = (uint16_t)(((1u << (16 + sh)) + win - 1u) / win);
-    uint16_t bias = (uint16_t)r;
-    size_t wt = ((size_t)w + 15u) & ~15u;
-    size_t ht = ((size_t)h + 15u) & ~15u;
-    size_t max_dim = wt > ht ? wt : ht;
-    size_t sz_tr = (size_t)w * ht;
-    size_t sz_nm = (size_t)h * wt;
-    /* The transposed input is dead once the first blur finishes. Reuse it for the normal orientation. */
-    size_t sz_t1 = sz_tr > sz_nm ? sz_tr : sz_nm;
-    size_t sums_off = sz_t1 + sz_tr;  /* both strides already padded to 16 bytes */
-    size_t need = sums_off + max_dim * sizeof(uint16_t);
-    int owned;
-    uint8_t *buf = blur_workspace(need, &owned);
-    if (!buf) return;
-    uint8_t *t1 = buf;
-    uint8_t *t2 = buf + sz_t1;
-    uint16_t *sums = (uint16_t *)(buf + sums_off);
-
-    for (int pass = 0; pass < 3; pass++) {
-        int in_m = pad > pass * r ? pad - pass * r : 0;
-        int out_m = pad > (pass + 1) * r ? pad - (pass + 1) * r : 0;
-        int ix0 = in_m, ix1 = w - in_m, iy0 = in_m, iy1 = h - in_m;
-        int ox0 = out_m, ox1 = w - out_m, oy0 = out_m, oy1 = h - out_m;
-        if (ix0 >= ix1 || iy0 >= iy1) continue;
-        /* Zero only the border strips of t1 that blur_bytes_v_u16 reads outside [ix0..ix1). */
-        int rlo = ox0 - r > 0 ? ox0 - r : 0;
-        int rhi = ox1 + r < w ? ox1 + r : w;
-        for (int ky = rlo; ky < ix0; ky++) memset(t1 + (size_t)ky * ht + iy0, 0, (size_t)(iy1 - iy0));
-        for (int ky = ix1; ky < rhi; ky++) memset(t1 + (size_t)ky * ht + iy0, 0, (size_t)(iy1 - iy0));
-        /* H blur via transpose -> vertical SIMD blur -> transpose back (reusing t1) */
-        transpose_a8(px, (size_t)stride, t1, ht, ix0, ix1, iy0, iy1);
-        blur_bytes_v_u16(t1, ht, t2, ht, w, r, ox0, ox1, (size_t)iy0, (size_t)iy1, sums, bias, mul, sh);
-        int vlo = oy0 - r > 0 ? oy0 - r : 0;
-        int vhi = oy1 + r < h ? oy1 + r : h;
-        for (int ky = vlo; ky < iy0; ky++) memset(t1 + (size_t)ky * wt + ox0, 0, (size_t)(ox1 - ox0));
-        for (int ky = iy1; ky < vhi; ky++) memset(t1 + (size_t)ky * wt + ox0, 0, (size_t)(ox1 - ox0));
-        transpose_a8(t2, ht, t1, wt, iy0, iy1, ox0, ox1);
-        /* V blur directly into px */
-        blur_bytes_v_u16(t1, wt, px, (size_t)stride, h, r, oy0, oy1, (size_t)ox0, (size_t)ox1, sums, bias, mul, sh);
-    }
-    if (owned) free(buf);
+static void blur_a8_3pass(uint8_t *px, int w, int h, int stride, int base, int wider, int pad) {
+    if ((base < 1 && !wider) || w < 1 || h < 1) return;
+    if (base > 100 || (base == 100 && wider > 0)) { blur_a8_large(px, w, h, stride, base > 2047 ? 2047 : base, wider); return; }
+    blur_stream(px, w, h, (size_t)stride, base, wider, pad, ShadowMask, 0);
 }
 
 static inline uint32_t shadow_blend(uint32_t v, unsigned m, const float *alut, float i0, float i1, float i2) {
@@ -346,6 +369,36 @@ static inline uint32_t shadow_blend(uint32_t v, unsigned m, const float *alut, f
              | (uint32_t)(b0 + (i0 - b0) * a + .5f)
              | ((uint32_t)(b1 + (i1 - b1) * a + .5f) << 8)
              | ((uint32_t)(b2 + (i2 - b2) * a + .5f) << 16);
+}
+
+/* Four opaque pixels with the same float interpolation and single rounding
+   as shadow_blend. The mask and destination can both start between vectors. */
+static void shadow_row(uint32_t *to, const uint32_t *from, const uint8_t *mask, int span,
+                       const float *alut, float i0, float i1, float i2) {
+    typedef int shadow_i4 __attribute__((vector_size(16)));
+    typedef float shadow_f4 __attribute__((vector_size(16)));
+    typedef uint32_t shadow_u4 __attribute__((vector_size(16)));
+    const float ink[3] = { i0, i1, i2 };
+    int x = 0;
+    for (; x + 4 <= span; x += 4) {
+        uint32_t m;
+        memcpy(&m, mask + x, sizeof m);
+        if (!m) {
+            if (to != from) memcpy(to + x, from + x, sizeof(shadow_u4));
+            continue;
+        }
+        shadow_f4 a = { alut[mask[x]], alut[mask[x + 1]], alut[mask[x + 2]], alut[mask[x + 3]] };
+        shadow_u4 src, dst = { 0 };
+        memcpy(&src, from + x, sizeof src);
+        dst |= 0xff000000u;
+        for (int k = 0; k < 3; k++) {
+            shadow_f4 c = __builtin_convertvector((shadow_i4)((src >> (8 * k)) & 255u), shadow_f4);
+            shadow_i4 v = __builtin_convertvector(c + (ink[k] - c) * a + .5f, shadow_i4);
+            dst |= (shadow_u4)v << (8 * k);
+        }
+        memcpy(to + x, &dst, sizeof dst);
+    }
+    for (; x < span; x++) to[x] = shadow_blend(from[x], mask[x], alut, i0, i1, i2);
 }
 
 /* Paints rgba through the mask at (left, top) of the target, each pixel rounded once: cairo keeps the product of a faint
@@ -384,65 +437,38 @@ static int shade_exact(cairo_t *cr, cairo_surface_t *mask, double left, double t
     }
     cairo_rectangle_list_destroy(clip);
 
-    if (direct) {
-        uint32_t all = 0xff000000u;
-        for (int y = y0; y < y1; y++) {
-            const uint32_t *f = (const uint32_t *)(from + (size_t)y * fs) + x0;
-            for (int x = 0; x < span; x++) all &= f[x];
-        }
-        if (all != 0xff000000u) return 0;
-        for (int y = y0; y < y1; y++) {
-            uint32_t *restrict f = (uint32_t *)(from + (size_t)y * fs) + x0;
-            const unsigned char *restrict c = cover + (size_t)(y - my) * cs + (x0 - mx);
-            int x = 0;
-            for (; x + 7 < span; x += 8) {
-                uint64_t m8;
-                memcpy(&m8, c + x, sizeof m8);
-                if (!m8) continue;
-                for (int j = 0; j < 8; j++) {
-                    unsigned m = c[x + j];
-                    if (!m) continue;
-                    uint32_t v = f[x + j];
-                    f[x + j] = shadow_blend(v, m, alut, i0, i1, i2);
-                }
-            }
-            for (; x < span; x++) {
-                unsigned m = c[x];
-                if (!m) continue;
-                uint32_t v = f[x];
-                f[x] = shadow_blend(v, m, alut, i0, i1, i2);
-            }
-        }
-        cairo_surface_mark_dirty_rectangle(to, x0, y0, span, y1 - y0);
-        return 1;
-    }
-
-    cairo_surface_t *mixed = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, span, y1 - y0);
-    if (cairo_surface_status(mixed) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(mixed); return 0; }
-    unsigned char *out = cairo_image_surface_get_data(mixed);
-    int os = cairo_image_surface_get_stride(mixed);
-    uint32_t all = 0xff000000u;
+    /* Check opacity before writing anything or allocating an intermediate
+       surface. A translucent target must fall back to the caller's mask. */
     for (int y = y0; y < y1; y++) {
-        const uint32_t *restrict f = (const uint32_t *)(from + (size_t)y * fs) + x0;
-        const unsigned char *restrict c = cover + (size_t)(y - my) * cs + (x0 - mx);
-        uint32_t *restrict o = (uint32_t *)(out + (size_t)(y - y0) * os);
-        for (int x = 0; x < span; x++) {
-            uint32_t v = f[x];
-            unsigned m = c[x];
-            all &= v;
-            if (!m) { o[x] = v | 0xff000000u; continue; }
-            o[x] = shadow_blend(v, m, alut, i0, i1, i2);
-        }
+        const uint32_t *f = (const uint32_t *)(from + (size_t)y * fs) + x0;
+        uint32_t all = 0xff000000u;
+        for (int x = 0; x < span; x++) all &= f[x];
+        if (all != 0xff000000u) return 0;
     }
-    int opaque = all == 0xff000000u;
-    if (opaque) {
+    cairo_surface_t *mixed = NULL;
+    unsigned char *out = NULL;
+    int os = 0;
+    if (!direct) {
+        mixed = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, span, y1 - y0);
+        if (cairo_surface_status(mixed) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(mixed); return 0; }
+        out = cairo_image_surface_get_data(mixed);
+        os = cairo_image_surface_get_stride(mixed);
+    }
+    for (int y = y0; y < y1; y++) {
+        uint32_t *f = (uint32_t *)(from + (size_t)y * fs) + x0;
+        const uint8_t *c = cover + (size_t)(y - my) * cs + (x0 - mx);
+        uint32_t *o = direct ? f : (uint32_t *)(out + (size_t)(y - y0) * os);
+        shadow_row(o, f, c, span, alut, i0, i1, i2);
+    }
+    if (direct) cairo_surface_mark_dirty_rectangle(to, x0, y0, span, y1 - y0);
+    else {
         cairo_surface_mark_dirty(mixed);
         cairo_set_source_surface(cr, mixed, x0 - ox, y0 - oy);
         cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
         cairo_paint(cr);                           /* a fill would take the caller's path with it */
+        cairo_surface_destroy(mixed);
     }
-    cairo_surface_destroy(mixed);
-    return opaque;
+    return 1;
 }
 static void shadow_of_group(cairo_t *cr, cairo_pattern_t *pat, int reusable, const double *rgba, double radius, double dx, double dy);
 static double shadow_scale(cairo_t *cr) {
@@ -520,17 +546,102 @@ ISIM_GUEST_ABI void isim_gfx_pop_group_shadow(const double *rgba, double radius,
     cairo_t *cr = isim_host_cairo();
     shadow_of_group(cr, cairo_pop_group(cr), 0, rgba, radius, dx, dy);
 }
-/* takes pat */
-static void shadow_of_group(cairo_t *cr, cairo_pattern_t *pat, int reusable, const double *rgba, double radius, double dx, double dy) {
-    cairo_surface_t *s = NULL;
-    if (cairo_pattern_get_surface(pat, &s) != CAIRO_STATUS_SUCCESS || cairo_surface_get_type(s) != CAIRO_SURFACE_TYPE_IMAGE) { cairo_pattern_destroy(pat); return; }
+/* A filtered shadow blurs the actual layer alpha. Three box passes
+   flatten the centre of the Gaussian and leave visible contours around
+   overlapping shadows. Keep both passes in float until the final A8.
+   On wide kernels, reduce the grid with a triangular filter and linearly
+   interpolate back. Each contributes (step^2 - 1)/6 variance on average
+   in source pixels. Subtract both before computing the Gaussian. */
+static int gaussian_a8(uint8_t *px, int w, int h, int stride, double sigma) {
+    if (w <= 0 || h <= 0) return 1;
+    if (sigma < .25) return 1;  /* all off-centre taps together round to zero */
+    enum { SamplesPerSigma = 6 };
+    int step = (int)fmax(1, floor(sigma / SamplesPerSigma));
+    double variance = (sigma * sigma - (step * step - 1) / 3.) / (step * step);
+    int r = (int)ceil(3 * sqrt(variance));
+    float kernel[6 * SamplesPerSigma + 1];  /* sigma / step < 2 * SamplesPerSigma */
+    double sum = 0;
+    for (int i = 0; i <= r; i++) {
+        kernel[i] = (float)exp(-.5 * i * i / variance);
+        sum += (i ? 2 : 1) * kernel[i];
+    }
+    for (int i = 0; i <= r; i++) kernel[i] /= sum;
+
+    /* When reducing, an extra node lets us interpolate the last pixel.
+       Outside the mask the input is transparent, including partial blocks. */
+    int cols = step == 1 ? w : (w - 1) / step + 2;
+    int rows = step == 1 ? h : (h - 1) / step + 2;
+    int owned;
+    size_t bytes = (size_t)cols * sizeof(float);
+    if ((size_t)(rows + 2) > SIZE_MAX / bytes) return 0;
+    float *grid = (float *)blur_workspace((rows + 2) * bytes, &owned);
+    if (!grid) return 0;
+    float *line = grid + (size_t)rows * cols;
+    double area = (double)step * step;
+    for (int y = 0; y < rows; y++) {
+        int sy = y * step;
+        if (step == 1) {
+            for (int x = 0; x < w; x++) line[x] = px[(size_t)y * stride + x];
+        } else for (int x = 0; x < cols; x++) {
+            int sx = x * step;
+            double total = 0;
+            for (int j = sy < step ? 0 : sy - step + 1; j < h && j < sy + step; j++) {
+                const uint8_t *p = px + (size_t)j * stride;
+                int v = 0;
+                for (int i = sx < step ? 0 : sx - step + 1; i < w && i < sx + step; i++)
+                    v += p[i] * (step - abs(i - sx));
+                total += (double)v * (step - abs(j - sy));
+            }
+            line[x] = (float)(total / (area * area));
+        }
+        float *restrict dst = grid + (size_t)y * cols;
+        memset(dst, 0, bytes);
+        for (int i = -r; i <= r; i++) {
+            float weight = kernel[abs(i)];
+            int last = i > 0 ? cols - i : cols;
+            for (int x = i < 0 ? -i : 0; x < last; x++) dst[x] += line[x + i] * weight;
+        }
+    }
+    /* Two rows suffice for reconstructing the vertical pass. */
+    float *prev = line + cols;
+    for (int y = 0; y < rows; y++) {
+        memset(line, 0, bytes);
+        for (int i = y < r ? 0 : y - r; i < rows && i <= y + r; i++) {
+            const float *restrict src = grid + (size_t)i * cols;
+            float weight = kernel[abs(i - y)];
+            for (int x = 0; x < cols; x++) line[x] += src[x] * weight;
+        }
+        if (step == 1) {
+            for (int x = 0; x < w; x++) px[(size_t)y * stride + x] = (uint8_t)(line[x] + .5f);
+            continue;
+        }
+        if (y) for (int j = 0; j < step && (y - 1) * step + j < h; j++) {
+            uint8_t *p = px + (size_t)((y - 1) * step + j) * stride;
+            float t = (float)j / step;
+            for (int x = 0, k = 0; x < w; x += step, k++) {
+                float a = prev[k] + (line[k] - prev[k]) * t;
+                float b = prev[k + 1] + (line[k + 1] - prev[k + 1]) * t;
+                float slope = (b - a) / step;
+                int count = w - x < step ? w - x : step;
+                for (int i = 0; i < count; i++) p[x + i] = (uint8_t)(a + slope * i + .5f);
+            }
+        }
+        float *swap = line; line = prev; prev = swap;
+    }
+    if (owned) free(grid);
+    return 1;
+}
+
+struct filtered_blur { double sigma, dx, dy; };
+/* A layout rect need not contain its drawing (offset children, transforms and
+   nested shadows). Use the group's actual alpha support, plus a transparent border. */
+static cairo_surface_t *shadow_mask(cairo_surface_t *s, int reusable, int r, int wider, int pad,
+                                    const struct filtered_blur *filter, double *left, double *top) {
+    if (cairo_image_surface_get_format(s) != CAIRO_FORMAT_ARGB32) return NULL;
     cairo_surface_flush(s);
     double ox, oy; cairo_surface_get_device_offset(s, &ox, &oy);
     int sw = cairo_image_surface_get_width(s), sh = cairo_image_surface_get_height(s), ss = cairo_image_surface_get_stride(s) / 4;
     const uint32_t *spx = (const uint32_t *)cairo_image_surface_get_data(s);
-    double rad = radius * shadow_scale(cr);
-    int r = (int)lround((sqrt(rad * rad + 1) - 1) / 2);   /* three box passes of width 2r+1 ~ a Gaussian with sigma = radius / 2 */
-    int pad = 3 * r + 2;
     int recycle = reusable && (size_t)ss * sh <= 4u * 1024u * 1024u && cairo_surface_get_reference_count(s) == 1;
     /* only the non-empty part of the group */
     int minx = sw, miny = sh, maxx = -1, maxy = -1;
@@ -554,29 +665,54 @@ static void shadow_of_group(cairo_t *cr, cairo_pattern_t *pat, int reusable, con
     }
     if (maxx < 0) {
         if (recycle) recycle_shadow(s, dirty_y0, dirty_y1);
-        cairo_pattern_destroy(pat);
-        return;
+        return NULL;
     }
-    int W = maxx - minx + 1 + 2 * pad, H = maxy - miny + 1 + 2 * pad;
+    int l = pad, t = pad, right = pad, bottom = pad;
+    if (filter) {
+        /* A filtered group's surface bounds the destination. Intersect
+           the blur's support with that box in *unshifted* mask space,
+           retaining all input alpha. Clipping before undoing the offset
+           cuts off a wide shadow at the translated edge of the group. */
+        l = (int)fmin(pad, fmax(0, ceil(minx + filter->dx)));
+        t = (int)fmin(pad, fmax(0, ceil(miny + filter->dy)));
+        right = (int)fmin(pad, fmax(0, ceil(sw - maxx - 1 - filter->dx)));
+        bottom = (int)fmin(pad, fmax(0, ceil(sh - maxy - 1 - filter->dy)));
+    }
+    int W = maxx - minx + 1 + l + right, H = maxy - miny + 1 + t + bottom;
     cairo_surface_t *a8 = cairo_image_surface_create(CAIRO_FORMAT_A8, W, H);
     if (cairo_surface_status(a8) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(a8);
-        cairo_pattern_destroy(pat);
-        return;
+        return NULL;
     }
     /* Cairo already cleared the padding around the shape. */
     uint8_t *apx = cairo_image_surface_get_data(a8); int as = cairo_image_surface_get_stride(a8);
     for (int y = miny; y <= maxy; y++) {
         const uint32_t *src_row = spx + (size_t)y * ss + minx;
-        uint8_t *dst_row = apx + (size_t)(y - miny + pad) * as + pad;
+        uint8_t *dst_row = apx + (size_t)(y - miny + t) * as + l;
         int span = maxx - minx + 1;
         for (int x = 0; x < span; x++) dst_row[x] = (uint8_t)(src_row[x] >> 24);
     }
     if (recycle) recycle_shadow(s, dirty_y0, dirty_y1);
-    blur_a8_3pass(apx, W, H, as, r, pad);
+    if (!filter || !gaussian_a8(apx, W, H, as, filter->sigma))
+        blur_a8_3pass(apx, W, H, as, r, wider, filter ? 0 : pad);
     cairo_surface_mark_dirty(a8);
-    double ddx = dx, ddy = dy; cairo_user_to_device_distance(cr, &ddx, &ddy);
-    double left = minx - pad - ox + ddx, top = miny - pad - oy + ddy;
+    *left = minx - l - ox;
+    *top = miny - t - oy;
+    return a8;
+}
+
+/* takes pat */
+static void shadow_of_group(cairo_t *cr, cairo_pattern_t *pat, int reusable, const double *rgba, double radius, double dx, double dy) {
+    if (!reusable) isim_host_effect_popped(pat, 0, 0, NULL);
+    cairo_surface_t *s = NULL;
+    if (cairo_pattern_get_surface(pat, &s) != CAIRO_STATUS_SUCCESS || cairo_surface_get_type(s) != CAIRO_SURFACE_TYPE_IMAGE) { cairo_pattern_destroy(pat); return; }
+    double rad = radius * shadow_scale(cr), left, top;
+    int r = (int)lround((sqrt(rad * rad + 1) - 1) / 2);   /* three boxes with sigma = radius / 2 */
+    cairo_surface_t *a8 = shadow_mask(s, reusable, r, 0, 3 * r + 2, NULL, &left, &top);
+    cairo_pattern_destroy(pat);
+    if (!a8) return;
+    cairo_user_to_device_distance(cr, &dx, &dy);
+    left += dx; top += dy;
     cairo_save(cr);
     cairo_identity_matrix(cr);
     if (!shade_exact(cr, a8, left, top, rgba)) {
@@ -585,7 +721,6 @@ static void shadow_of_group(cairo_t *cr, cairo_pattern_t *pat, int reusable, con
     }
     cairo_restore(cr);
     cairo_surface_destroy(a8);
-    cairo_pattern_destroy(pat);
 }
 
 /* A copy of what is on the drawing target under the rect (user space; between frames: the last frame shown),
@@ -637,6 +772,7 @@ ISIM_GUEST_ABI void isim_gfx_pop_group_tinted(const double *rgba, double alpha) 
     cairo_t *cr = isim_host_cairo();
     cairo_pattern_t *pat = cairo_pop_group(cr);
     cairo_surface_t *s = NULL;
+    int changed = 0;
     if (rgba && cairo_pattern_get_surface(pat, &s) == CAIRO_STATUS_SUCCESS && cairo_surface_get_type(s) == CAIRO_SURFACE_TYPE_IMAGE) {
         cairo_surface_flush(s);
         int w = cairo_image_surface_get_width(s), h = cairo_image_surface_get_height(s), st = cairo_image_surface_get_stride(s) / 4;
@@ -645,6 +781,7 @@ ISIM_GUEST_ABI void isim_gfx_pop_group_tinted(const double *rgba, double alpha) 
         double k[4];
         for (int c = 0; c < 4; c++) k[c] = fmin(1, fmax(0, m[c]));
         if (k[0] != 1.0 || k[1] != 1.0 || k[2] != 1.0 || k[3] != 1.0) {
+            changed = 1;
             /* Below 256 pixels a full four-channel table costs more than the pixels themselves. */
             if ((size_t)w * (size_t)h < 256u) {
                 for (int y = 0; y < h; y++) {
@@ -683,78 +820,8 @@ ISIM_GUEST_ABI void isim_gfx_pop_group_tinted(const double *rgba, double alpha) 
     }
     cairo_set_source(cr, pat);
     if (alpha >= 0.999) cairo_paint(cr); else cairo_paint_with_alpha(cr, alpha);
+    isim_host_effect_popped(pat, alpha, changed, NULL);
     cairo_pattern_destroy(pat);
-}
-
-static void transpose_u32(const uint32_t *restrict src, size_t sstride, uint32_t *restrict dst, size_t dstride, int w, int h) {
-    int y = 0;
-    for (; y + 7 < h; y += 8) {
-        int x = 0;
-        for (; x + 7 < w; x += 8) {
-            const uint32_t *s0 = src + (size_t)y * sstride + x;
-            uint32_t *d0 = dst + (size_t)x * dstride + y;
-            for (int i = 0; i < 8; i++) {
-                uint32_t *di = d0 + (size_t)i * dstride;
-                di[0] = s0[0 * sstride + i]; di[1] = s0[1 * sstride + i];
-                di[2] = s0[2 * sstride + i]; di[3] = s0[3 * sstride + i];
-                di[4] = s0[4 * sstride + i]; di[5] = s0[5 * sstride + i];
-                di[6] = s0[6 * sstride + i]; di[7] = s0[7 * sstride + i];
-            }
-        }
-        for (; x < w; x++) {
-            const uint32_t *s0 = src + (size_t)y * sstride + x;
-            uint32_t *di = dst + (size_t)x * dstride + y;
-            for (int j = 0; j < 8; j++) di[j] = s0[(size_t)j * sstride];
-        }
-    }
-    for (; y < h; y++) {
-        const uint32_t *sy = src + (size_t)y * sstride;
-        for (int x = 0; x < w; x++) dst[(size_t)x * dstride + y] = sy[x];
-    }
-}
-
-/* Vectorizable vertical box blur of ARGB bytes (edge-clamped when `pad`, zero-padded otherwise) for r <= 100. */
-static void blur_argb_v_u16(const uint8_t *restrict src, size_t sstride, uint8_t *restrict dst, size_t dstride,
-                            size_t row_bytes, int h, int r, int pad, uint16_t *restrict sums, uint16_t mul, int sh) {
-    const uint8_t *first_r = src, *last_r = src + (size_t)(h - 1) * sstride;
-    if (pad) {
-        uint16_t mult = (uint16_t)(r + 1);
-        for (size_t x = 0; x < row_bytes; x++) sums[x] = (uint16_t)((uint16_t)first_r[x] * mult);
-    } else {
-        for (size_t x = 0; x < row_bytes; x++) sums[x] = (uint16_t)first_r[x];
-    }
-    for (int k = 1; k <= r; k++) {
-        const uint8_t *kr = k < h ? src + (size_t)k * sstride : (pad ? last_r : NULL);
-        if (!kr) break;
-        for (size_t x = 0; x < row_bytes; x++) sums[x] = (uint16_t)(sums[x] + kr[x]);
-    }
-    for (int y = 0; y < h; y++) {
-        uint8_t *restrict to = dst + (size_t)y * dstride;
-        const uint8_t *add_r = y + r + 1 < h ? src + (size_t)(y + r + 1) * sstride : (pad ? last_r : NULL);
-        const uint8_t *sub_r = y >= r ? src + (size_t)(y - r) * sstride : (pad ? first_r : NULL);
-        if (add_r && sub_r) {
-            for (size_t x = 0; x < row_bytes; x++) {
-                uint16_t s = sums[x];
-                to[x] = (uint8_t)((uint16_t)(((uint32_t)s * (uint32_t)mul) >> 16) >> sh);
-                sums[x] = (uint16_t)(s + (uint16_t)add_r[x] - (uint16_t)sub_r[x]);
-            }
-        } else if (add_r) {
-            for (size_t x = 0; x < row_bytes; x++) {
-                uint16_t s = sums[x];
-                to[x] = (uint8_t)((uint16_t)(((uint32_t)s * (uint32_t)mul) >> 16) >> sh);
-                sums[x] = (uint16_t)(s + (uint16_t)add_r[x]);
-            }
-        } else if (sub_r) {
-            for (size_t x = 0; x < row_bytes; x++) {
-                uint16_t s = sums[x];
-                to[x] = (uint8_t)((uint16_t)(((uint32_t)s * (uint32_t)mul) >> 16) >> sh);
-                sums[x] = (uint16_t)(s - (uint16_t)sub_r[x]);
-            }
-        } else {
-            for (size_t x = 0; x < row_bytes; x++)
-                to[x] = (uint8_t)((uint16_t)(((uint32_t)sums[x] * (uint32_t)mul) >> 16) >> sh);
-        }
-    }
 }
 
 /* 3-pass separable box blur of premultiplied ARGB pixels (transparent outside, or edge repeated when `pad`). */
@@ -762,27 +829,7 @@ static void blur_argb_3pass(uint32_t *px, int w, int h, int stride, int r, int p
     if (r < 1 || w < 1 || h < 1) return;
     if (r > 32767) r = 32767;
     if (r <= 100) {
-        uint32_t win = 2u * (uint32_t)r + 1u;
-        int sh = 31 - __builtin_clz(win - 1u);
-        uint16_t mul = (uint16_t)(((1u << (16 + sh)) + win - 1u) / win);
-        size_t max_bytes = 4u * (size_t)(w > h ? w : h);
-        size_t npix = (size_t)w * (size_t)h;
-        size_t sz_buf = npix * sizeof(uint32_t);
-        size_t sums_off = (2u * sz_buf + 15u) & ~15u;
-        size_t need = sums_off + max_bytes * sizeof(uint16_t);
-        int owned;
-        uint8_t *buf = blur_workspace(need, &owned);
-        if (!buf) return;
-        uint32_t *t1 = (uint32_t *)buf;
-        uint32_t *t2 = (uint32_t *)(buf + sz_buf);
-        uint16_t *sums = (uint16_t *)(buf + sums_off);
-        for (int pass = 0; pass < 3; pass++) {
-            transpose_u32(px, (size_t)stride, t1, (size_t)h, w, h);
-            blur_argb_v_u16((const uint8_t *)t1, 4u * (size_t)h, (uint8_t *)t2, 4u * (size_t)h, 4u * (size_t)h, w, r, pad, sums, mul, sh);
-            transpose_u32(t2, (size_t)h, t1, (size_t)w, h, w);
-            blur_argb_v_u16((const uint8_t *)t1, 4u * (size_t)w, (uint8_t *)px, 4u * (size_t)stride, 4u * (size_t)w, h, r, pad, sums, mul, sh);
-        }
-        if (owned) free(buf);
+        blur_stream((uint8_t *)px, w, h, 4u * (size_t)stride, r, 0, 0, FilterBlur, pad);
         return;
     }
     uint32_t win = 2u * (uint32_t)r + 1u;
@@ -881,18 +928,159 @@ ISIM_GUEST_ABI void isim_gfx_pop_group_shaded(isim_shade_fn fn, void *ctx, doubl
     cairo_set_source(cr, pat);
     if (alpha >= 0.999) cairo_paint(cr); else cairo_paint_with_alpha(cr, alpha);
     cairo_restore(cr);
+    isim_host_effect_popped(pat, alpha, fn != NULL, NULL);
     cairo_pattern_destroy(pat);
+}
+
+static void filtered_shadow(cairo_t *cr, cairo_surface_t *s, const double *v, int isolate) {
+    double sigma = fmin(2047, fmax(0, v[26] * shadow_scale(cr)));
+    /* Keep the low-memory box fallback. Each pass contributes r(r+1)/3
+       variance; mix adjacent odd widths to approximate sigma^2. */
+    double ideal = (sqrt(4 * sigma * sigma + 1) - 1) / 2;
+    int r = (int)floor(ideal);
+    int wider = (int)lround(3 * (sigma * sigma - r * (r + 1)) / (2 * (r + 1)));
+    if (r >= 100) { r = (int)lround(ideal); wider = 0; }
+    double left, top, dx = v[27], dy = v[28];
+    cairo_user_to_device_distance(cr, &dx, &dy);
+    int pad = (int)ceil(3 * sigma);
+    if (!(fabs(dx) < cairo_image_surface_get_width(s) + pad && fabs(dy) < cairo_image_surface_get_height(s) + pad)) return;
+    const struct filtered_blur filter = { sigma, dx, dy };
+    cairo_surface_t *a8 = shadow_mask(s, 0, r, wider, pad, &filter, &left, &top);
+    if (!a8) return;
+    /* Opacity and blend apply once to the combined result. Reuse the popped group
+       for isolation. At full opacity keep the single-rounding path on opaque pixels. */
+    cairo_t *dst = isolate ? cairo_create(s) : cr;
+    cairo_save(dst);
+    cairo_identity_matrix(dst);
+    cairo_set_operator(dst, isolate ? CAIRO_OPERATOR_DEST_OVER : CAIRO_OPERATOR_OVER);
+    if (isolate || !shade_exact(dst, a8, left + dx, top + dy, v + 22)) {
+        cairo_set_source_rgba(dst, v[22], v[23], v[24], v[25]);
+        cairo_mask_surface(dst, a8, left + dx, top + dy);
+    }
+    cairo_restore(dst);
+    if (isolate) cairo_destroy(dst);
+    else {
+        /* The mask also bounds the unshifted source. Reuse that scan to avoid
+           compositing an entire screen of transparent pixels for a small view. */
+        cairo_path_t *path = cairo_copy_path(cr);
+        if (path->status == CAIRO_STATUS_SUCCESS && !path->num_data) {
+            cairo_matrix_t m; cairo_get_matrix(cr, &m);
+            cairo_identity_matrix(cr);
+            cairo_rectangle(cr, left, top, cairo_image_surface_get_width(a8), cairo_image_surface_get_height(a8));
+            cairo_clip(cr);
+            cairo_set_matrix(cr, &m);
+        }
+        cairo_path_destroy(path);
+    }
+    cairo_surface_destroy(a8);
+}
+
+/* A template can include artwork supplied by a fallback renderer.
+   Its opaque pixels cannot be translucent secondary ink. Elsewhere
+   allow one byte for premultiplication and antialiased coverage. */
+static int material_ink_matches(uint32_t pixel, uint32_t tint) {
+    int a = pixel >> 24;
+    if (a == 255) return 0;
+    for (int k = 0; k < 24; k += 8) {
+        int channel = pixel >> k & 255, expected = tint >> k & 255;
+        if (abs(channel * 255 - expected * a) > 255) return 0;
+    }
+    return 1;
+}
+
+/* A foreground with vibrancy is a mask on the material behind it. Feed
+   matrix_pixel the backdrop RGB and the foreground's coverage. The original
+   ink is the fallback if the accumulated backdrop is still translucent
+   or the target cannot be read. */
+static void backdrop_matrix(cairo_t *cr, cairo_surface_t *mask, const double *v) {
+    cairo_surface_t *dst = cairo_get_group_target(cr);
+    if (cairo_surface_get_type(dst) != CAIRO_SURFACE_TYPE_IMAGE ||
+        cairo_image_surface_get_format(dst) != CAIRO_FORMAT_ARGB32) return;
+    int w = cairo_image_surface_get_width(mask), h = cairo_image_surface_get_height(mask);
+    int dw = cairo_image_surface_get_width(dst), dh = cairo_image_surface_get_height(dst);
+    double mx, my, dx, dy;
+    cairo_surface_get_device_offset(mask, &mx, &my);
+    cairo_surface_get_device_offset(dst, &dx, &dy);
+    dx -= mx; dy -= my;
+    /* A Cairo group inherits the device scale. Its origin is the clip's
+       integral device-pixel origin, including inside another group. */
+    if (!(dx >= 0 && dy >= 0 && dx <= dw - w && dy <= dh - h &&
+          dx == floor(dx) && dy == floor(dy))) return;
+    cairo_surface_flush(dst);
+    cairo_surface_flush(mask);
+    int ms = cairo_image_surface_get_stride(mask) / 4, ds = cairo_image_surface_get_stride(dst) / 4;
+    uint32_t *ink = (uint32_t *)cairo_image_surface_get_data(mask);
+    const uint32_t *base = (const uint32_t *)cairo_image_surface_get_data(dst);
+    if (!ink || !base) return;
+    cairo_surface_t *art = isim_host_intrinsic_mask(mask);
+    if (art) cairo_surface_flush(art);
+    const uint32_t *preserve = art ? (const uint32_t *)cairo_image_surface_get_data(art) : NULL;
+    int stride = art ? cairo_image_surface_get_stride(art) / 4 : 0;
+    struct backdrop_layer *layers = NULL;
+    int tried = 0;
+    uint32_t last = 0, mapped = 0;
+    unsigned coverage = 0;
+    unsigned tint = v[30] >= 0x1000000 && v[30] < 0x2000000 ? (unsigned)v[30] : 0;
+    for (int y = 0; y < h; y++) {
+        uint32_t *row = ink + (size_t)y * ms;
+        const uint32_t *behind = base + (size_t)(y + (int)dy) * ds + (int)dx;
+        for (int x = 0; x < w; x++) {
+            uint32_t color = row[x];
+            if (!(color >> 24)) continue;
+            uint32_t fixed = preserve ? preserve[(size_t)y * stride + x] : 0;
+            if (fixed) {
+                /* Intrinsic paint and the remaining visible ink are
+                   additive in premultiplied space. If later artwork covered
+                   the recorded colour, keep the composite intact. */
+                if ((fixed >> 24) >= (color >> 24) || (fixed & 255) > (color & 255) ||
+                    (fixed & 0xff00) > (color & 0xff00) || (fixed & 0xff0000) > (color & 0xff0000)) continue;
+                color -= fixed;
+            }
+            if (tint && !material_ink_matches(color, tint)) continue;
+            unsigned a = color >> 24;
+            uint32_t p = behind[x];
+            if ((p >> 24) != 255) {
+                if (!tried) {
+                    layers = isim_host_backdrop_layers(dst, (int)dx, (int)dy, w, h);
+                    tried = 1;
+                }
+                if (!layers) continue;
+                p = isim_host_backdrop_pixel(layers, x, y, p);
+                if ((p >> 24) != 255) continue;
+            }
+            /* A run of full-coverage ink on a level material repeats
+               exactly the same matrix input, as does a hairline. */
+            if (p != last || a != coverage) {
+                last = p; coverage = a;
+                mapped = matrix_pixel(v, ((p >> 16) & 255) / 255., ((p >> 8) & 255) / 255., (p & 255) / 255., a / 255.);
+            }
+            uint32_t visible = mapped;
+            if (fixed && (mapped >> 24) > 255 - (fixed >> 24)) {
+                /* Accumulated strokes may saturate. Limit only the ink,
+                   leaving the intrinsic coverage available. */
+                unsigned room = 255 - (fixed >> 24), opacity = mapped >> 24;
+                visible = room << 24;
+                for (int k = 0; k < 24; k += 8)
+                    visible |= (((mapped >> k & 255) * room + opacity / 2) / opacity) << k;
+            }
+            row[x] = fixed + visible;
+        }
+    }
+    free(layers);
+    cairo_surface_mark_dirty(mask);
 }
 
 /* SwiftUI-style visual effects on a group pushed with isim_gfx_push_group (the content of one view):
    v[0..19]  4x5 colour matrix, rows R G B A, columns r g b a bias, on unpremultiplied 0..1 values (v[29] flag 1)
+             flag 2 takes RGB from the backdrop and alpha from the group instead.
+             Optional v[30] = 0x01RRGGBB restricts it to the specified foreground ink
    v[20]     blur radius in points (Gaussian-like: three box passes); v[29] flag 4 = opaque (edges repeat, no fade)
    v[21]     blend mode: 0 normal, 1 multiply, 2 screen, 3 overlay, 4 darken, 5 lighten, 6 colour dodge, 7 colour
              burn, 8 soft light, 9 hard light, 10 difference, 11 exclusion, 12 hue, 13 saturation, 14 colour,
              15 luminosity, 16 source atop, 17 destination over, 18 destination out, 19 plus darker, 20 plus lighter
    v[22..25] shadow colour (rgba; alpha 0 = no shadow), v[26] shadow radius (sigma), v[27] v[28] shadow offset (points)
-   The effects apply inside `rect` (the view's bounds, user space) widened by what the blur and shadow need, then
-   the group is painted with `alpha` and the blend mode. */
+   Matrix and blur apply within the widened view rect. The shadow follows the resulting group alpha.
+   The group is painted with `alpha` and the blend mode. */
 ISIM_GUEST_ABI void isim_gfx_pop_group_filtered(const double *v, double alpha, double x, double y, double w, double h) {
     cairo_t *cr = isim_host_cairo();
     cairo_pattern_t *pat = cairo_pop_group(cr);
@@ -906,7 +1094,10 @@ ISIM_GUEST_ABI void isim_gfx_pop_group_filtered(const double *v, double alpha, d
     if (blend < 0 || blend > 20) blend = 0;
     int flags = v ? (int)v[29] : 0;
     double shadowA = v ? v[25] : 0;
-    if (v && cairo_pattern_get_surface(pat, &s) == CAIRO_STATUS_SUCCESS && cairo_surface_get_type(s) == CAIRO_SURFACE_TYPE_IMAGE) {
+    int image = v && cairo_pattern_get_surface(pat, &s) == CAIRO_STATUS_SUCCESS &&
+                cairo_surface_get_type(s) == CAIRO_SURFACE_TYPE_IMAGE && cairo_image_surface_get_format(s) == CAIRO_FORMAT_ARGB32;
+    if (image && (flags & 2)) backdrop_matrix(cr, s, v);
+    if (image && ((flags & 1) || v[20] > 0)) {
         cairo_surface_flush(s);
         double ox, oy; cairo_surface_get_device_offset(s, &ox, &oy);
         int sw = cairo_image_surface_get_width(s), sh = cairo_image_surface_get_height(s), ss = cairo_image_surface_get_stride(s) / 4;
@@ -957,32 +1148,16 @@ ISIM_GUEST_ABI void isim_gfx_pop_group_filtered(const double *v, double alpha, d
                     blur_argb_3pass(px + Y0 * ss + X0, W, H, ss, r, 0);
             }
             cairo_surface_mark_dirty(s);
-            /* A failed shadow allocation must still let the group's content through. */
-            cairo_surface_t *a8 = shadowA > 0 ? cairo_image_surface_create(CAIRO_FORMAT_A8, W, H) : NULL;
-            if (a8 && cairo_surface_status(a8) == CAIRO_STATUS_SUCCESS) {
-                uint8_t *apx = cairo_image_surface_get_data(a8); int as = cairo_image_surface_get_stride(a8);
-                for (int yy = 0; yy < H; yy++) for (int xx = 0; xx < W; xx++) apx[yy * as + xx] = px[(yy + Y0) * ss + xx + X0] >> 24;
-                int r = (int)lround((sqrt(4 * srad * srad + 1) - 1) / 2);
-                blur_a8_3pass(apx, W, H, as, r, 0);
-                cairo_surface_mark_dirty(a8);
-                double ddx = v[27], ddy = v[28]; cairo_user_to_device_distance(cr, &ddx, &ddy);
-                cairo_save(cr);
-                cairo_identity_matrix(cr);
-                cairo_set_operator(cr, ops[blend]);
-                const double shade[4] = { v[22], v[23], v[24], v[25] * alpha };
-                if (blend || !shade_exact(cr, a8, X0 - ox + ddx, Y0 - oy + ddy, shade)) {
-                    cairo_set_source_rgba(cr, v[22], v[23], v[24], v[25] * alpha);
-                    cairo_mask_surface(cr, a8, X0 - ox + ddx, Y0 - oy + ddy);
-                }
-                cairo_restore(cr);
-            }
-            if (a8) cairo_surface_destroy(a8);
         }
     }
     cairo_save(cr);
+    if (image && shadowA > 0) filtered_shadow(cr, s, v, blend || alpha < 0.999);
     cairo_set_operator(cr, ops[blend]);
     cairo_set_source(cr, pat);
-    if (alpha >= 0.999) cairo_paint(cr); else cairo_paint_with_alpha(cr, alpha);
+    if (image && !blend && !(shadowA > 0)) isim_host_paint_group(cr, s, alpha >= .999 ? 1 : alpha);
+    else if (alpha >= 0.999) cairo_paint(cr); else cairo_paint_with_alpha(cr, alpha);
+    /* A shadow underneath leaves the original shape and colour intact. */
+    isim_host_effect_popped(pat, blend ? 0 : alpha, image && ((flags & 3) || v[20] > 0), NULL);
     cairo_restore(cr);
     cairo_pattern_destroy(pat);
 }

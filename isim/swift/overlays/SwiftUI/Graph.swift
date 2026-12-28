@@ -19,6 +19,20 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
 @MainActor final class _Graph {
     var storage: [String: AnyObject] = [:]
     var usedKeys: Set<String> = []
+    // Retain new representables for the next fitting query or mount. A series
+    // of queries with changing identities must not grow the mounted storage.
+    private var fittingRepresentables: [String: _AnyStorage] = [:]
+    func representableState<S: _AnyStorage>(_ key: String, make: () -> S) -> S {
+        usedKeys.insert(key)
+        if let s = storage[key] as? S { return s }
+        if let s = fittingRepresentables[key] as? S {
+            if !measuring { storage[key] = s }
+            return s
+        }
+        let s = make()
+        if measuring { fittingRepresentables[key] = s } else { storage[key] = s }
+        return s
+    }
     var views: [String: UIView] = [:]
     var mountedKeys: Set<String> = []
     weak var hostView: UIView?
@@ -105,7 +119,13 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     var receiveActions: [String: AnyObject] = [:]
     var idViews: [String: UIView] = [:]
     var appObservers: [NSObjectProtocol] = []
+    deinit { for observer in appObservers { NotificationCenter.default.removeObserver(observer) } }
     func installAppObservers() {
+        // Reduce Transparency changes material ink without changing the
+        // view's traits. Refresh mounted foregrounds both ways.
+        appObservers.append(NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil, queue: nil) { [weak self] _ in self?.invalidate() })
         // scenePhase follows the application state
         let names = [UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification,
                      UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification]
@@ -167,7 +187,7 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         }
         MainActor.assumeIsolated {
             onInvalidate?()
-            if rendering { pending = true; return }
+            if rendering || measuring { pending = true; return }
             hostView?.setNeedsLayout()
         }
     }
@@ -219,6 +239,7 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         }
         if let anim = animation { anim._run(update) } else { update() }
         matchedFrames = newMatched
+        fittingRepresentables = [:]
         storage = storage.filter { usedKeys.contains($0.key) }
         changeValues = changeValues.filter { usedChanges.contains($0.key) }
         for (k, t) in tasks where !usedTasks.contains(k) { t.cancel(); tasks[k] = nil }
@@ -233,7 +254,9 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
 
     /// Lays out the root for a proposal without mounting it (UIHostingController.sizeThatFits(in:)).
     func measure(_ size: CGSize, traits: UITraitCollection) -> CGSize {
-        guard !rendering else { return size }
+        // A representable's updateUIView can ask its hosting view for a fitting size.
+        // Do not resolve another tree and recursively update the same UIView.
+        guard !rendering, !measuring else { return size }
         var env = EnvironmentValues()
         env.colorScheme = traits.userInterfaceStyle == .dark ? .dark : .light
         _systemEnvironment(&env, traits: traits)
@@ -241,9 +264,14 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         // a measurement has no lasting effects: onAppear, task, onChange and the rest see the next render as before
         let saved = (postRender, usedKeys, appeared, disappearActions, tasks, changeValues)
         measuring = true
+        usedKeys = []
         defer {
-            measuring = false
+            if !fittingRepresentables.isEmpty {
+                fittingRepresentables = fittingRepresentables.filter { usedKeys.contains($0.key) }
+            }
             postRender = saved.0; usedKeys = saved.1; appeared = saved.2; disappearActions = saved.3; tasks = saved.4; changeValues = saved.5
+            measuring = false
+            if pending { pending = false; hostView?.setNeedsLayout() }
         }
         let node = _resolve(root(), _Context(graph: self, path: "root", environment: env, nav: nil))
         func dim(_ v: CGFloat) -> CGFloat? { v.isFinite && v > 0 && v < 1e6 ? v : nil }
@@ -255,7 +283,7 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     /// where it is flexible (it takes more room when offered: Color, Spacer, .frame(maxWidth: .infinity)); nil while
     /// rendering.
     func intrinsicSize(traits: UITraitCollection) -> CGSize? {
-        guard !rendering else { return nil }
+        guard !rendering, !measuring else { return nil }
         let ideal = measure(.zero, traits: traits), roomy = measure(CGSize(width: 100_000, height: 100_000), traits: traits)
         return CGSize(width: roomy.width > ideal.width + 0.5 ? UIView.noIntrinsicMetric : ideal.width,
                       height: roomy.height > ideal.height + 0.5 ? UIView.noIntrinsicMetric : ideal.height)
@@ -326,7 +354,10 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     /// the right, offsets mirror); content drawn by a view (text, images, shapes) is not mirrored.
     func mirrorRTL(_ n: _Node, rtl parentRTL: Bool, width: CGFloat) {
         if n.direction == nil { n.direction = parentRTL ? .rightToLeft : .leftToRight }
-        if parentRTL { n.frame.origin.x = width - n.frame.maxX + ((n as? _LabeledControlNode)?.overhang ?? 0) }
+        if parentRTL {
+            let overhang = (n as? _LabeledControlNode)?.overhang ?? (n as? _RepresentedSymbol)?.symbolMirrorOffset ?? 0
+            n.frame.origin.x = width - n.frame.maxX + overhang
+        }
         // the container of a group or section places its views: they mirror in it, as it does
         let section = n as? _SectionNode, spliced = n.transparent || section?.placed == false
         let rtl = spliced ? parentRTL : n.isRTL, w = spliced ? width : n.frame.width
@@ -347,48 +378,132 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         }
     }
 
+    // A centred symbol can also carry its own padding, frame or overlaid
+    // stroke. A baseline stack shares its vertical edges with the symbol
+    // only when that symbol spans the full height of the line.
+    private func centredSymbol(_ node: _Node) -> Bool {
+        var content = node
+        while let wrapper = content as? _WrapperNode,
+              wrapper is _PaddingNode || wrapper is _FrameNode || wrapper is _OverlayNode || wrapper is _BackgroundNode {
+            content = wrapper.child
+        }
+        if let image = content as? _ImageNode { return image.symbolName != nil && !image.resizable }
+        guard let stack = content as? _StackNode, stack.axis == .horizontal,
+              stack.alignment.vertical == .firstTextBaseline || stack.alignment.vertical == .lastTextBaseline else { return false }
+        return _flatten(stack.children).contains { child in
+            guard let image = child as? _ImageNode, image.symbolName != nil, !image.resizable else { return false }
+            return abs(image.frame.minY) < 1e-6 && abs(image.frame.height - stack.frame.height) < 1e-6
+        }
+    }
+
     /// Like SwiftUI, views are laid out exactly, but shown with every edge on the nearest whole pixel of the screen (halves
     /// go right and down). Rows and scrolled content start on whole pixels. Whether something is on half a pixel depends on
     /// the last bits, so this adds and rounds in the order that gives a phone's results: a stack counts on from its own place
     /// on the screen, view by view (`at`).
-    func snapToPixels(_ n: _Node, exact: CGPoint, placed: CGPoint, at: [ObjectIdentifier: CGPoint] = [:]) {
-        let f = CGRect(origin: at[ObjectIdentifier(n)] ?? CGPoint(x: n.frame.minX + exact.x, y: n.frame.minY + exact.y), size: n.frame.size)
+    func snapToPixels(_ n: _Node, exact: CGPoint, placed: CGPoint, at: [ObjectIdentifier: CGPoint] = [:], inRow: Bool = false) {
+        func origin(_ child: _Node, in parent: CGPoint) -> CGPoint {
+            if let offset = child as? _OffsetNode { return offset.screenOrigin(in: parent) }
+            return CGPoint(x: child.frame.minX + parent.x, y: child.frame.minY + parent.y)
+        }
+        let f = CGRect(origin: at[ObjectIdentifier(n)] ?? origin(n, in: exact), size: n.frame.size)
         let scale = _pixels, pixel = 1 / scale
-        func near(_ v: CGFloat) -> CGFloat { v.isFinite ? ((v + pixel / 2) / pixel).rounded(.down) / scale : v }
-        let x = near(f.minX), y = near(f.minY)
+        let symbol = (n as? _RepresentedSymbol)?.symbolMirrorOffset != nil
+        // A fixed system image and the background attached directly to it
+        // share the same pixel-sized box. Place the pair as one unit.
+        let artwork = ((n as? _BackgroundNode)?.child ?? n) as? _ImageNode
+        let fixedSymbol = _isimGlassLook && artwork?.symbolName != nil && artwork?.resizable == false
+        func near(_ v: CGFloat) -> CGFloat {
+            guard v.isFinite else { return v }
+            // UIKit's symbol bearings are already in pixels. Perform the
+            // addition in that space. Accumulating stack offsets in points
+            // can leave a centred image a few ulps short of a half-pixel.
+            if fixedSymbol { return (v * scale + 0.5 + 1e-6).rounded(.down) / scale }
+            if symbol { return (v * scale + 0.5).nextUp.rounded(.down) / scale }
+            return ((v + pixel / 2) / pixel).rounded(.down) / scale
+        }
+        // The far edge of a hosted UIKit view, and of a rounded shape: add the origin and the size in pixels, where whole
+        // and half sizes are exact. Their sum in points can lose its last bit and put an edge that is on half a pixel on
+        // the other side of it. A phone does round the sum in points for a plain colour, even behind a hosted view of the
+        // same frame, and in a list row, which has a grid of its own.
+        let exactEnd: Bool
+        switch n {
+        case let shape as _ShapeNode: if case .rect = shape.kind { exactEnd = false } else { exactEnd = true }
+        case is _RepresentedSymbol, is _ProgressNode: exactEnd = true
+        default: exactEnd = false
+        }
+        func far(_ origin: CGFloat, _ length: CGFloat) -> CGFloat {
+            guard _isimGlassLook, exactEnd, !inRow, !symbol, origin.isFinite, length.isFinite else { return near(origin + length) }
+            // A size that is a whole number of half pixels can itself be a bit off. The origin's last bits do count.
+            let size = length * scale, halves = (size * 2).rounded() / 2
+            return (origin * scale + (abs(size - halves) < 1e-6 ? halves : size) + 0.5).rounded(.down) / scale
+        }
+        // An image flush against its container (for example, a button's
+        // label) must stay flush when the container has already snapped.
+        let flush = fixedSymbol && n is _ImageNode
+        let x = flush && f.minX == exact.x ? placed.x : near(f.minX)
+        let y = flush && f.minY == exact.y ? placed.y : near(f.minY)
         if !n.transparent {
-            // text and pictures keep their size: a pixel less would cut a word off
-            let fixed = n is _TextNode || n is _RichTextNode || (n as? _ImageNode)?.resizable == false
+            // Keep integral text and image sizes to avoid clipping. Preserve a circle's
+            // integral diameter too. Rounding the far edges can lose a pixel on one axis.
+            let circle: Bool
+            if case .circle? = (n as? _ShapeNode)?.kind { circle = f.width == f.height } else { circle = false }
+            let fixed = circle || symbol || fixedSymbol || n is _TextNode || n is _RichTextNode || (n as? _ImageNode)?.resizable == false
             func whole(_ v: CGFloat) -> Bool { fixed && abs(v * scale - (v * scale).rounded()) < 1e-6 }
-            n.frame = CGRect(x: x - placed.x, y: y - placed.y, width: whole(f.width) ? f.width : near(f.maxX) - x, height: whole(f.height) ? f.height : near(f.maxY) - y)
+            n.frame = CGRect(x: x - placed.x, y: y - placed.y,
+                             width: whole(f.width) ? f.width : far(f.minX, f.width) - x,
+                             height: whole(f.height) ? f.height : far(f.minY, f.height) - y)
         }
         let own = n is _ListNode || n is _ScrollNode
         // what is on glass is a layer of its own: it counts from the glass's edges on the screen
         let glass = (n as? _BackgroundNode)?.background is _GlassNode
-        let from = n.transparent ? exact : own || glass ? .zero : f.origin, to = n.transparent ? placed : own || glass ? .zero : CGPoint(x: x, y: y)
+        let to = n.transparent ? placed : own || glass ? .zero : CGPoint(x: x, y: y)
+        let from = n.transparent ? exact : own || glass ? .zero : fixedSymbol ? to : f.origin
         var at = n.transparent ? at : [:]
         if let stack = n as? _StackNode, !n.transparent {
             var next: CGFloat?
             for (i, c) in _flatten(stack.children).enumerated() where i < stack.steps.count {
-                var p = CGPoint(x: c.frame.minX + from.x, y: c.frame.minY + from.y)
+                var p = origin(c, in: from)
                 if stack.axis == .vertical { if let v = next, abs(v - p.y) < 1e-6 { p.y = v }; next = (p.y + c.frame.height) + stack.steps[i] }
                 else { if let v = next, abs(v - p.x) < 1e-6 { p.x = v }; next = (p.x + c.frame.width) + stack.steps[i] }
-                // A centered HStack child is placed from the stack's center on screen. Adding the local
-                // offset instead can put a half-pixel edge on the other side of the rounding boundary.
+                // On a list row's own grid, a centered HStack child is placed from the middle of the stack. Adding its
+                // local offset instead can put a half-pixel edge on the other side of the rounding boundary.
                 // A labelled control places its own fixed-size view within the space assigned by the stack.
-                if stack.axis == .horizontal, stack.alignment.vertical == .center,
+                if inRow, stack.axis == .horizontal, stack.alignment.vertical == .center,
                    !(c is _LabeledControlNode), c.frame.midY == f.height / 2 {
                     p.y = f.midY - c.frame.height / 2
                 }
                 at[ObjectIdentifier(c)] = p
             }
         }
-        for c in n.children { snapToPixels(c, exact: from, placed: to, at: at) }
-        for case let c? in extraNodes(n) { snapToPixels(c, exact: from, placed: to) }
+        if let stack = n as? _ZStackNode, !inRow, _isimGlassLook, stack.alignment == .center {
+            // Place a whole-pixel symbol box by its centre. Work in
+            // half pixels until both edges have been located. Adding a
+            // local offset in points can lose a bit at a half-pixel tie
+            // and either shift the line or shrink the attached artwork.
+            func centred(_ value: CGFloat, _ length: CGFloat, _ middle: CGFloat) -> CGFloat {
+                let size = length * scale, whole = size.rounded()
+                let start = ((2 * middle * scale).rounded() - whole) / 2
+                guard abs(size - whole) < 1e-6, abs(value * scale - start) < 1e-6 else { return value }
+                let point = start / scale
+                // The nearest representable point can fall just below
+                // the tie at 3x. Use the next one only when converting
+                // back would round to a different pixel.
+                let first = (start + 0.5).rounded(.down) / scale
+                return near(point) < first ? point.nextUp : point
+            }
+            for child in _flatten(stack.children) where centredSymbol(child) {
+                var p = origin(child, in: from)
+                p.x = centred(p.x, child.frame.width, f.midX)
+                p.y = centred(p.y, child.frame.height, f.midY)
+                at[ObjectIdentifier(child)] = p
+            }
+        }
+        for c in n.children { snapToPixels(c, exact: from, placed: to, at: at, inRow: inRow) }
+        for case let c? in extraNodes(n) { snapToPixels(c, exact: from, placed: to, inRow: inRow) }
         if let list = n as? _ListNode {                      // its rows, which are not its children
-            for row in list.rows { snapToPixels(row.node, exact: .zero, placed: .zero) }
-            for footer in list.footers { snapToPixels(footer.0, exact: .zero, placed: .zero) }
-            for h in list.headers where !list.banded(list.sections[h.section]) { snapToPixels(h.node, exact: CGPoint(x: 0, y: 0.01), placed: .zero) }
+            for row in list.rows { snapToPixels(row.node, exact: .zero, placed: .zero, inRow: true) }
+            for footer in list.footers { snapToPixels(footer.0, exact: .zero, placed: .zero, inRow: true) }
+            for h in list.headers where !list.banded(list.sections[h.section]) { snapToPixels(h.node, exact: CGPoint(x: 0, y: 0.01), placed: .zero, inRow: true) }
         }
     }
 
@@ -468,6 +583,18 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         for (_, v) in gone where !leaving.contains(where: { v === $0 || v.isDescendant(of: $0) }) { v.removeFromSuperview() }
     }
 
+    /// Place and measure siblings in source order. Only their stacking and hit testing use zIndex.
+    /// Swift's stable sort keeps the later child in front at an equal depth.
+    func mountSiblings(_ nodes: [_Node], in view: UIView) {
+        if nodes.count > 1, nodes.contains(where: { $0.stackingOrder != 0 }) {
+            for i in nodes.indices.sorted(by: { nodes[$0].stackingOrder < nodes[$1].stackingOrder }) {
+                mount(nodes[i], in: view, order: i)
+            }
+        } else {
+            for (i, c) in nodes.enumerated() { mount(c, in: view, order: i) }
+        }
+    }
+
     /// Mounts a node (and its subtree) as a subview of `parent` at `frame` (node.frame is parent-relative).
     func mount(_ node: _Node, in parent: UIView, order: Int) {
         if node is _GroupNode && !(node.children.isEmpty) && node.transparent {
@@ -522,7 +649,9 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
             newMatched[m.matchKey] = parent.convert(node.frame, to: hostView)
         }
         v._setDirection(rtl: node.isRTL)                           // UIKit controls inside follow
-        if let id = node.accessibilityIdentifier { v.accessibilityIdentifier = id }
+        if v._usesSwiftUIControlElement || node.accessibilityIdentifier != nil {
+            v._setSwiftUIIdentifier(node.accessibilityIdentifier)
+        }
         if let label = node.accessibilityLabel { v.accessibilityLabel = label }
         for apply in node.accessibilityApply { apply(v) }          // accessibility modifiers (Accessibility.swift)
         // rotor entries find their elements by ForEach id or .id(_:) (Accessibility+More.swift)
@@ -541,6 +670,21 @@ extension UIImage {
     func _directed(_ rtl: Bool) -> UIImage { rtl ? withHorizontallyFlippedOrientation() : self }
 }
 extension UIView {
+    /// A Button (including NavigationLink) or Toggle has its own accessibility identity.
+    /// Views supplied by UIViewRepresentable retain their UIKit identifiers.
+    var _usesSwiftUIControlElement: Bool {
+        self is _SUIControl || self is _SUISwitch || self is _SUIToolbarButton
+    }
+    func _setSwiftUIIdentifier(_ identifier: String?) {
+        if _usesSwiftUIControlElement {
+            let hook = NSSelectorFromString("_isim_setSwiftUIAccessibilityIdentifier:")
+            if responds(to: hook) {
+                perform(hook, with: identifier as NSString?)
+                return
+            }
+        }
+        accessibilityIdentifier = identifier
+    }
     /// The view's own direction, where it differs from the app's.
     func _setDirection(rtl: Bool) {
         if rtl != (UIApplication.shared.userInterfaceLayoutDirection == .rightToLeft) {
@@ -603,6 +747,8 @@ extension UIView {
     var ignoresSafeArea: Bool { children.count == 1 ? children[0].ignoresSafeArea : false }
     /// Height of the lines that fit, including modifiers. Only text can shrink to fit a smaller proposal.
     func textHeight(fitting height: CGFloat) -> CGFloat? { children.count == 1 ? children[0].textHeight(fitting: height) : nil }
+    /// A container starts a new stacking context, even when it has just one child.
+    var stackingOrder = 0.0
     /// Spacer-like flexibility along a stack axis
     var isSpacer: Bool { false }
     var layoutPriority: Double { children.count == 1 ? children[0].layoutPriority : 0 }
@@ -798,7 +944,7 @@ final class _StackNode: _Node {
         steps = _stackPlace(children, axis: axis, spacing: spacing, automatic: automatic, alignment: alignment, in: rect, relative: true)
     }
     override func mountChildren(_ g: _Graph, in view: UIView) {
-        for (i, c) in _flatten(children).enumerated() { g.mount(c, in: view, order: i) }
+        g.mountSiblings(_flatten(children), in: view)
         if !pinned.isEmpty { _registerPins(_sectionPins(children, pinned, axis: axis, host: view, g), from: view, horizontal: axis == .horizontal, g) }
     }
 }
@@ -829,9 +975,7 @@ final class _ZStackNode: _Node {
         }
     }
     override func mountChildren(_ g: _Graph, in view: UIView) {
-        // later children draw on top; .zIndex reorders (stable)
-        let items = _flatten(children).enumerated().map { ($0.offset, $0.element, ($0.element as? _EffectNode)?.zIndexValue ?? 0) }
-        for (i, c, _) in items.sorted(by: { $0.2 != $1.2 ? $0.2 < $1.2 : $0.0 < $1.0 }) { g.mount(c, in: view, order: i) }
+        g.mountSiblings(_flatten(children), in: view)
     }
 }
 
@@ -859,7 +1003,10 @@ class _WrapperNode: _Node {
     var child: _Node { children[0] }
     /// modifiers (overlay, background, ...) lay out like the content they wrap
     override var ignoresSafeArea: Bool { child.ignoresSafeArea }
-    init(path: String, child: _Node) { super.init(path: path, children: [child]) }
+    init(path: String, child: _Node) {
+        super.init(path: path, children: [child])
+        stackingOrder = child.stackingOrder        // modifiers stay in the same container
+    }
 }
 
 final class _PaddingNode: _WrapperNode {
@@ -870,9 +1017,12 @@ final class _PaddingNode: _WrapperNode {
         let s = child.sizeThatFits(p.inset(insets))
         return CGSize(width: s.width + insets.leading + insets.trailing, height: s.height + insets.top + insets.bottom)
     }
+    func childFrame(in size: CGSize) -> CGRect {
+        CGRect(x: insets.leading, y: insets.top, width: max(0, size.width - insets.leading - insets.trailing), height: max(0, size.height - insets.top - insets.bottom))
+    }
     override func place(_ rect: CGRect) {
         frame = rect
-        child.place(CGRect(x: insets.leading, y: insets.top, width: max(0, rect.width - insets.leading - insets.trailing), height: max(0, rect.height - insets.top - insets.bottom)))
+        child.place(childFrame(in: rect.size))
     }
 }
 
@@ -914,13 +1064,16 @@ final class _FrameNode: _WrapperNode {
         }
         return CGSize(width: w, height: h)
     }
-    override func place(_ rect: CGRect) {
-        frame = rect
+    func childFrame(in size: CGSize) -> CGRect {
         // A frame constrains itself, not its contents: they keep their size and overflow it, aligned.
         // A list symbol column is an internal line box, not a user frame.
-        var size = _sizeIn(rect.size, child)
-        if symbolColumn { size = CGSize(width: min(size.width, rect.width), height: min(size.height, rect.height)) }
-        child.place(_align(size, in: CGRect(origin: .zero, size: rect.size), alignment))
+        var inner = _sizeIn(size, child)
+        if symbolColumn { inner = CGSize(width: min(inner.width, size.width), height: min(inner.height, size.height)) }
+        return _align(inner, in: CGRect(origin: .zero, size: size), alignment)
+    }
+    override func place(_ rect: CGRect) {
+        frame = rect
+        child.place(childFrame(in: rect.size))
     }
 }
 
@@ -989,11 +1142,13 @@ final class _ColorNode: _Node {
         : UIColor(red: 60 / 255, green: 60 / 255, blue: 67 / 255, alpha: 0.29)
 }
 final class _DividerNode: _Node {
+    var vibrancy: [Double]?
     override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: p.width ?? 10, height: 1 / max(1, UIScreen.main.scale)) }
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { UIView() }
         // iOS 26 made UIKit's separator colour lighter, but not SwiftUI's dividers
         v.backgroundColor = _isimGlassLook ? _dividerColor : .separator
+        _setVFX(v, vibrancy)
         return v
     }
 }

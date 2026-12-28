@@ -132,7 +132,7 @@ public struct Stepper<Label: View>: View, _PrimitiveView {
         let l = _resolve(label, ctx.child("label"))
         let st = _StepperNode(path: ctx.path + "/stepper", canInc: canIncrement && ctx.environment.isEnabled, canDec: canDecrement && ctx.environment.isEnabled,
                               inc: onIncrement, dec: onDecrement)
-        return _StackNode(path: ctx.path, axis: .horizontal, spacing: nil, alignment: .center, children: [l, _SpacerNode(path: ctx.path + "/sp", minLength: 8), st])
+        return st.labeled(l, in: ctx)
     }
 }
 extension Stepper where Label == Text {

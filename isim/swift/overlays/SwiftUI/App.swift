@@ -203,6 +203,9 @@ final class _SUIHostView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override func layoutSubviews() {
         super.layoutSubviews()
+        // updateUIView may force layoutIfNeeded() even during a fitting query.
+        // Keep this pass's state and run the requested layout after it unwinds.
+        if graph.rendering || graph.measuring { graph.pending = true; return }
         graph.render(bounds: bounds, safeArea: safeAreaInsets, traits: traitCollection)
         if intrinsicAsked {                                     // the content may have a new ideal size
             let old = intrinsic

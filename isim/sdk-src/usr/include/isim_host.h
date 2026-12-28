@@ -57,6 +57,8 @@ void isim_gfx_backdrop_material(double x, double y, double w, double h, double r
 /* An iOS 26 system material (host.c). 0: the backdrop cannot be read (a PDF page) and nothing was drawn. */
 int isim_gfx_backdrop_tone(double x, double y, double w, double h, double r, double sigma, const double *tone);
 int isim_gfx_backdrop_tones(double x, double y, double w, double h, double r, double sigma, const double *tone, double share, const double *more);   /* more: sigma, tone */
+/* Floating sheet, including the origin in device pixels of an offscreen redraw. */
+int isim_gfx_sheet_material(double x, double y, double w, double h, double sigma, const double *tone, int origin_x, int origin_y);
 void isim_gfx_push_group(void);
 void isim_gfx_pop_group(double alpha);
 void isim_gfx_pop_group_masked(double alpha);   /* after push_group (content) + push_group (mask): content through the mask's alpha */
@@ -125,12 +127,13 @@ int isim_image_symbol_variable(const char *name, double value, double *w, double
 void isim_image_draw(int handle, double x, double y, double w, double h, const double *tint_rgba, double alpha);
 /* symbols: draw with a UIImageSymbolWeight (0 unspecified, 1 ultraLight ... 9 black) */
 void isim_image_draw_symbol(int handle, double x, double y, double w, double h, const double *tint_rgba, double alpha, int weight);
-/* symbol rendering modes: layers (2: glyph in an enclosure, else 1) and drawing with rgba[8] (primary, secondary) */
+/* Symbol rendering modes: one to three groups. Foreground first. Layered takes 8 doubles, palette takes 12. */
 int isim_image_symbol_layers(int handle);
 /* a symbol's image on iOS: width, height and baseline above the bottom, in points; scale 1 small, 2 medium, 3 large.
    For the legacy design use scale 0 and pass the already scaled point size. Returns 0 if unknown. */
 int isim_image_symbol_size(int handle, double pt, int weight, int scale, double size[3]);
 void isim_image_draw_symbol_layered(int handle, double x, double y, double w, double h, const double *rgba2, double alpha, int weight);
+void isim_image_draw_symbol_palette(int hd, double x, double y, double w, double h, const double *rgba3, double alpha, int weight);
 int isim_image_is_template(int handle);
 void isim_image_free(int handle);
 void isim_image_draw_part(int handle, double sx, double sy, double sw, double sh, double x, double y, double w, double h,

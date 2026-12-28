@@ -2,8 +2,8 @@
 // collapses into a stack; selecting in a column's List pushes the next column; iPad: columns side by side with a
 // sidebar button, columnVisibility, balanced / prominentDetail styles, column widths), toolbar visibility / background /
 // colour scheme for the navigation bar and tab bar, and sheet detents (`presentationDetents`, drag indicator,
-// background, corner radius): a sheet whose detents are not just `.large` is drawn by isim as a card of that height
-// over a dimmed background (drag the grabber between detents or down to dismiss; tap outside to dismiss).
+// background, corner radius). Glass phone sheets use UIKit's page sheet, including interactive detent changes.
+// The custom card below remains for older appearances and iPad detents.
 import UIKit
 
 // MARK: - navigationDestination(isPresented:) / (item:)
@@ -275,7 +275,7 @@ public struct ToolbarRole: Sendable {
 
 // MARK: - Sheet detents
 
-@MainActor final class _SheetConfig {
+@MainActor final class _SheetConfig: NSObject, UISheetPresentationControllerDelegate {
     var detents: Set<PresentationDetent>?
     var selection: Binding<PresentationDetent>?
     var indicator: Visibility = .automatic
@@ -288,6 +288,59 @@ public struct ToolbarRole: Sendable {
     var sizing = 0
     var backgroundInteraction = false
     var undimmedUpThrough: PresentationDetent?
+
+    // Use one geometry and one drag recognizer for SwiftUI and UIKit. Keep the mapping to the caller's
+    // detents so dragging updates a selection binding, while an unbound selection stays with the controller.
+    weak var phoneSheet: UISheetPresentationController?
+    private var mapped: [PresentationDetent: UISheetPresentationController.Detent] = [:]
+    private var appliedBackground: Color?
+    @objc var _isim_sheetBackground: UIColor? { background?.uiColor }
+
+    var showsGrabber: Bool { indicator == .visible || (indicator == .automatic && (detents?.count ?? 0) > 1) }
+
+    func updatePhoneSheet() {
+        guard let sheet = phoneSheet else { return }
+        var supported = detents ?? []
+        if supported.isEmpty { supported = [.large] }
+        if supported != Set(mapped.keys) {
+            let ordered = supported.sorted { $0.id < $1.id }
+            mapped = Dictionary(uniqueKeysWithValues: ordered.map { ($0, $0.uiDetent) })
+            sheet.detents = ordered.compactMap { mapped[$0] }   // UIKit orders by resolved height on each resize
+            if let id = sheet.selectedDetentIdentifier, !sheet.detents.contains(where: { $0.identifier == id }) {
+                sheet.selectedDetentIdentifier = nil
+            }
+        }
+        if let value = selection?.wrappedValue, let id = mapped[value]?.identifier, sheet.selectedDetentIdentifier != id {
+            sheet.selectedDetentIdentifier = id
+        }
+        let undimmed = backgroundInteraction ? (undimmedUpThrough ?? .large).uiDetent.identifier : nil
+        if sheet.largestUndimmedDetentIdentifier != undimmed { sheet.largestUndimmedDetentIdentifier = undimmed }
+        if sheet.prefersGrabberVisible != showsGrabber { sheet.prefersGrabberVisible = showsGrabber }
+        let radius = cornerRadius ?? UISheetPresentationController.automaticDimension
+        if sheet.preferredCornerRadius != radius || appliedBackground != background {
+            sheet.preferredCornerRadius = radius
+            appliedBackground = background
+            sheet.invalidateDetents()
+        }
+    }
+
+    func sheetPresentationControllerDidChangeSelectedDetentIdentifier(_ sheet: UISheetPresentationController) {
+        if let id = sheet.selectedDetentIdentifier, let d = mapped.first(where: { $0.value.identifier == id }) {
+            selection?.wrappedValue = d.key
+        }
+    }
+}
+
+private extension PresentationDetent {
+    @MainActor var uiDetent: UISheetPresentationController.Detent {
+        if self == .medium { return .medium() }
+        if self == .large { return .large() }
+        let fraction = id.hasPrefix("f")
+        let value = CGFloat(Double(id.dropFirst()) ?? 0)
+        return .custom(identifier: .init(id)) { context in
+            fraction ? context.maximumDetentValue * value : value
+        }
+    }
 }
 struct _SheetConfigKey: EnvironmentKey { static var defaultValue: _SheetConfig? { nil } }
 extension EnvironmentValues { var _sheetConfig: _SheetConfig? { get { self[_SheetConfigKey.self] } set { self[_SheetConfigKey.self] = newValue } } }
@@ -339,16 +392,22 @@ public struct PresentationBackgroundInteraction: Sendable {
 public struct PresentationContentInteraction: Sendable { let id: Int; public static let automatic = Self(id: 0), resizes = Self(id: 1), scrolls = Self(id: 2) }
 public struct PresentationAdaptation: Sendable { let id: Int; public static let automatic = Self(id: 0), none = Self(id: 1), popover = Self(id: 2), sheet = Self(id: 3), fullScreenCover = Self(id: 4) }
 
-/// Renders the sheet content once off screen to learn its detents; sheets that are not just `.large` are
-/// presented over the full screen with isim's own card (returns true).
+/// Resolve preferences off screen. Return true when the presentation is configured, including its detents.
 @MainActor func _prepareDetentSheet(_ hc: _SUIPresentedHostingController, _ config: _SheetConfig, from presenter: UIView?,
                                     content: @escaping () -> AnyView, dismiss: @escaping () -> Void) -> Bool {
     guard let w = presenter?.window else { return false }
     hc.view.frame = w.bounds
     hc.view.setNeedsLayout(); hc.view.layoutIfNeeded()
-    guard let d = config.detents, !d.isEmpty, d != [.large] else { return false }
+    let hasDetents = config.detents.map { !$0.isEmpty && $0 != [.large] } ?? false
+    if hasDetents { _ = UIApplication.shared._isim_firstResponder?.resignFirstResponder() }
+    if _isimGlassLook, !_isimPad, w.bounds.width < 700, let sheet = hc.sheetPresentationController {
+        config.phoneSheet = sheet
+        sheet.delegate = config
+        config.updatePhoneSheet()
+        return true
+    }
+    guard hasDetents else { return false }
     config.custom = true
-    _ = UIApplication.shared._isim_firstResponder?.resignFirstResponder()      // the keyboard goes away, as for a sheet
     hc.modalPresentationStyle = .overFullScreen
     hc.view.backgroundColor = .clear
     hc.rootView = AnyView(_DetentSheet(config: config, content: content, dismiss: dismiss))
@@ -385,7 +444,7 @@ struct _DetentSheet: View, _PrimitiveView {
         let base = st.value ?? selected ?? heights.first?.1 ?? full * 0.5
         let h = max(0, base - drag.value)
         let cfg = config, close = dismiss
-        let showGrabber = config.indicator == .visible || (config.indicator == .automatic && detents.count > 1)
+        let showGrabber = config.showsGrabber
         let redraw = { [weak g] in g?.invalidate() }
         let glass = _isimGlassLook                                       // iOS 26: rounder, the grabber over the content
         let handle = ZStack {

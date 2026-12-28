@@ -182,7 +182,23 @@ static NSAttributedString *scale_text(NSAttributedString *s, CGFloat scale) {
     if (!_adjustsFontSizeToFitWidth || !_text.length || size.width <= 0 || low >= 1) return 1;
     if ([self _isim_fits:size scale:1 width:&wide]) return 1;
     BOOL one = _numberOfLines == 1;
-    if (![self _isim_fits:size scale:low width:&narrow]) return one && isim_ui_glass() ? floor(low * _font.pointSize * 4 + 0.01) / 4 / _font.pointSize : low;
+    /* Modern single-line drawing uses quarter-point sizes. Searching in
+       points and stopping within a pixel can skip the last size that fits. */
+    if (one && isim_ui_glass()) {
+        CGFloat units = 4 * _font.pointSize;
+        if (!isfinite(units) || units < 1) return low;
+        CGFloat lo = MAX(1, floor(units * low)), hi = ceil(units);
+        while (hi - lo > 1) {
+            CGFloat mid = floor(lo + (hi - lo) / 2);
+            if (!(mid > lo && mid < hi)) break;
+            if ([self _isim_fits:size scale:mid / units width:&narrow]) lo = mid;
+            else hi = mid;
+        }
+        /* The minimum can lie between quarter points. Use it exactly
+           if no larger step fits, as SwiftUI's fitted line does. */
+        return MAX(low, lo / units);
+    }
+    if (![self _isim_fits:size scale:low width:&narrow]) return low;
     CGFloat pixel = 1 / isim_ui_device()->scale;
     for (int i = 0; i < 12 && (high - low) * _font.pointSize > (one ? 1.0 / 64 : 1.0 / 8); i++) {
         if (one && size.width - narrow < pixel) break;
@@ -191,8 +207,6 @@ static NSAttributedString *scale_text(NSAttributedString *s, CGFloat scale) {
         if ([self _isim_fits:size scale:middle width:&w]) { low = middle; narrow = w; }
         else { high = middle; wide = w; }
     }
-    /* a phone on iOS 27.3.1 draws one line at the next smaller quarter of a point */
-    if (one && isim_ui_glass()) low = floor(low * _font.pointSize * 4 + 0.01) / 4 / _font.pointSize;
     return low;
 }
 /* the lines that are drawn: no more than are allowed, nor than have room in the label's height (at least one) */
@@ -260,6 +274,7 @@ static CGFloat on_line_pixel(CGFloat v) { CGFloat u = isim_ui_device()->scale; r
     if (a) isim_ui_draw_attributed_label(a, f, c, r, _textAlignment, lines, alpha, style);
     else isim_ui_draw_label(_text, f, c, r, _textAlignment, lines, alpha, style);
 }
+- (BOOL)_isim_usesWholePointTitleInset { return NO; }
 - (void)drawTextInRect:(CGRect)r {
     if (!_text.length) return;
     UIColor *c = _highlighted && _highlightedTextColor ? _highlightedTextColor : _textColor;
@@ -268,14 +283,24 @@ static CGFloat on_line_pixel(CGFloat v) { CGFloat u = isim_ui_device()->scale; r
     UIFont *f = scale_font(_font, scale);
     NSAttributedString *a = scale_text(_attributedText, scale);
     r = UIEdgeInsetsInsetRect(r, [self _isim_overhang:one ? 0 : r.size.width lines:_numberOfLines font:f attributed:a]);
-    /* (from iOS 26 a label left at the default, alignBaselines, centres its smaller text too, as measured on a phone) */
-    if (scale < 1 && one && _baselineAdjustment != UIBaselineAdjustmentAlignCenters && !(isim_ui_glass() && _baselineAdjustment == UIBaselineAdjustmentAlignBaselines)) {
-        /* shrunk text: keep the original line's baseline, or its top (the drawing centres the rect it is given) */
-        CGFloat before = [self _isim_textSize:0 lines:1 font:_font attributed:_attributedText].height;
-        CGFloat after = [self _isim_textSize:0 lines:1 font:f attributed:a].height;
-        CGFloat top = on_line_pixel(fmax(0, (r.size.height - before) / 2));
-        if (_baselineAdjustment == UIBaselineAdjustmentAlignBaselines) top += [self _isim_baseline:_font attributed:_attributedText] - [self _isim_baseline:f attributed:a];
-        r = CGRectMake(r.origin.x, r.origin.y + top, r.size.width, after);
+    /* Glass labels centre a fitted line within the full line box. Menu actions
+       round their top inset up to a point instead of the nearest display pixel. */
+    if (scale < 1 && one && _baselineAdjustment != UIBaselineAdjustmentAlignCenters) {
+        if (isim_ui_glass() && _baselineAdjustment == UIBaselineAdjustmentAlignBaselines) {
+            if ([self _isim_usesWholePointTitleInset]) {
+                CGFloat height = [self _isim_textSize:0 lines:1 font:f attributed:a].height;
+                CGFloat spare = fmax(0, r.size.height - height);
+                r.origin.y += fmin(spare, ceil(spare / 2 - 1e-6));
+                r.size.height -= spare;
+            }
+        } else {
+            /* shrunk text: keep the original line's baseline, or its top (the drawing centres the rect it is given) */
+            CGFloat before = [self _isim_textSize:0 lines:1 font:_font attributed:_attributedText].height;
+            CGFloat after = [self _isim_textSize:0 lines:1 font:f attributed:a].height;
+            CGFloat top = on_line_pixel(fmax(0, (r.size.height - before) / 2));
+            if (_baselineAdjustment == UIBaselineAdjustmentAlignBaselines) top += [self _isim_baseline:_font attributed:_attributedText] - [self _isim_baseline:f attributed:a];
+            r = CGRectMake(r.origin.x, r.origin.y + top, r.size.width, after);
+        }
     }
     NSAttributedString *tight = [self _isim_tightened:r.size.width font:f color:c];
     if (tight) a = tight;
@@ -985,11 +1010,10 @@ static CGSize switch_size(void) { return isim_ui_glass() ? CGSizeMake(63, 28) : 
 - (void)_isim_touchUpInside { self.on = !_on; [self _isim_sendEvents:UIControlEventValueChanged withEvent:nil]; }
 - (void)_isim_drawContent {
     double track[4], thumb[4], edge[4];
-    isim_ui_rgba(_on ? (_onTintColor ?: UIColor.systemGreenColor) : UIColor.secondarySystemFillColor, track);
-    isim_ui_rgba(_thumbTintColor ?: UIColor.whiteColor, thumb);
+    isim_ui_paint_rgba(_on ? (_onTintColor ?: UIColor.systemGreenColor) : UIColor.secondarySystemFillColor, track);
+    isim_ui_paint_rgba(_thumbTintColor ?: UIColor.whiteColor, thumb);
     isim_ui_rgba([UIColor colorWithWhite:0 alpha:0.08], edge);
     if (isim_ui_glass()) {
-        if (!_on) isim_ui_rgba(UIColor.tertiaryLabelColor, track);
         /* Dim the assembled switch. Otherwise the colored track shows
            through the thumb and changes the thumb tint. */
         if (!self.enabled) {
@@ -997,7 +1021,11 @@ static CGSize switch_size(void) { return isim_ui_glass() ? CGSizeMake(63, 28) : 
             isim_gfx_clip_rounded(0, 0, 63, 28, 0);
             isim_gfx_push_group();
         }
-        isim_gfx_fill_rounded(0, 0, 63, 28, 14, track);
+        /* The neutral track remains behind the active tint. The two
+           coverages overlap at the curved edges and dim as a unit. */
+        double base[4]; isim_ui_rgba(UIColor.tertiaryLabelColor, base);
+        isim_gfx_fill_rounded(0, 0, 63, 28, 14, base);
+        if (_on) isim_gfx_fill_rounded(0, 0, 63, 28, 14, track);
         double w = self.highlighted ? 44 : 37, x = _on ? 63 - 2 - w : 2;
         if (self.highlighted) isim_ui_draw_glass(CGRectMake(x, 0, w, 28), 14, nil, 0);
         else isim_gfx_fill_rounded(x, 2, w, 24, 12, thumb);
@@ -1192,12 +1220,35 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start);
 - (NSUInteger)numberOfTouches { return self.isimTouches.count ?: (self.isimTracking ? 1 : 0); }
 /* multi-touch: recognizers that only look at one finger (tap, long press, swipe) don't get the second finger;
    UIGestureRecognizer subclasses that use touchesBegan:... (and pan, pinch, rotation) get every touch in their view */
-- (BOOL)_isim_acceptsExtraTouches {
+- (BOOL)_isim_usesTouchCallbacks {
     static IMP base;
     if (!base) base = class_getMethodImplementation([UIGestureRecognizer class], @selector(_isim_touch:phase:event:));
     return class_getMethodImplementation(object_getClass(self), @selector(_isim_touch:phase:event:)) == base;
 }
+- (BOOL)_isim_acceptsExtraTouches { return [self _isim_usesTouchCallbacks]; }
 - (void)_isim_beginTouchSequence { [self.isimTouches removeAllObjects]; }
+/* A competing recognizer began. We were still Possible, so no target
+   action is due. Finish precisely the touches we actually received:
+   a second finger may lie outside our view and some recognizers have
+   not even seen the first down yet. Custom subclasses get one set. */
+- (void)_isim_yieldTouchSequence:(UITouch *)first event:(UIEvent *)event {
+    self.isimHeldBegan = NO;
+    if ([self _isim_usesTouchCallbacks]) {
+        if (!self.isimTouches.count) return;
+        [self touchesCancelled:[NSSet setWithArray:self.isimTouches] withEvent:event];
+        [self.isimTouches removeAllObjects];
+        self.isimTracking = NO;
+        _state = UIGestureRecognizerStatePossible;
+        [self reset];
+    } else if (self.isimTouches.count) {
+        for (UITouch *touch in [self.isimTouches copy]) [self _isim_touch:touch phase:UITouchPhaseCancelled event:event];
+        [self.isimTouches removeAllObjects];
+    } else if (first && ![self _isim_acceptsExtraTouches]) {
+        /* The single-touch built-ins have no touch array. Cancel any
+           pending tap, long-press timer or text interaction. */
+        [self _isim_touch:first phase:UITouchPhaseCancelled event:event];
+    }
+}
 - (CGPoint)_isim_centroidInView:(UIView *)v {
     CGPoint c = CGPointZero; NSUInteger n = 0;
     for (UITouch *t in self.isimTouches) { CGPoint p = [t locationInView:v]; c.x += p.x; c.y += p.y; n++; }
@@ -1346,11 +1397,12 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
     else if (phase == UITouchPhaseMoved) { if (hypot(p.x - self.startPoint.x, p.y - self.startPoint.y) > 10) self.state = UIGestureRecognizerStateFailed; }
     else if (phase == UITouchPhaseEnded && self.state == UIGestureRecognizerStatePossible && touch.timestamp - self.startTime < 0.75 && touch.tapCount >= _numberOfTapsRequired) {
         self.lastPoint = p;
+        if (![self _isim_shouldBegin]) { self.state = UIGestureRecognizerStateFailed; self.isimTracking = NO; return; }
         __weak UITapGestureRecognizer *ws = self;
         void (^fire)(void) = ^{ UITapGestureRecognizer *s = ws; s.state = UIGestureRecognizerStateEnded; [s _fire]; s.state = UIGestureRecognizerStatePossible; };
         if (![self _isim_deferUntilFailures:fire]) fire();
     }
-    self.isimTracking = phase != UITouchPhaseEnded;
+    self.isimTracking = phase != UITouchPhaseEnded && phase != UITouchPhaseCancelled;
     self.lastPoint = p;
 }
 @end
@@ -1358,6 +1410,18 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
 - (instancetype)initWithTarget:(id)t action:(SEL)a {
     if ((self = [super initWithTarget:t action:a])) { _minimumNumberOfTouches = 1; _maximumNumberOfTouches = NSUIntegerMax; }
     return self;
+}
+- (void)setEnabled:(BOOL)enabled {
+    if (enabled == self.enabled) return;
+    [super setEnabled:enabled];
+    if (enabled) return;
+    BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
+    /* A quick disable/enable is also a cancellation. The current fingers cannot resume the old pan. */
+    _waitAllUp = YES;
+    self.isimHeldBegan = NO;
+    [self.isimTouches removeAllObjects];
+    if (active) { self.state = UIGestureRecognizerStateCancelled; [self _fire]; }
+    self.state = UIGestureRecognizerStatePossible;
 }
 - (void)_sample:(CGPoint)p time:(double)t {
     if (_ns == 8) { memmove(_samples, _samples + 1, 7 * sizeof *_samples); memmove(_times, _times + 1, 7 * sizeof *_times); _ns = 7; }
@@ -1372,6 +1436,7 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
     return n ? CGPointMake(c.x / n, c.y / n) : self.lastPoint;
 }
 - (void)_isim_touch:(UITouch *)touch phase:(UITouchPhase)phase event:(UIEvent *)event {
+    if (!self.enabled) return;
     if (!self.isimTouches) self.isimTouches = [NSMutableArray array];
     NSMutableArray *ts = self.isimTouches;
     BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
@@ -1405,6 +1470,7 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
         if (self.state == UIGestureRecognizerStatePossible) {
             if (ts.count >= _minimumNumberOfTouches && hypot(p.x - self.startPoint.x, p.y - self.startPoint.y) > 10) {
                 self.lastPoint = p;                     /* translation/velocity are readable from gestureRecognizerShouldBegin: */
+                if (isim_ui_scroll_pan_waits(self)) return;
                 if (![self _isim_shouldBegin]) { self.state = UIGestureRecognizerStateFailed; _waitAllUp = YES; return; }
                 /* failure requirements: wait while they decide; fail if one of them recognizes */
                 if (!self.isimHeldBegan) self.isimHeldSince = isim_time();
@@ -1444,6 +1510,7 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
 /* a scroll event as a pan (UIApplication.m handle_scroll): 0 starts at the pointer, 1 moves the translation by d,
    2 ends it; NO when the pan does not take it (touches down, or gestureRecognizerShouldBegin: says no) */
 - (BOOL)_isim_scrollPhase:(int)phase delta:(CGPoint)d at:(CGPoint)wp time:(double)t {
+    if (!self.enabled || (phase && _waitAllUp)) return NO;
     BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
     if (phase == 0) {
         if (self.isimTouches.count || active) return NO;
@@ -1466,9 +1533,20 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
 }
 - (CGPoint)locationInView:(UIView *)v { return [self.view.window convertPoint:self.lastPoint toView:v]; }
 - (CGPoint)_isim_downLocationInView:(UIView *)v { return [self.view.window convertPoint:_down toView:v]; }
-- (CGPoint)translationInView:(UIView *)v { return CGPointMake(self.lastPoint.x - self.startPoint.x, self.lastPoint.y - self.startPoint.y); }
+/* Samples live in window space so moving the recognizer's view cannot change the translation.
+   Convert vectors with two points to cancel the destination's origin, including any scroll offset. */
+static CGPoint pan_vector(CGPoint v, UIView *space, BOOL toWindow) {
+    if (!space) return v;
+    CGPoint origin = toWindow ? [space convertPoint:CGPointZero toView:nil] : [space convertPoint:CGPointZero fromView:nil];
+    CGPoint end = toWindow ? [space convertPoint:v toView:nil] : [space convertPoint:v fromView:nil];
+    return CGPointMake(end.x - origin.x, end.y - origin.y);
+}
+- (CGPoint)translationInView:(UIView *)v { return pan_vector(CGPointMake(self.lastPoint.x - self.startPoint.x, self.lastPoint.y - self.startPoint.y), v, NO); }
 - (CGPoint)_isim_downPoint { return _down; }          /* where the touches went down (before the movement threshold) */
-- (void)setTranslation:(CGPoint)t inView:(UIView *)v { self.startPoint = CGPointMake(self.lastPoint.x - t.x, self.lastPoint.y - t.y); }
+- (void)setTranslation:(CGPoint)t inView:(UIView *)v {
+    t = pan_vector(t, v, YES);
+    self.startPoint = CGPointMake(self.lastPoint.x - t.x, self.lastPoint.y - t.y);
+}
 /* points per second over the last ~100 ms of movement */
 - (CGPoint)velocityInView:(UIView *)v {
     if (_ns < 2) return CGPointZero;
@@ -1476,6 +1554,6 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
     while (first > 0 && _times[last] - _times[first - 1] <= 0.1) first--;
     double dt = _times[last] - _times[first];
     if (dt <= 0.001) return CGPointZero;
-    return CGPointMake((_samples[last].x - _samples[first].x) / dt, (_samples[last].y - _samples[first].y) / dt);
+    return pan_vector(CGPointMake((_samples[last].x - _samples[first].x) / dt, (_samples[last].y - _samples[first].y) / dt), v, NO);
 }
 @end

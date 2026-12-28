@@ -110,7 +110,7 @@ public struct Animation: Equatable, Sendable {
         // repeatForever / repeatCount: plays (with autoreverse every other play backwards)
         let plays = repeats < 0 ? -1 : repeats
         withoutActuallyEscaping(updates) { body in
-            UIView._isim_animate(withDuration: d, delay: delay, curve: kind, controlPoints: cp, damping: damping, velocity: velocity, plays: plays,
+            UIView._isim_animate(withDuration: d, delay: delay, curve: kind, controlPoints: cp, damping: damping, velocity: velocity * speedFactor, plays: plays,
                                  autoreverse: autoreverses, animations: body, completion: { _ in completion?() })
         }
     }

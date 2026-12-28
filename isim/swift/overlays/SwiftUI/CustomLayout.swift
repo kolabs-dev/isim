@@ -60,6 +60,13 @@ final class _AlignmentGuideNode: _WrapperNode {
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
     override func place(_ rect: CGRect) { frame = rect; child.place(CGRect(origin: .zero, size: rect.size)) }
 }
+/// A guide belongs to the view that declares it. Evaluate it at that view's size and
+/// translate the result through the same child frames used during placement.
+@MainActor private func _guideContent(_ n: _Node, _ size: CGSize) -> (child: _Node, frame: CGRect)? {
+    if let p = n as? _PaddingNode { return (p.child, p.childFrame(in: size)) }
+    if let f = n as? _FrameNode { return (f.child, f.childFrame(in: size)) }
+    return nil
+}
 @MainActor func _explicitGuide(_ n: _Node?, _ s: CGSize, horizontal: Bool, _ id: Int) -> CGFloat? {
     var x = n
     while let c = x {
@@ -67,6 +74,12 @@ final class _AlignmentGuideNode: _WrapperNode {
             return g.compute(ViewDimensions(width: s.width, height: s.height, node: g.child))
         }
         if let st = c as? _StackNode { return _stackGuide(st, s, horizontal: horizontal, id) }
+        // Avoid remeasuring a frame just to discover there is no guide inside it.
+        if let f = c as? _FrameNode, horizontal || (id != 3 && id != 4),
+           !_containsGuide(f.child, horizontal: horizontal, id) { return nil }
+        if let (child, frame) = _guideContent(c, s) {
+            return _explicitGuide(child, frame.size, horizontal: horizontal, id).map { $0 + (horizontal ? frame.minX : frame.minY) }
+        }
         x = c.children.count == 1 && !(c is _ZStackNode) ? c.children[0] : nil
     }
     return nil
@@ -79,30 +92,43 @@ final class _AlignmentGuideNode: _WrapperNode {
     switch n {
     case let g as _AlignmentGuideNode where !g.horizontal && g.id == (first ? 3 : 4):
         return g.compute(ViewDimensions(width: s.width, height: s.height, node: g.child))
-    case let t as _TextNode: return first ? line(t.font) : s.height - _RichTextNode.up(t.font.lineHeight) + line(t.font)
+    case let t as _TextNode:
+        let f = t.fontForBaseline(s.width)
+        return first ? line(f) : s.height - _RichTextNode.up(f.lineHeight) + line(f)
     case let t as _RichTextNode:
         guard let up = t.runs.map(\.font.ascender).max(), let down = t.runs.map({ -$0.font.descender }).max() else { return nil }
         guard _isimGlassLook else { return first ? up : s.height - down }
         return first ? snapped(up) : s.height - _RichTextNode.up(up + down) + snapped(up)
-    case let p as _PaddingNode:
-        return _textBaseline(p.child, CGSize(width: s.width - p.insets.leading - p.insets.trailing, height: s.height - p.insets.top - p.insets.bottom), first: first).map { $0 + p.insets.top }
-    case let f as _FrameNode:
-        let inner = _sizeIn(s, f.child)
-        return _textBaseline(f.child, inner, first: first).map { $0 + _align(inner, in: CGRect(origin: .zero, size: s), f.alignment).minY }
     case let st as _StackNode: return _stackGuide(st, s, horizontal: false, first ? 3 : 4)
-    case let i as _ImageNode:       // a symbol's middle is level with the middle of the capitals beside it
-        guard let font = i.symbolFont else { return nil }
-        if _isimGlassLook, !i.resizable, let known = i.image?._isim_symbolBaseline, known != 0 { return s.height - known }
-        return s.height / 2 + font.capHeight / 2
-    default: return n is _WrapperNode ? _textBaseline(n.children[0], s, first: first) : nil
+    case let i as _ImageNode: return i.baseline(in: s)
+    case let i as _RepresentedSymbol: return i.symbolBaseline(in: s)
+    default:
+        if let (child, frame) = _guideContent(n, s) {
+            return _textBaseline(child, frame.size, first: first).map { $0 + frame.minY }
+        }
+        return n is _WrapperNode ? _textBaseline(n.children[0], s, first: first) : nil
     }
 }
+/// Automatic vertical spacing from a text edge. A text label uses its own
+/// leading. A button with a non-text edge uses a half-point tighter gap than
+/// a generic view (adapted). Padding and containers supply their own edges.
+@MainActor private func _spacingBelowText(_ node: _Node) -> CGFloat? {
+    if let font = _textFont(node, last: false) { return _RichTextNode.up(font.leading) }
+    var next = node
+    while let wrapper = next as? _WrapperNode {
+        if wrapper is _ButtonNode { return 7.5 }
+        if wrapper is _PaddingNode { break }
+        next = wrapper.child
+    }
+    return nil
+}
+
 /// The gap a stack leaves between two views when the app sets none: 8 points, but below a line of text the leading of the
 /// text that follows (negative at the largest sizes). A spacer keeps its own minimum length and has no gaps beside it.
 @MainActor func _stackGap(_ a: _Node, _ b: _Node, _ axis: Axis) -> CGFloat {
     if _isimGlassLook, a.isSpacer || b.isSpacer { return 0 }
-    guard axis == .vertical, _isimGlassLook, _textFont(a, last: true) != nil, let down = _textFont(b, last: false) else { return 8 }
-    return _RichTextNode.up(down.leading)
+    guard axis == .vertical, _isimGlassLook, _textFont(a, last: true) != nil else { return 8 }
+    return _spacingBelowText(b) ?? 8
 }
 /// The font of the text at a view's top or bottom edge; text beside symbols (as in a label) counts.
 @MainActor func _textFont(_ n: _Node, last: Bool) -> UIFont? {
@@ -244,7 +270,7 @@ public struct ViewSpacing: Sendable {
         guard _isimGlassLook else { return }
         spacer = node.isSpacer
         endsWithText = _textFont(node, last: true) != nil
-        belowText = _textFont(node, last: false).map { _RichTextNode.up($0.leading) }
+        belowText = _spacingBelowText(node)
     }
     public func distance(to next: ViewSpacing, along axis: Axis) -> CGFloat {
         if axis == .vertical, endsWithText, let gap = next.belowText { return gap }
@@ -370,6 +396,7 @@ struct _LayoutView<Content: View>: View, _PrimitiveView {
 final class _CustomLayoutNode: _Node {
     let layout: AnyLayout
     let placer = _LayoutPlacer()
+    override func mountChildren(_ g: _Graph, in view: UIView) { g.mountSiblings(children, in: view) }
     lazy var subviews = LayoutSubviews(items: children.enumerated().map { LayoutSubview(node: $1, placer: placer, index: $0) }, rtl: isRTL)
     lazy var cache: AnyLayout._AnyCache = layout.makeCache(subviews: subviews)
     init(path: String, layout: AnyLayout, children: [_Node]) { self.layout = layout; super.init(path: path, children: children) }

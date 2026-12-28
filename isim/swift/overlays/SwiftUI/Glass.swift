@@ -170,7 +170,10 @@ extension View {
         let bg = _GlassBackground(kindRadius: _glassRadius(shape), tint: glass.tintColor?.uiColor, clear: glass.kind == .clear, interactive: glass.isInteractive)
         return _modify { ctx, c in
             if identity { return _resolve(c, ctx.child("g")) }
-            return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _resolve(bg, ctx.child("glass")), child: _resolve(c, ctx.child("g")))
+            // Glass supplies its own vibrancy. An enclosing material's
+            // translucent default ink no longer applies to this content.
+            let content = ctx.child("g").with { $0.backgroundMaterial = nil }
+            return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _resolve(bg, ctx.child("glass")), child: _resolve(c, content))
         }
     }
     @available(iOS 26.0, *)
@@ -403,7 +406,10 @@ final class _SUIGlassContainerView: _PassthroughViewBase {
                 tints += [Double(c.0), Double(c.1), Double(c.2), Double(c.3)]
                 pressed.append(s.pressed ? 1 : 0)
             }
-            isim_gfx_glass_shapes(Int32(list.count), geo, tints, pressed, Double(spacing), flags)
+            // A SwiftUI group starts to bend at the container spacing, the
+            // same reach used by merge(). The host takes the gap to bridge,
+            // which is half the reach of its smooth minimum.
+            isim_gfx_glass_shapes(Int32(list.count), geo, tints, pressed, Double(spacing) / 2, flags)
         }
         if !shapes.isEmpty { draw(shapes) }
         for s in faded { isim_gfx_push_group(); draw([s]); isim_gfx_pop_group(Double(s.alpha)) }
@@ -454,12 +460,17 @@ struct _GlassButtonBody: View {
     let configuration: ButtonStyleConfiguration, prominent: Bool
     @Environment(\.controlSize) var size
     @Environment(\._tint) var tint
-    @Environment(\.isEnabled) var enabled
     var body: some View {
-        let (h, v): (CGFloat, CGFloat) = size == .large || size == .extraLarge ? (20, 14) : size == .small || size == .mini ? (10, 6) : (12, 7)
+        let (h, v): (CGFloat, CGFloat) = size == .large || size == .extraLarge ? (20, 15) : size == .small || size == .mini ? (10, 6) : (12, 7)
         let accent: Color = configuration.role == .destructive ? .red : (tint ?? .accentColor)
         return configuration.label
-            .foregroundStyle(prominent ? Color(white: 1.5) : (configuration.role == .destructive ? Color.red : Color.primary).opacity(enabled ? 1 : 0.3))      // (disabled: the capsule stays bright)
+            ._env { env in
+                // Regular glass inherits the label's foreground, then the control tint.
+                if prominent { env._setControlForeground(Color(white: 1.5)) }
+                else if configuration.role == .destructive { env._setControlForeground(.red) }
+                else if env._foreground == nil { env._setControlForeground(tint ?? .primary) }
+                if !prominent && !env.isEnabled { env._foreground = env._foreground?.opacity(0.3) }  // keep the capsule bright
+            }
             .padding(.horizontal, h).padding(.vertical, v)
             .glassEffect(prominent ? Glass.regular.tint(accent).interactive() : Glass.regular.interactive(), in: Capsule())
             .opacity(configuration.isPressed ? 0.7 : 1)

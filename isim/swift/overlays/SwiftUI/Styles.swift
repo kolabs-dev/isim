@@ -36,6 +36,7 @@ extension EnvironmentValues {
 extension View {
     public func labelStyle<S: LabelStyle>(_ style: S) -> some View {
         _env { e in
+            if e._inToolbar { e[_ToolbarDefaults.self]?.iconOnly = false }
             if style is DefaultLabelStyle || style is TitleAndIconLabelStyle { e._labelStyle = nil }
             else { e._labelStyle = { style.makeBody(configuration: $0) } }
             e._labelStyleKind = style is TitleOnlyLabelStyle ? 1 : style is IconOnlyLabelStyle ? 2 : style is TitleAndIconLabelStyle ? 3 : 0
@@ -101,7 +102,7 @@ struct _ToggleButton: View {
         let t = tint ?? .accentColor
         Button { configuration.$isOn.wrappedValue.toggle() } label: {
             configuration.label
-                .foregroundStyle(on ? Color.white : t)
+                ._env { $0._setControlForeground(on ? .white : t) }
                 .padding(.horizontal, 12).padding(.vertical, 7)
                 .background(on ? t : Color("fill") { .tertiarySystemFill }, in: RoundedRectangle(cornerRadius: 8))
         }

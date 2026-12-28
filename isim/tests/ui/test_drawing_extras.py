@@ -36,7 +36,7 @@ def test_drawing_extras(launch, ios):
         "dx ci 0.25 back 0.75",
         "dx names black, white, blue, red, light gray",
         "dx pattern components false",
-        "dx p3 true",
+        "dx p3 false",  # Display P3 red is outside the sRGB gamut
         "dx extra large 48 40",
         "dx print error 1 4 matches true",
         "dx quality true",
@@ -53,6 +53,8 @@ def test_drawing_extras(launch, ios):
     if v >= 18:
         assert "dx prominence 1 alpha 0.6 primary 0" in log
     if v >= 26:
+        assert "dx symbol alignment -9 -10 baseline zero true override true" in log
+        assert "dx symbol font alignment true negative insets true" in log
         assert "dx exposure 2.0 sdr 1.00 0.50 headroom 3.0" in log
 
     # the pattern colour tiles its image as the view's background (blue and yellow 10 pt squares)

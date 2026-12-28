@@ -28,7 +28,8 @@ def test_quartz(launch, ios):
 
     assert has("bottom [255, 0, 0, 255] top [0, 0, 0, 0]"), "bitmap context: y-up fill lands in memory"
     assert has("background drawing 1000/1000"), "drawing on a background thread while frames render (#717)"
-    assert has("bitmap app write kept [0, 255, 0, 255] blended [0, 127, 128, 255]"), \
+    # Half blue over green gives 127.5 for each channel. Round only the final mix.
+    assert has("bitmap app write kept [0, 255, 0, 255] blended [0, 128, 128, 255]"), \
         "bitmap context: app writes are drawn on"
     assert has("bitmap bgra [0, 128, 255, 255]") and has("bitmap gray 128 ctm 1.0,1.0"), \
         "bitmap context: BGRA and gray layouts"

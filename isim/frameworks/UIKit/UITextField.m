@@ -50,7 +50,16 @@ NSString *const UITextFieldDidEndEditingReasonKey = @"UITextFieldDidEndEditingRe
     isim_ui_set_marked_range(self, NSMakeRange(NSNotFound, 0));
     [self _changed];
 }
-- (void)setPlaceholder:(NSString *)p { _placeholder = [p copy]; [self _changed]; }
+- (void)setTextAlignment:(NSTextAlignment)alignment {
+    if (_textAlignment == alignment) return;
+    _textAlignment = alignment;
+    isim_ui_set_needs_display();
+}
+- (void)setClearButtonMode:(UITextFieldViewMode)mode {
+    if (_clearButtonMode == mode) return;
+    _clearButtonMode = mode;
+    [self _changed];                           /* the right view and clear button share a slot */
+}
 - (void)setFont:(UIFont *)f { _font = f ?: [UIFont systemFontOfSize:17]; [self _changed]; }
 - (void)setTextColor:(UIColor *)c { _textColor = c ?: UIColor.labelColor; isim_ui_set_needs_display(); }
 - (void)setBorderStyle:(UITextBorderStyle)b { _borderStyle = b; [self _changed]; }
@@ -83,6 +92,11 @@ static void tf_put(id o, const void *k, id v) { objc_setAssociatedObject(o, k, v
         self.defaultTextAttributes = a;
     }
     self.text = t.string;
+}
+- (void)setPlaceholder:(NSString *)p {
+    tf_put(self, &kAttrPlaceholder, nil);       /* the new plain string replaces any earlier attributed one */
+    _placeholder = [p copy];
+    [self _changed];
 }
 - (NSAttributedString *)attributedPlaceholder {
     NSAttributedString *a = tf_get(self, &kAttrPlaceholder);
@@ -340,6 +354,7 @@ static CGFloat field_line_y(CGRect area, CGFloat height) {
     i = MIN(i, s.length);
     if ([self _multiline]) {
         if (!i) return r.origin;
+        if (i < s.length) i = [s rangeOfComposedCharacterSequenceAtIndex:i].location;  /* A partial cluster can wrap before its full form. */
         NSString *prefix = [s substringToIndex:i];
         CGPoint p = isim_ui_text_end_point(prefix, _font, r.size.width);
         if ([prefix hasSuffix:@"\n"] && p.x > 0.5) p = CGPointMake(0, p.y + [self _lineHeight]);
@@ -355,21 +370,33 @@ static CGFloat field_line_y(CGRect area, CGFloat height) {
 }
 - (NSUInteger)_isim_indexAtPoint:(CGPoint)p {
     NSString *s = [self _shown];
-    CGFloat lh = [self _lineHeight];
     NSUInteger lo = 0, hi = s.length;
     BOOL multi = [self _multiline];
-    CGFloat line = multi ? floor((p.y - [self _textArea].origin.y) / lh) : 0;
-    if (multi && line < 0) return 0;
+    CGFloat rowCutoff = 0, rowEnd = 0;
+    if (multi) {
+        if (p.y < [self _textArea].origin.y || !hi) return 0;
+        /* Find an insertion point on the tapped row. Fitted line advances
+           can differ from the rounded caret height and vary by script. */
+        while (lo < hi) {
+            NSUInteger mid = lo + (hi - lo + 1) / 2;
+            if ([self _caretPointFor:mid].y <= p.y) lo = mid; else hi = mid - 1;
+        }
+        /* Different ascenders can shift a prefix within a row on older systems. */
+        CGFloat rowY = [self _caretPointFor:hi].y, lh = [self _lineHeight];
+        if (hi == s.length && p.y >= rowY + lh) return hi;
+        rowCutoff = rowY - lh / 2;
+        rowEnd = rowY + lh / 2;
+        hi = s.length;
+        lo = 0;
+    }
     while (lo < hi) {
         NSUInteger mid = (lo + hi) / 2;
         CGPoint c = [self _caretPointFor:mid];
-        CGFloat cl = multi ? floor((c.y - [self _textArea].origin.y + lh / 2) / lh) : 0;
-        if (cl < line || (cl == line && c.x < p.x)) lo = mid + 1; else hi = mid;
+        if ((multi && c.y < rowCutoff) || ((!multi || c.y < rowEnd) && c.x < p.x)) lo = mid + 1; else hi = mid;
     }
     if (lo > 0) {
         CGPoint a = [self _caretPointFor:lo - 1], b = [self _caretPointFor:lo];
-        CGFloat bl = multi ? floor((b.y - [self _textArea].origin.y + lh / 2) / lh) : 0;
-        if (bl != line || fabs(a.x - p.x) < fabs(b.x - p.x)) lo--;
+        if ((multi && b.y >= rowEnd) || ((!multi || a.y >= rowCutoff) && fabs(a.x - p.x) < fabs(b.x - p.x))) lo--;
     }
     if (lo < _storage.length) lo = [_storage rangeOfComposedCharacterSequenceAtIndex:lo].location;
     return MIN(lo, _storage.length);
@@ -479,14 +506,18 @@ static CGFloat field_line_y(CGRect area, CGFloat height) {
 - (UIColor *)_isim_placeholderColor { return UIColor.placeholderTextColor; }
 - (void)drawPlaceholderInRect:(CGRect)r {
     NSAttributedString *ap = tf_get(self, &kAttrPlaceholder);
+    if (!ap.length) ap = nil;
     BOOL multi = [self _multiline];
     UIFont *f = [ap attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] ?: _font;
     UIColor *c = [ap attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] ?: [self _isim_placeholderColor];
     NSString *text = _placeholder ?: @"";
     CGSize ts = isim_ui_measure(text, f, 0, 1);
-    CGRect dr = multi ? r : CGRectMake(r.origin.x + [self _alignOffset:ts.width area:r.size.width], field_line_y(r, ts.height), MAX(ts.width, r.size.width) + 4, ts.height);
+    /* The placeholder's label spans the text area. Align the actual line in that
+       box, before its glyph positions are snapped, rather than translating a
+       left-aligned bitmap by half the difference of two rounded widths. */
+    CGRect dr = multi ? r : CGRectMake(r.origin.x, field_line_y(r, ts.height), r.size.width, ts.height);
     BOOL dim = !self.enabled && (ap || _borderStyle != UITextBorderStyleRoundedRect || !isim_ui_glass());
-    isim_ui_draw_text(text, f, c, dr, multi ? [self _isim_alignment] : NSTextAlignmentLeft, multi ? _isim_maxLines : 1, dim ? 0.5 : 1);
+    isim_ui_draw_text(text, f, c, dr, [self _isim_alignment], multi ? _isim_maxLines : 1, dim ? 0.5 : 1);
 }
 @end
 

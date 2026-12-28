@@ -5,7 +5,10 @@ iPhone, sheet detents (medium -> large by dragging, drag down to dismiss), toolb
 the tab bar. Port of tests/ui/lists.sh."""
 import re
 
-from isimtest import visible
+import pytest
+from isimtest import ios_major, screen_frames, visible
+
+
 def after(text, pattern, n):
     lines = text.splitlines()
     for i, line in enumerate(lines):
@@ -86,23 +89,30 @@ def test_split_view_on_iphone(launch):
     assert app.quit() == 0
 
 
-def test_sheet_detents_and_hidden_bars(launch):
-    app = launch("HelloLists")
+@pytest.mark.os_matrix
+def test_sheet_detents_and_hidden_bars(launch, ios):
+    app = launch("HelloLists", animations=False)
     app.wait_tap_id("tab-More")
     app.wait_tap_id("open-sheet")
-    tree = app.wait_view(r"\(0 437; 402 x 437\) id=sheet-card")
-    assert "id=detent-name text=medium" in tree, "sheet detent .medium"
-    app.sleep(0.4)                                                       # the sheet has slid up
-    app.drag(200, 447, 200, 147, 0.6)
-    tree = app.wait_view(r"\(0 72; 402 x 802\) id=sheet-card")
-    app.wait_view(r"id=detent-name text=large")                          # drag to .large updates the selection
-    app.sleep(0.4)
-    app.drag(200, 82, 200, 760, 0.6)
+    glass = ios_major(ios) >= 26
+    width, height, top = (393, 852, 59) if ios[1] == "iphone15" else (402, 874, 62)
+    tree = app.wait_view(r"id=detent-name text=medium")
+    # Model frames, before applying the same floating transform as UIKit's page sheet.
+    medium = (0, 405.35, 402, 470) if glass else (0, height / 2, width, height / 2)
+    assert screen_frames(tree)["sheet-card"] == pytest.approx(medium, abs=.1)
+    grab = 447 if glass else medium[1] + 10
+    app.drag(200, grab, 200, grab - 300, 0.6)
+    tree = app.wait_view(r"id=detent-name text=large")                   # drag to .large updates the selection
+    large = (0, 62, 402, 812) if glass else (0, top + 10, width, height - top - 10)
+    assert screen_frames(tree)["sheet-card"] == large
+    app.drag(200, large[1] + (20 if glass else 10), 200, 760, 0.6)
     app.wait_log(r"^sheet dismissed")                                    # drag down dismisses the sheet
     app.wait_view(r"text=Full screen page$")
     app.tap_text("Full screen page")
     app.wait_view(visible("barless"))
+    # The navigation bar's frame starts below the status region, as in UIKit.
+    hidden = f"_SUINavBar (0 {top}; {width} x {54 if glass else 44}) hidden"
     app.wait_until(lambda: (lambda t: t if re.search(r"_SUITabBar \(.*\) hidden id=isim-tabbar", t) and
-                                   "_SUINavBar (0 0; 402 x 106) hidden" in after(t, "id=barless", 30) else None)(app.view_dump()),
+                                   hidden in after(t, "id=barless", 30) else None)(app.view_dump()),
                           what="toolbar(.hidden) for the nav bar and the tab bar")
     assert app.quit() == 0

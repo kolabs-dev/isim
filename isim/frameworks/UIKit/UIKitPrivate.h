@@ -31,6 +31,11 @@ UIUserInterfaceStyle isim_ui_style(void);              /* style currently used t
 void isim_ui_push_style(UIUserInterfaceStyle s);
 void isim_ui_pop_style(void);
 void isim_ui_rgba(UIColor *c, double out[4]);          /* resolve against the current style */
+void isim_ui_paint_rgba(UIColor *c, double out[4]);    /* flat system ink on the current drawing target */
+/* Always resolves base. Returns YES for an opaque shaded ramp in rgba (4n entries). */
+BOOL isim_ui_shaded_ink(UIColor *color, double base[4], double depth, int n, double *rgba) __attribute__((visibility("hidden")));
+void isim_ui_render_window(UIWindow *window);
+BOOL isim_ui_display_ink(void);
 /* traits (UITraits.m) */
 UIUserInterfaceStyle isim_ui_base_style(void);         /* the device appearance (Settings / --dark) */
 UITraitCollection *isim_ui_screen_traits(void);        /* device + settings */
@@ -88,7 +93,7 @@ void isim_ui_draw_glass(CGRect r, CGFloat radius, UIColor *_Nullable tint, int f
 void isim_ui_register_app_fonts(void);
 /* a label's text: its line limit covers all its paragraphs. The other styles say how it ends or breaks its lines (default:
    an ellipsis at the end); the same bits as the host's */
-typedef NS_OPTIONS(int, IsimLabelStyle) { IsimLabelText = 8, IsimLabelTruncateHead = 64, IsimLabelTruncateMiddle = 128, IsimLabelBreakCharacters = 192, IsimLabelHyphenates = 256 };
+typedef NS_OPTIONS(int, IsimLabelStyle) { IsimLabelText = 8, IsimLabelTruncateHead = 64, IsimLabelTruncateMiddle = 128, IsimLabelBreakCharacters = 192, IsimLabelHyphenates = 256, IsimLabelGrade = 1 << 25 };
 CGSize isim_ui_measure_label(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines, IsimLabelStyle style);
 void isim_ui_draw_label(NSString *text, UIFont *font, UIColor *color, CGRect rect, NSTextAlignment align, NSInteger lines, CGFloat alpha, IsimLabelStyle style);
 CGSize isim_ui_measure(NSString *text, UIFont *font, CGFloat maxWidth, NSInteger lines);
@@ -111,6 +116,9 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UICo
 
 @interface UIFont (IsimPrivate)
 @property (nonatomic, readonly) CGFloat _isim_weight;
+@property (nonatomic, readonly) CGFloat _isim_width;
+@property (nonatomic, readonly) int _isim_stretch;        /* system face in thousandths, zero for the ordinary face */
+- (UIFont *)_isim_fontWithWidth:(CGFloat)width;
 @property (nonatomic, readonly) BOOL _isim_mono;
 @property (nonatomic, readonly) int _isim_style;          /* host text style mask: 1 mono, 2 italic, 4 tabular digits */
 @property (nonatomic, readonly) BOOL _isim_italic;
@@ -308,6 +316,7 @@ BOOL isim_al_add(isim_al *al, id a, NSLayoutAttribute aa, NSLayoutRelation rel, 
 - (BOOL)_isim_applySolution:(cw_solver *)s owner:(UIView *)owner;
 @end
 void isim_ui_gesture_recognized(UIGestureRecognizer *g);
+BOOL isim_ui_scroll_pan_waits(UIPanGestureRecognizer *pan);
 UIResponder *isim_ui_first_responder(void);
 BOOL isim_ui_hardware_key(int hid, int keycode, int hostmods, BOOL down);
 BOOL isim_ui_menu_key(int hid, NSString *characters);
@@ -388,6 +397,8 @@ NSString *isim_ui_installed_apps_dir(void);
 - (BOOL)_isim_isSystemWindow;
 @end
 @interface UIScrollView (IsimPrivate)
+- (BOOL)_canScrollX;
+- (BOOL)_canScrollY;
 - (void)_isim_physicsOffset:(CGPoint)o;                     /* preserve the exact offset, including subpixel positions */
 - (void)_isim_setBarStops:(NSArray<NSNumber *> *)stops;      /* where a bar above may rest: how far the content is scrolled */
 - (void)_isim_markContentFromLayout;

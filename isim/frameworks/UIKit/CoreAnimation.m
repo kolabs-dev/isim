@@ -312,7 +312,7 @@ void ca_val_lerp(const ca_val *a, const ca_val *b, double t, ca_val *out) {
         CATransform3D A, B, R; memcpy(&A, a->v, sizeof A); memcpy(&B, b->v, sizeof B);
         if (same_3d_terms(&A, &B)) {
             decomp2d da = decompose2d(&A), db = decompose2d(&B), dr;
-            double dr0 = db.rot - da.rot;
+            double dr0 = remainder(db.rot - da.rot, 2 * M_PI);    /* shortest arc across atan2's cut */
             dr.tx = da.tx + (db.tx - da.tx) * t; dr.ty = da.ty + (db.ty - da.ty) * t;
             dr.sx = da.sx + (db.sx - da.sx) * t; dr.sy = da.sy + (db.sy - da.sy) * t;
             dr.rot = da.rot + dr0 * t; dr.skew = da.skew + (db.skew - da.skew) * t;

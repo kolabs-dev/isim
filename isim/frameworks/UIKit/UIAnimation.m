@@ -226,15 +226,15 @@ static NSMutableSet *live_animators;               /* running animators stay ali
 }
 - (instancetype)init { return [self initWithDuration:0.3 timingParameters:[UICubicTimingParameters new]]; }
 - (instancetype)initWithDuration:(NSTimeInterval)d curve:(UIViewAnimationCurve)c animations:(void (^)(void))a {
-    if ((self = [self initWithDuration:d timingParameters:[[UICubicTimingParameters alloc] initWithAnimationCurve:c]]) && a) [_pending addObject:[a copy]];
+    if ((self = [self initWithDuration:d timingParameters:[[UICubicTimingParameters alloc] initWithAnimationCurve:c]]) && a) [self addAnimations:a];
     return self;
 }
 - (instancetype)initWithDuration:(NSTimeInterval)d controlPoint1:(CGPoint)p1 controlPoint2:(CGPoint)p2 animations:(void (^)(void))a {
-    if ((self = [self initWithDuration:d timingParameters:[[UICubicTimingParameters alloc] initWithControlPoint1:p1 controlPoint2:p2]]) && a) [_pending addObject:[a copy]];
+    if ((self = [self initWithDuration:d timingParameters:[[UICubicTimingParameters alloc] initWithControlPoint1:p1 controlPoint2:p2]]) && a) [self addAnimations:a];
     return self;
 }
 - (instancetype)initWithDuration:(NSTimeInterval)d dampingRatio:(CGFloat)r animations:(void (^)(void))a {
-    if ((self = [self initWithDuration:d timingParameters:[[UISpringTimingParameters alloc] initWithDampingRatio:r]]) && a) [_pending addObject:[a copy]];
+    if ((self = [self initWithDuration:d timingParameters:[[UISpringTimingParameters alloc] initWithDampingRatio:r]]) && a) [self addAnimations:a];
     return self;
 }
 + (instancetype)runningPropertyAnimatorWithDuration:(NSTimeInterval)d delay:(NSTimeInterval)delay options:(UIViewAnimationOptions)o
@@ -259,13 +259,8 @@ static NSMutableSet *live_animators;               /* running animators stay ali
     if (!live_animators) live_animators = [NSMutableSet set];
     [live_animators addObject:self];
     NSArray *blocks = [_pending copy]; [_pending removeAllObjects];
-    if (_flushUpdates) {                                   /* iOS 26: pending updates before and (animated) after the blocks */
-        extern void (^isim_ui_flushing_block(void (^)(void)))(void);
-        NSMutableArray *fb = [NSMutableArray array];
-        for (void (^b)(void) in blocks) [fb addObject:[isim_ui_flushing_block(b) copy]];
-        blocks = fb;
-    }
-    for (void (^b)(void) in blocks) isim_ui_timeline_capture(_tl, _effDuration, _delay, _curve, _bz, _damping, _velocity, b, nil);
+    /* The new timeline is paused at zero. Use the same delay-factor and flush handling as an active animator. */
+    for (NSArray *entry in blocks) [self addAnimations:entry[0] delayFactor:[entry[1] doubleValue]];
     if (_storedFraction > 0) isim_ui_timeline_set(_tl, _delay + _storedFraction * _effDuration, YES, 1);
 }
 - (void)_isim_run {
@@ -351,7 +346,7 @@ static NSMutableSet *live_animators;               /* running animators stay ali
 - (void)addAnimations:(void (^)(void))a { [self addAnimations:a delayFactor:0]; }
 - (void)addAnimations:(void (^)(void))a delayFactor:(CGFloat)k {
     if (!a) return;
-    if (_state == UIViewAnimatingStateInactive) { [_pending addObject:[a copy]]; return; }
+    if (_state == UIViewAnimatingStateInactive) { [_pending addObject:@[[a copy], @(k)]]; return; }
     if (_state != UIViewAnimatingStateActive) return;
     double now = isim_ui_timeline_time(_tl), remaining = fmax(0.0001, [self _isim_end] - fmax(now, _delay));
     double startAt = fmax(now, _delay) + fmin(1, fmax(0, k)) * remaining;

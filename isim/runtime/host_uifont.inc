@@ -24,8 +24,7 @@ static int have_ui_faces, have_mono_faces;
 static const double UIMonoWidth = 1.07;
 /* the middle of iOS's middle dot and bullet above the baseline, in ems of the face, and the size of one to the other */
 static const double UIDotHeight = .292, UIBulletScale = 1.64;
-/* The upright outlines lean 12 degrees in the system italic. Shear about half the x-height
-   (UIFont gives 1078/2048 em) so the lowercase letters stay centred. */
+/* The straight stems of the system italic lean 12 degrees. */
 static const double UISlant = .21255656;        /* tan(12 degrees) */
 /* the rounded letters start further left than the upright ones, in 1/2048 of the size */
 static const double UIRoundedShift = -24;
@@ -70,6 +69,11 @@ static void ui_designs(double size, int weight, UIKind kind, double part[6]) {
     int own = kind != UIText, i = (int)at;
     if (at >= 4) black = i > 8 ? 1 : heavy[own][i - 4] + (heavy[own][i - 3] - heavy[own][i - 4]) * (at - i);
     else thin = light[own][i - 1] + (light[own][i] - light[own][i - 1]) * (at - i);
+    /* As in OpenType, the coordinates of each variation axis are F2DOT14. Round before
+       mixing the designs, keeping fractional font units in advances and kerning. */
+    display = round(display * 16384) / 16384;
+    black = round(black * 16384) / 16384;
+    thin = round(thin * 16384) / 16384;
     for (int k = 0; k < 6; k++) part[k] = (k < 2 ? 1 - black - thin : k < 4 ? black : thin) * (k & 1 ? display : 1 - display);
 }
 
@@ -93,7 +97,9 @@ static signed char ui_latin_rows[0x250];         /* kept for these characters (s
 static int ui_metrics_row(gunichar c) {
     if (c < sizeof ui_latin_rows && ui_latin_rows[c]) return ui_latin_rows[c];
     gunichar base, mark;
-    while (g_unichar_decompose(c, &base, &mark) && mark) c = base;
+    /* Some canonical equivalents, e.g. the Angstrom sign, decompose
+       first to a single letter. Follow that step as well. */
+    while (g_unichar_decompose(c, &base, &mark)) c = base;
     if (c == 0xa0) c = ' ';
     for (int from = 0, to = sizeof ui_advances / sizeof *ui_advances; from < to;) {        /* in the characters' order */
         int i = (from + to) / 2;
@@ -157,7 +163,33 @@ static int ui_glyph_rows(const unsigned char *font, size_t size, unsigned glyphs
     if (ok) {
         FT_UInt glyph;
         for (FT_ULong c = FT_Get_First_Char(face, &glyph); glyph; c = FT_Get_Next_Char(face, c, &glyph))
-            if (c < 0x250 || (c > 0x1e00 && c < 0x1f00) || (c >= 0x2010 && c < 0x2040) || (c >= 0x20a0 && c < 0x2300)) if (glyph < glyphs && !row[glyph]) row[glyph] = (short)ui_metrics_row(c);
+            if (c < 0x250 || (c >= 0x1e00 && c < 0x1f00) || (c >= 0x2010 && c < 0x2040) || (c >= 0x20a0 && c < 0x2300)) if (glyph < glyphs && !row[glyph]) row[glyph] = (short)ui_metrics_row(c);
+        /* A Greek or Cyrillic letter can reuse a Latin outline, with
+           additional components for accents. Share the metrics only
+           when the base is unmodified and the advance is unchanged.
+           A capital with a tonos on its left keeps its extra space. */
+        for (FT_ULong c = FT_Get_First_Char(face, &glyph); glyph; c = FT_Get_Next_Char(face, c, &glyph)) {
+            if (glyph >= glyphs || row[glyph]) continue;
+            GUnicodeScript script = g_unichar_get_script(c);
+            if ((script != G_UNICODE_SCRIPT_GREEK && script != G_UNICODE_SCRIPT_CYRILLIC) || !g_unichar_isalpha(c)) continue;
+            /* Unshared letters still need the system face's average
+               advance adjustment, just like unmeasured Latin letters. */
+            row[glyph] = UIOther;
+            if (FT_Load_Glyph(face, glyph, FT_LOAD_NO_RECURSE) || !face->glyph->num_subglyphs) continue;
+            gunichar base, mark;
+            if (face->glyph->num_subglyphs > 1 && !g_unichar_decompose(c, &base, &mark)) continue;
+            int part, x, y;
+            FT_UInt flags;
+            FT_Matrix transform;
+            if (!FT_Get_SubGlyph_Info(face->glyph, 0, &part, &flags, &x, &y, &transform) &&
+                part > 0 && (unsigned)part < glyphs && row[part] > 0 && (flags & FT_SUBGLYPH_FLAG_ARGS_ARE_XY_VALUES) && !x && !y &&
+                transform.xx == 65536 && transform.yy == 65536 && !transform.xy && !transform.yx &&
+                g_unichar_isalnum(ui_advances[row[part] - 1].c)) {
+                FT_Pos advance = face->glyph->metrics.horiAdvance;
+                if (!FT_Load_Glyph(face, part, FT_LOAD_NO_RECURSE) && face->glyph->metrics.horiAdvance == advance)
+                    row[glyph] = row[part];
+            }
+        }
         shapes[UIOne] = FT_Get_Char_Index(face, '1'); shapes[UIDot] = FT_Get_Char_Index(face, 0xb7); shapes[UIBullet] = FT_Get_Char_Index(face, 0x2022);
         shapes[UITabularOne] = FT_Get_Name_Index(face, "one.tf"); shapes[UITabularZero] = FT_Get_Name_Index(face, "zero.tf"); shapes[UIRaisedColon] = FT_Get_Name_Index(face, "colon.case");
         for (unsigned g = 0; g < glyphs; g++) {
@@ -598,17 +630,24 @@ static void ui_write_face(int k, double size, int weight, UIKind kind) {
         others += advance[i] - hb_font_get_glyph_h_advance(font, glyph); letters++;
     }
     if (letters) others /= letters;
-    double display = ui_display(size);
+    double display = ui_display(size), shift = kind == UIRounded ? UIRoundedShift * em : 0;
+    if (kind == UIItalic) {
+        /* Centre the shear on the lowercase body. Its height varies with both optical size and weight.
+           HarfBuzz already reports this in font units at the selected axes. */
+        hb_position_t xheight;
+        hb_ot_metrics_get_position_with_fallback(font, HB_OT_METRICS_TAG_X_HEIGHT, &xheight);
+        shift = -UISlant * xheight / 2;
+    }
     for (unsigned g = 0; g < ui.glyphs; g++) {
         unsigned from = ui.plain[g] && ui.plain[g] < ui.glyphs ? ui.plain[g] : g;
         int row = ui.row[g];
         if (!row && from == g && kind != UIItalic) continue;
         /* the variations change the advance by as much as before, whatever hmtx has */
         int own = (short)get16(hmtx + 4 * g), left = ui.left[from], varied = hb_font_get_glyph_h_advance(font, g) - own;
-        double width = hb_font_get_glyph_h_advance(font, from), start = kind == UIItalic ? -UISlant * 1078 / 2 * em : kind == UIRounded ? UIRoundedShift * em : 0;
+        double width = hb_font_get_glyph_h_advance(font, from), start = shift;
         int tabular = row < 0 && row > UIOther ? UITabular - row : -1;
         if (row > 0 || tabular >= 0) {
-            double to = row > 0 ? advance[row - 1] : digit;
+            double to = row > 0 ? advance[row - 1] : digit, ordinary_width = width;
             /* The tabular figures use the ordinary outlines with extra space on either side. Keep their optical
                bearings by splitting only the change in that extra space. The 1 lost its foot in ui_change_shapes,
                so its original bearings no longer apply. */
@@ -617,14 +656,28 @@ static void ui_write_face(int k, double size, int weight, UIKind kind) {
                 hb_codepoint_t ordinary;
                 int base = ui_metrics_row(c);
                 if (base > 0 && hb_font_get_nominal_glyph(font, c, &ordinary)) {
-                    double extra = width - hb_font_get_glyph_h_advance(font, ordinary);
+                    ordinary_width = hb_font_get_glyph_h_advance(font, ordinary);
+                    double extra = width - ordinary_width;
                     row = base;
                     start += (digit - advance[row - 1] - extra) / 2;
                 }
             }
             const short *by = tabular == 1 ? ui_tabular_one_right : NULL;
-            for (unsigned i = 0; row > 0 && i < sizeof ui_shapes / sizeof *ui_shapes; i++) if (ui_shapes[i].c == ui_advances[row - 1].c) by = ui_shapes[i].right;
-            if (by) {
+            gunichar c = row > 0 ? ui_advances[row - 1].c : 0;
+            int wide = 0;
+            for (unsigned i = 0; c && i < G_N_ELEMENTS(ui_shapes); i++) if (ui_shapes[i].c == c) {
+                by = ui_shapes[i].right;
+                wide = ui_shapes[i].wide;
+                break;
+            }
+            if (kind == UIText && wide && (c == '0' || c == '6' || c == '8' || c == '9')) {
+                /* The round figures have equal side bearings in the bundled face.
+                   Its widths vary nonlinearly with weight. Centre the scaled cell
+                   at the actual axes, keeping the small opposite optical offsets
+                   of the system display design's 6 and 9. */
+                start += (advance[row - 1] - ordinary_width * wide / 1000.) / 2;
+                start += (c == '6' ? -12 : c == '9' ? 12 : 0) * part[1] * em;
+            } else if (by) {
                 start += (by[0] * (1 - display) + by[1] * display + (by[2] * (1 - display) + by[3] * display) * (right[2] + right[3]) + by[4] * (right[4] + right[5])) * em;
                 /* the same letter in the other designs is as wide more or less on both sides */
                 if (row > 0 && kind != UIText) for (int p = 0; p < 6; p++) start -= right[p] * ui_advances[row - 1].text[p] * em / 2;
@@ -694,7 +747,7 @@ static double ui_raised_kern(const struct ui_pens *p, gunichar next) {
    units of the bundled font. No character before or next: 0. Less than 0 when the character was not measured. */
 static double ui_step(const struct ui_pens *p, gunichar before, gunichar c, gunichar next) {
     int row = c ? ui_metrics_row(c) - 1 : -1;
-    if (!have_ui_faces || row < 0 || ui_advances[row].c != c) return -1;
+    if (!have_ui_faces || row < 0) return -1;     /* same base letters as ui_glyph_rows, including accents */
     double sum = 0;
     int digit = p->tabular && c >= '0' && c <= '9';
     for (int i = 0; i < 6; i++)
@@ -784,7 +837,17 @@ static int ui_faces_from(const char *path) {
                     if (k >= UIUpright) {
                         FcMatrix slant = { 1, UISlant, 0, 1 };
                         FcPatternDel(p, FC_SLANT); FcPatternAddInteger(p, FC_SLANT, FC_SLANT_ITALIC);
-                        FcPatternDel(p, FC_MATRIX); FcPatternAddMatrix(p, FC_MATRIX, &slant);
+                        FcPatternDel(p, FC_MATRIX);
+                        /* Width variants share the face but leave its matrix to system_width_matrix, which
+                           combines the slant with the requested scale. Keep the ordinary italic unmodified. */
+                        for (int i = 0; i < 2; i++) {
+                            FcPattern *variant = FcPatternDuplicate(p);
+                            if (!variant) continue;
+                            FcPatternDel(variant, FC_WIDTH);
+                            FcPatternAddInteger(variant, FC_WIDTH, i ? FC_WIDTH_CONDENSED : FC_WIDTH_EXPANDED);
+                            if (!FcFontSetAdd(set, variant)) FcPatternDestroy(variant);
+                        }
+                        FcPatternAddMatrix(p, FC_MATRIX, &slant);
                     }
                     if (FcFontSetAdd(set, p)) added++; else FcPatternDestroy(p);
                 }
@@ -825,21 +888,29 @@ static void mono_oval(MonoShape *m, double left, double bottom, double right, do
     }
     mono_close(m);
 }
-/* The characters that iOS's monospaced font draws in another way than the bundled one: the 1 has a foot, the 4 is open, the
-   6 and 9 are a bowl with a straight stroke, the zero is an oval with a slash, the comma is a slanted bar and the dots are
-   larger. Others are a little wider or taller (mono_sizes). stem and bar are the widths of upright and level strokes, more how much further heavy digits reach. */
-static const struct { char c; double wide, high; int left, up; } mono_sizes[] = {
-    { '2', 1.008, 1.007, -2, 0 }, { '3', 1.042, 1.016, -11, -7 }, { '5', 1.056, 1.009, -14, -7 }, { '8', 1.098, 1.016, -20, -7 },
-};
+/* A slightly squared quarter ellipse from the previous point to (x, y). The two controls lie on
+   the tangents at the ends. TrueType supplies the point halfway between them on the curve. */
+static void mono_quarter(MonoShape *m, double x, double y, int horizontal) {
+    double from_x = m->x[m->points - 1], from_y = m->y[m->points - 1], k = .44;
+    double dx = (x - from_x) * k, dy = (y - from_y) * k;
+    mono_point(m, from_x + (horizontal ? dx : 0), from_y + (horizontal ? 0 : dy), 0);
+    mono_point(m, x - (horizontal ? 0 : dx), y - (horizontal ? dy : 0), 0);
+    mono_point(m, x, y, 1);
+}
+/* Draw the monospaced figures with a common cap height, overshoot and stroke weight. The digits that
+   have the same basic form in the bundled font still differ in the slope of the 5, the reach of the 3's
+   middle bar, the counters of the 8 and the terminals of the 2. stem and bar are the widths of upright and
+   level strokes. The extra reach of the heavier digits is given by more. */
 static int mono_shape(MonoShape *m, gunichar c, double stem, double bar, double more) {
-    const double top = 735, dot = .5 * (stem + 90), height = 1.065 * dot;
+    /* 1443/2048 em high in a cell of 1266/2048 em, in the scaled face's units. */
+    const double top = 734, middle = 301, overshoot = 15, dot = .5 * (stem + 89), height = 1.08 * dot;
     memset(m, 0, sizeof *m);
     switch (c) {
     case '0': {
-        double left = 70 - more, right = 532 + more, low = -15, high = 749, lean = 1.09, half = .66 * stem, x = (left + right) / 2, y = (low + high) / 2;
+        double left = 70 - more, right = 532 + more, low = -16, high = top + 16, lean = 1.1, half = .65 * stem, x = (left + right) / 2, y = (low + high) / 2;
         double reach = (right - left) / 2 - .75 * stem;
         mono_oval(m, left, low, right, high, 2.32, 0);
-        mono_oval(m, left + stem, low + bar, right - stem, high - bar, 2.32, 1);
+        mono_oval(m, left + stem, low + bar, right - stem, high - bar, 2.36, 1);
         mono_polygon(m, 4, (const double[][2]){ { x - reach, y + (half - reach) / lean }, { x + reach, y + (half + reach) / lean }, { x + reach, y + (reach - half) / lean }, { x - reach, y - (half + reach) / lean } });
         return 1;
     }
@@ -849,38 +920,104 @@ static int mono_shape(MonoShape *m, gunichar c, double stem, double bar, double 
         mono_polygon(m, 4, (const double[][2]){ { 81 - more, 0 }, { 81 - more, bar }, { 558 + more, bar }, { 558 + more, 0 } });
         return 1;
     }
+    case '2': {
+        double left = 83 - more, right = 508 + more, apex = 295, high = top + overshoot;
+        double turn = 542, tip = 524, foot = left + 3, rise = 65, slope = .85;
+        mono_point(m, left, tip, 1);
+        mono_quarter(m, apex, high, 0); mono_quarter(m, right, turn, 1);
+        /* The head turns into a diagonal that ends in a flat foot. */
+        double corner = foot + 1.22 * stem + (bar - rise) * slope;
+        mono_point(m, right, bar + (right - corner) / slope, 0);
+        mono_point(m, right - 112, bar + (right - 112 - corner) / slope, 1);
+        mono_point(m, corner, bar, 1); mono_point(m, right + 12, bar, 1); mono_point(m, right + 12, 0, 1);
+        mono_point(m, foot, 0, 1); mono_point(m, foot, rise, 1);
+        mono_point(m, right - stem - 80, rise + (right - stem - 80 - foot) / slope, 1);
+        mono_point(m, right - stem, rise + (right - stem - foot) / slope, 0);
+        mono_point(m, right - stem, turn, 1);
+        mono_quarter(m, apex, high - bar, 0); mono_quarter(m, left + stem, tip, 1);
+        mono_close(m);
+        return 1;
+    }
+    case '3': {
+        double left = 67 - more, right = 536 + more, crown = right - 31, centre = 298;
+        double high = top + overshoot, low = -overshoot, waist = 379, half = .48 * bar;
+        mono_point(m, left + 14, 543, 1);
+        mono_quarter(m, centre, high, 0); mono_quarter(m, crown, 556, 1);
+        mono_point(m, crown, 432, 0); mono_point(m, 384, waist + 8, 1);
+        mono_point(m, right, 339, 0); mono_point(m, right, 202, 1);
+        mono_quarter(m, centre, low, 0); mono_quarter(m, left, 195, 1);
+        mono_point(m, left + stem, 195, 1);
+        mono_quarter(m, centre, low + bar, 0); mono_quarter(m, right - stem, 202, 1);
+        mono_quarter(m, 293, waist - half, 0);
+        mono_point(m, 217 - more, waist - half, 1); mono_point(m, 217 - more, waist + half, 1); mono_point(m, 293, waist + half, 1);
+        mono_quarter(m, crown - stem, 556, 1);
+        mono_quarter(m, centre, high - bar, 0); mono_quarter(m, left + 14 + stem, 543, 1);
+        mono_close(m);
+        return 1;
+    }
     case '4': {
-        double left = 68 - more, right = 562 + more, wide = 1.03 * stem, lean = .469, foot = left - 5, low = 194.5 - bar / 2, high = low + bar, x = 418, half = .465 * stem;
-        mono_polygon(m, 7, (const double[][2]){ { left, low }, { left, high }, { foot + lean * (top - high), top }, { foot + lean * (top - high) + wide, top }, { foot + wide + 8, high }, { right, high }, { right, low } });
-        mono_polygon(m, 4, (const double[][2]){ { x - half, 0 }, { x - half, 444 }, { x + half, 444 }, { x + half, 0 } });
+        double left = 69 - more, right = 563 + more, wide = 1.02 * stem, lean = .468, foot = left - 1, low = 194 - .49 * bar, high = low + .98 * bar, x = 420, half = .46 * stem;
+        mono_polygon(m, 7, (const double[][2]){ { left, low }, { left, high }, { foot + lean * (top - high), top }, { foot + lean * (top - high) + wide, top }, { foot + wide + 2, high }, { right, high }, { right, low } });
+        mono_polygon(m, 4, (const double[][2]){ { x - half, 0 }, { x - half, 442 }, { x + half, 442 }, { x + half, 0 } });
+        return 1;
+    }
+    case '5': {
+        double left = 72 - more, right = 529 + more, low = -overshoot, tip = 195, turn = 231;
+        double spine = left + 10, slope = .08, high = 478 + more, join = 320, shoulder = 420;
+        mono_point(m, left, tip, 1); mono_point(m, left + stem, tip, 1);
+        mono_quarter(m, 299, low + bar, 0); mono_quarter(m, right - stem, turn, 1);
+        mono_quarter(m, 299, high - .97 * bar, 0);
+        mono_point(m, 203, high - .97 * bar, 0); mono_point(m, spine + stem, join, 1);
+        mono_point(m, spine, join, 1); mono_point(m, spine + (top - join) * slope, top, 1);
+        mono_point(m, right - 38, top, 1); mono_point(m, right - 38, top - bar, 1);
+        mono_point(m, spine + .9 * stem + (top - bar - join) * slope, top - bar, 1);
+        mono_point(m, spine + .9 * stem + (shoulder - join) * slope, shoulder, 1);
+        mono_point(m, 222, high, 0); mono_point(m, 316, high, 1);
+        mono_quarter(m, right, turn, 1); mono_quarter(m, 299, low, 0); mono_quarter(m, left, tip, 1);
+        mono_close(m);
         return 1;
     }
     case '6': case '9': {
-        double left = 70 - more, right = 534 + more, low = -15, high = 467 + more, x = 319 - more, wide = 1.15 * stem;
-        double lean = .69, side = (low + high) / 2, turn = top - (x - left) / lean, after = turn + .7 * (turn - side), low_end = high - .45 * bar;   /* the straight stroke becomes the bowl's left side */
-        mono_oval(m, left, low, right, high, 2.1, 0);
-        mono_oval(m, left + stem, low + bar, right - stem, high - .9 * bar, 2.1, 1);
+        double left = 70 - more, right = 536 + more, low = -overshoot, high = 467 + more, x = 317 - more, wide = 1.14 * stem;
+        /* The straight stroke becomes the bowl's left side. */
+        double lean = .675, side = (low + high) / 2, turn = top - (x - left) / lean;
+        double after = 2 * turn - side, low_end = high - .45 * bar;
+        mono_oval(m, left, low, right, high, 2.04, 0);
+        /* The bowl's crown leans right, leaving a notch where it meets the rising stroke. */
+        for (int i = 0; i < m->points; i++) if (m->y[i] > side) m->x[i] += 25 * pow((m->y[i] - side) / (high - side), 2);
+        mono_oval(m, left + stem, low + bar, right - stem, high - .87 * bar, 2.09, 1);
         mono_point(m, left, side, 1); mono_point(m, left, turn, 0); mono_point(m, left + lean * (after - turn), after, 1);
         mono_point(m, x, top, 1); mono_point(m, x + wide, top, 1); mono_point(m, x + wide - lean * (top - low_end), low_end, 1);
         mono_close(m);
-        for (int i = 0; c == '9' && i < m->points; i++) { m->x[i] = left + right - 13 - m->x[i]; m->y[i] = top - m->y[i]; }
+        /* Rotate about the cell centre for a 9. */
+        for (int i = 0; c == '9' && i < m->points; i++) { m->x[i] = 2 * middle - m->x[i]; m->y[i] = top - m->y[i]; }
         return 1;
     }
     case '7': {
-        double left = 75 - more, right = 532 + more, wide = 1.06 * stem, x = 179 - wide / 2, y = top - bar;
-        mono_polygon(m, 7, (const double[][2]){ { x, 0 }, { right - wide, y }, { left, y }, { left, top }, { right, top }, { right, y }, { x + wide, 0 } });
+        double left = 75 - more, right = 533 + more, wide = 1.06 * stem, x = 181 - wide / 2, y = top - bar;
+        mono_polygon(m, 7, (const double[][2]){ { x, 0 }, { right - .99 * stem, y }, { left, y }, { left, top }, { right, top }, { right, y - 6 }, { x + wide, 0 } });
+        return 1;
+    }
+    case '8': {
+        /* Overlap the two loops at the waist and cut both counters clear of the join. */
+        double bottom = -16, high = top + 16, waist = 384, half = .49 * bar;
+        double lower = 62 - more, upper = 89 - more, cx = 303;
+        mono_oval(m, lower, bottom, 2 * cx - lower, waist + .25 * bar, 2.1, 0);
+        mono_oval(m, upper, waist - .22 * bar, 2 * cx - upper, high, 2.1, 0);
+        mono_oval(m, lower + 1.02 * stem, bottom + .97 * bar, 2 * cx - lower - 1.02 * stem, waist - half, 2.1, 1);
+        mono_oval(m, upper + stem, waist + half, 2 * cx - upper - stem, high - .97 * bar, 2.1, 1);
         return 1;
     }
     case ',': case ';': {
         const double at = -170, wide = .93 * stem;                              /* wider at the top */
         mono_polygon(m, 4, (const double[][2]){ { 256 - wide, at }, { 240 - (stem - 83) / 2, at + 331 }, { 347 + (stem - 83) / 2, at + 331 }, { 256, at } });
         if (c == ',') return 1;
-        mono_oval(m, 300 - dot, 482 - height, 300 + dot, 482 + height, 2, 0);
+        mono_oval(m, middle - dot, 482 - height, middle + dot, 482 + height, 2, 0);
         return 1;
     }
-    case ':': mono_oval(m, 300 - dot, 482 - height, 300 + dot, 482 + height, 2, 0);     /* and the lower one */
+    case ':': mono_oval(m, middle - dot, 482 - height, middle + dot, 482 + height, 2, 0);     /* and the lower one */
         /* fall through */
-    case '.': mono_oval(m, 300 - dot, 95 - height, 300 + dot, 95 + height, 2, 0); return 1;
+    case '.': mono_oval(m, middle - dot, 91 - height, middle + dot, 91 + height, 2, 0); return 1;
     }
     return 0;
 }
@@ -906,7 +1043,7 @@ static int mono_append(GByteArray *out, const MonoShape *m) {
 }
 /* Makes a copy in memory of a bundled monospaced file with those characters redrawn, and names it in file. */
 static int mono_redraw(const char *path, char *file, size_t cap) {
-    static const char redrawn[] = "014679.,:;";
+    static const char redrawn[] = "0123456789.,:;";
     gchar *data = NULL; gsize size = 0;
     if (!g_file_get_contents(path, &data, &size, NULL)) return 0;
     unsigned char *font = (unsigned char *)data;
@@ -949,12 +1086,7 @@ static int mono_redraw(const char *path, char *file, size_t cap) {
                 const unsigned char *at = loca + g * words;
                 unsigned from = words == 4 ? get32(at) : 2 * get16(at), to = words == 4 ? get32(at + 4) : 2 * get16(at + 2);
                 if (from > to || to > glyf_len) { ok = 0; break; }
-                int size_of = -1;
-                for (int i = 0; i < (int)(sizeof mono_sizes / sizeof *mono_sizes); i++) if (FT_Get_Char_Index(face, (FT_ULong)mono_sizes[i].c) == g) size_of = i;
-                unsigned points;
-                if (size_of >= 0 && to - from >= 12 && (short)get16(glyf + from) > 0 && ui_append_shape(shapes, glyf + from, to - from, mono_sizes[size_of].wide, mono_sizes[size_of].high, mono_sizes[size_of].up, &points, NULL, 0))
-                    put16(hmtx + (g < widths ? 4 * g + 2 : 4 * widths + 2 * (g - widths)), (short)get16(glyf + from + 2) + mono_sizes[size_of].left);
-                else g_byte_array_append(shapes, glyf + from, to - from);
+                g_byte_array_append(shapes, glyf + from, to - from);
                 while (shapes->len & 3) g_byte_array_append(shapes, (const guint8 *)"", 1);
             }
             size_t body = (size + 3) & ~(size_t)3, total = body + shapes->len + places->len;

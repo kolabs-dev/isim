@@ -5,6 +5,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/* A SwiftUI control's accessibility element can have an identifier even when its backing view has none. */
+NSString *_Nullable isim_ui_accessibility_identifier(id element);
+
 /* ---- touches (UIApplication.m) ---- */
 @interface UITouch (IsimInput)
 - (void)_isim_setFinger:(int)finger;          /* 0 first finger, 1 second finger */
@@ -19,6 +22,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface UIGestureRecognizer (IsimInput)
 - (BOOL)_isim_acceptsExtraTouches;            /* gets the second finger too */
 - (void)_isim_beginTouchSequence;             /* a new touch sequence starts (no finger is down) */
+- (void)_isim_yieldTouchSequence:(UITouch *)first event:(UIEvent *)event;
 - (BOOL)_isim_allowsTouch:(UITouch *)touch;     /* allowedTouchTypes */
 - (void)_isim_setLastEvent:(UIEvent *)event;   /* the event being handled (modifierFlags, buttonMask) */
 - (CGPoint)_isim_centroidInView:(nullable UIView *)v;

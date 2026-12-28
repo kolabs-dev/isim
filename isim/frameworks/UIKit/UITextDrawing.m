@@ -157,7 +157,18 @@ static void escape_into(NSMutableString *m, NSString *s) {
 }
 static NSString *hex_of(UIColor *c, double *alpha) {
     double v[4]; isim_ui_rgba(c, v); if (alpha) *alpha = v[3];
+    /* Keep the Pango #RRGGBB colour at two digits per channel even for extended sRGB. */
+    for (int i = 0; i < 3; i++) v[i] = fmin(1, fmax(0, v[i]));
     return [NSString stringWithFormat:@"#%02x%02x%02x", (int)lround(v[0] * 255), (int)lround(v[1] * 255), (int)lround(v[2] * 255)];
+}
+/* Pango rejects 0% and drops the entire paragraph, including its measured width.
+   Use the same subpixel alpha as a hidden shadow run for clear foregrounds. */
+static void foreground_attrs(NSMutableString *m, UIColor *color) {
+    double alpha;
+    NSString *hex = hex_of(color, &alpha);
+    int percent = (int)lround(fmin(1, fmax(0, alpha)) * 100);
+    if (percent) [m appendFormat:@" foreground=\"%@\" fgalpha=\"%d%%\"", hex, percent];
+    else [m appendFormat:@" foreground=\"%@\" fgalpha=\"1\"", hex];
 }
 /* UIFont.Weight (-1...1) to CSS weights, the same steps the host uses for plain text */
 static int css_weight(double w) {
@@ -169,6 +180,11 @@ static void font_attrs(NSMutableString *m, UIFont *f, BOOL unkerned) {
     if (!f) return;
     [m appendFormat:@" size=\"%ld\" weight=\"%d\"", lround(f.pointSize * 1024), css_weight(f._isim_weight)];   /* 1024ths of a point; the host lays out at 72 dpi (1 pt = 1 px) */
     if (f._isim_family.length) { [m appendString:@" font_family=\""]; escape_into(m, f._isim_family); [m appendString:@"\""]; }
+    else if (f._isim_stretch) {
+        int stretch = f._isim_stretch;
+        if (isim_ui_glass()) [m appendFormat:@" font_family=\"system-ui wdth=%d\"", stretch];
+        else [m appendFormat:@" font_desc=\"@wdth=%d.%d\"", stretch / 10, stretch % 10];
+    }
     else if (isim_ui_glass()) [m appendFormat:@" font_family=\"system-ui%@\"", f._isim_mono ? @" mono" : f._isim_rounded ? @" rounded" : @""];
     else if (f._isim_mono) [m appendString:@" font_family=\"monospace\""];
     if (f._isim_italic) [m appendString:@" style=\"italic\""];
@@ -178,20 +194,27 @@ static void font_attrs(NSMutableString *m, UIFont *f, BOOL unkerned) {
    the glyphs that cast that shadow and hides the rest, with the same layout */
 static NSString *markup(NSAttributedString *s, UIFont *defFont, UIColor *defColor, NSTextAlignment *align, CGFloat *spacing, NSShadow *shadow) {
     NSMutableString *m = [NSMutableString stringWithString:@"<span"];
-    font_attrs(m, defFont ?: [UIFont systemFontOfSize:17], NO);
-    double a; NSString *hx = hex_of(defColor ?: UIColor.labelColor, &a);
-    [m appendFormat:@" foreground=\"%@\" fgalpha=\"%d%%\">", hx, (int)lround(a * 100)];
+    /* A legacy width is inherited separately from the font family. Apply it only to runs without a font.
+       A label takes the first attributed font as its default. When that is the system serif, keep the
+       outer system-ui marker that selects modern metrics, just as for a standalone attributed string. */
+    BOOL modern = isim_ui_glass();
+    BOOL perRun = modern ? [defFont._isim_design isEqualToString:UIFontDescriptorSystemDesignSerif] : defFont._isim_stretch != 0;
+    UIFont *fallback = perRun ? defFont : nil;
+    if (!fallback) font_attrs(m, defFont ?: [UIFont systemFontOfSize:17], NO);
+    else if (modern) [m appendString:@" font_family=\"system-ui\""];
+    foreground_attrs(m, defColor ?: UIColor.labelColor);
+    [m appendString:@">"];
     __block BOOL first = YES;
     [s enumerateAttributesInRange:NSMakeRange(0, s.length) options:0 usingBlock:^(NSDictionary *attrs, NSRange r, BOOL *stop) {
         NSParagraphStyle *ps = attrs[NSParagraphStyleAttributeName];
         if (first) { first = NO; if (ps && align) *align = ps.alignment; if (ps && spacing) *spacing = ps.lineSpacing; }
         NSMutableString *span = [NSMutableString stringWithString:@"<span"];
         NSNumber *kern = attrs[NSKernAttributeName];
-        font_attrs(span, attrs[NSFontAttributeName], kern && !kern.doubleValue && isim_ui_glass());      /* a kern of 0 turns the font's own kerning off */
+        font_attrs(span, attrs[NSFontAttributeName] ?: fallback, kern && !kern.doubleValue && isim_ui_glass());      /* a kern of 0 turns the font's own kerning off */
         BOOL hidden = shadow && ![shadow isEqual:attrs[NSShadowAttributeName]];
         UIColor *fg = attrs[NSForegroundColorAttributeName] ?: (attrs[NSLinkAttributeName] ? UIColor.linkColor : nil);
         if (hidden) [span appendString:@" fgalpha=\"1\""];         /* 1/65536: Pango has no fully transparent text */
-        else if (fg) { double al; NSString *h = hex_of(fg, &al); [span appendFormat:@" foreground=\"%@\" fgalpha=\"%d%%\"", h, (int)lround(al * 100)]; }
+        else if (fg) foreground_attrs(span, fg);
         UIColor *bg = shadow ? nil : attrs[NSBackgroundColorAttributeName];
         if (bg) { double al; NSString *h = hex_of(bg, &al); [span appendFormat:@" background=\"%@\" bgalpha=\"%d%%\"", h, (int)fmax(1, lround(al * 100))]; }
         if (!kern) kern = attrs[NSTrackingAttributeName];

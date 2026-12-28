@@ -54,7 +54,9 @@ extension View {
     public func foregroundStyle<S: ShapeStyle>(_ style: S) -> some View {
         _modify { ctx, c in _resolve(c, ctx.child("e").with { $0._foreground = _color(of: style, ctx.environment); _recordForeground(style, &$0) }) }
     }
-    public func foregroundColor(_ color: Color?) -> some View { _env { $0._foreground = color } }
+    public func foregroundColor(_ color: Color?) -> some View {
+        _env { $0._foreground = color; $0[_ExplicitForegroundKey.self] = color }
+    }
     public func tint(_ color: Color?) -> some View { _env { $0._tint = color } }
     public func accentColor(_ color: Color?) -> some View { _env { $0._tint = color } }
     public func multilineTextAlignment(_ a: TextAlignment) -> some View { _env { $0.multilineTextAlignment = a } }
@@ -65,8 +67,25 @@ extension View {
     public func disabled(_ disabled: Bool) -> some View {
         _modify { ctx, c in
             let node = _resolve(c, ctx.child("e").with { if disabled { $0.isEnabled = false } })
-            let p = _ViewPropsNode(path: ctx.path, child: node); p.disabled = disabled; if disabled { p.rowAction = nil }
-            return p
+            @MainActor func wrap(_ n: _Node) -> _Node {
+                let p = _ViewPropsNode(path: n === node ? ctx.path : n.path + "/disabled", child: n)
+                p.disabled = disabled; if disabled { p.rowAction = nil }
+                return p
+            }
+            // A List needs the section itself, even for .disabled(false). It owns the row
+            // controls and expandable header bands. Standalone header and footer views still
+            // need a wrapper to block gestures that don't consult the environment.
+            @MainActor func apply(_ n: _Node) -> _Node {
+                if n is _GroupNode { n.children = n.children.map(apply); return n }
+                guard let s = n as? _SectionNode else { return wrap(n) }
+                if disabled && !s.disabled {
+                    s.disabled = true
+                    s.header = s.header.map(wrap)
+                    s.footer = s.footer.map(wrap)
+                }
+                return s
+            }
+            return ctx.environment._inList ? apply(node) : wrap(node)
         }
     }
     public func environment<V>(_ keyPath: WritableKeyPath<EnvironmentValues, V>, _ value: V) -> some View { _env { $0[keyPath: keyPath] = value } }

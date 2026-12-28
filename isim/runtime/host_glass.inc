@@ -3,12 +3,12 @@
 
 /* three box blurs of colours in a small grid, whose edges go on outside; ping-pongs between `at` and `was`
    (zero full-grid memcpy) with branch-free interior horizontal and vertical loops. */
-static void soften(float (*at)[3], int w, int h, int r) {
+static int soften(float (*at)[3], int w, int h, int r) {
     size_t row = (size_t)w * 3;
-    if (r < 1 || w < 1 || h < 1) return;
+    if (r < 1 || w < 1 || h < 1) return 1;
     float (*was)[3] = malloc(sizeof *was * (size_t)w * (size_t)h);
     double *sums = malloc(sizeof *sums * row), part = 1. / (2 * r + 1);
-    if (!was || !sums) { free(was); free(sums); return; }
+    if (!was || !sums) { free(was); free(sums); return 0; }
     int mid_lo = r < w ? r : w;
     int mid_hi = w - r - 1 > mid_lo ? w - r - 1 : mid_lo;
     for (int pass = 0; pass < 3; pass++) {
@@ -51,6 +51,7 @@ static void soften(float (*at)[3], int w, int h, int r) {
     }
     free(was);
     free(sums);
+    return 1;
 }
 static int on_any_pane(double x, double y) {
     for (int i = 0; i < glass_ground.n; i++) { const double *q = glass_ground.pane[i].box; if (x > q[0] && x < q[2] && y > q[1] && y < q[3]) return 1; }
@@ -68,19 +69,24 @@ static void glass_selection(double x, double y, double w, double h, double r, in
     const double *f = full[!!dark], gain = 1 + (f[0] - 1) * part, offset = 255 * f[1] * part, more = 1 + (f[2] - 1) * part;
     static const double past_bar[2][3] = { { .6, .431, .75 }, { .8, .122, 1 } };                /* what glass makes of a page, likewise */
     const double *g = past_bar[!!dark];
+    /* A tab may start between pixels when the bar divides unevenly.
+       Its selection mask uses only complete columns at that origin. */
+    double ux = 1, uy = 0;
+    cairo_user_to_device_distance(cr, &ux, &uy);
+    if (w > h && ux > 0 && uy == 0) w = fmax(h, floor(w * ux + 1e-6) / ux);
     int on = glass_pane_at(x, y, w, h), sw, sh, ss;
     double beyond = on ? 40 : 2, over = on ? 12 : 2;
     struct seen seen = see_through(x, y, w, h, beyond);
     cairo_surface_t *tgt = cairo_get_group_target(cr), *small = NULL;
     const uint32_t *px = surface_argb(tgt, &sw, &sh, &ss);
-    double b[4], own[4], ox, oy, ux = 1, uy = 0;
+    double b[4], own[4], ox, oy;
     cairo_surface_get_device_offset(tgt, &ox, &oy);
-    cairo_user_to_device_distance(cr, &ux, &uy);
     device_box(x, y, w, h, own);
     device_box(x - beyond, y - over, w + 2 * beyond, h + 2 * over, b);
     const double *bar = on ? glass_ground.pane[on - 1].box : NULL;
     double end = bar ? .5 * fmin(bar[2] - bar[0], bar[3] - bar[1]) : 0;
-    int cell = MAX(1, (int)lround(hypot(ux, uy)));
+    double scale = hypot(ux, uy), spread = fmin(5 * scale, end / 5);
+    int cell = MAX(1, (int)lround(scale));
     int l = (int)fmax(0, floor(b[0] + ox)), t = (int)fmax(0, floor(b[1] + oy)), right = (int)fmin(sw, ceil(b[2] + ox)), bottom = (int)fmin(sh, ceil(b[3] + oy));
     int W = (right - l + cell - 1) / cell, H = (bottom - t + cell - 1) / cell;
     size_t cells = W > 0 && H > 0 ? (size_t)W * (size_t)H : 0;
@@ -121,17 +127,35 @@ static void glass_selection(double x, double y, double w, double h, double r, in
             float *c = at[(size_t)j * W + i];
             for (int k = 0; k < 3; k++) c[k] = .3f * c[k] + .7f * wide[(size_t)j * W + i][k];
             double luma = c[2] * .21 + c[1] * .72 + c[0] * .07;
-            uint32_t v = 0xff000000u;
-            for (int k = 0; k < 3; k++) v |= (uint32_t)lround(fmin(255, fmax(0, gain * luma + offset + more * (c[k] - luma)))) << 8 * k;
-            to[(size_t)j * ms + i] = v;
             double u = l + (i + .5) * cell - ox, v2 = t + (j + .5) * cell - oy;
+            /* The selection sits below the lip. The soft inner shade stays
+               with the bar as the pill moves and falls a little below the
+               rim. Keep its width in points on scaled surfaces. */
+            double shade = 0;
+            if (bar && !dark && spread > 0) {
+                double dx = fmax(0, fmax(bar[0] + end - u, u - bar[2] + end));
+                double sy = v2 - .8 * spread;
+                double dy = fmax(0, fmax(bar[1] + end - sy, sy - bar[3] + end));
+                double normal = hypot(dx, dy);
+                double distance = (end - normal) / spread - 1.2;
+                double facing = normal > 0 ? dy / normal : 0;
+                /* Only the bright, diffuse backlight is attenuated. */
+                double lightness = fmin(1, fmax(0, luma / 255));
+                double bright = lightness * lightness;
+                shade = .012 * part * bright * bright * (.4 + .6 * facing * facing) * exp(-.5 * distance * distance);
+            }
+            uint32_t v = 0xff000000u;
+            for (int k = 0; k < 3; k++) v |= (uint32_t)lround(fmin(255, fmax(0, (gain * luma + offset + more * (c[k] - luma)) * (1 - shade)))) << 8 * k;
+            to[(size_t)j * ms + i] = v;
             if (u > own[0] && u < own[2] && v2 > own[1] && v2 < own[3]) { light += luma; lit++; }
         }
         light = fmax(0, gain * light / MAX(1, lit) + offset) / 255;
         cairo_surface_mark_dirty(small);
         cairo_save(cr);
         cairo_new_path(cr);
-        rounded_panel(x, y, w, h, r);
+        /* The flat selection has the continuous corners of a filled
+           layer. The glass bar around it keeps its own panel contour. */
+        rounded(x, y, w, h, r);
         cairo_identity_matrix(cr);
         cairo_pattern_t *p = cairo_pattern_create_for_surface(small);
         cairo_matrix_t m;
@@ -262,12 +286,13 @@ static void glass_path(double x, double y, double w, double h, double r, const d
 struct glass_shape {
     double cx, cy, hx, hy, radius;
     double along[2];     /* how far its corners ease into the top and bottom, and into the sides: a radius, less where there is no room (glass_ease) */
+    double join;         /* how far its join with the shapes before it reaches (glass_join_reach) */
+    double turn;         /* how much the line outside it turns with the direction from its middle (glass_stroke_strength) */
     double centred;      /* how much its lens bends light towards its middle (glass_inward) */
     double reach, bow, wave;      /* how far its corners reach along the sides for the lens, the exponent of their curve (0: circles) and the size of what it is off by */
-    double top, dim, band, bend, inner, outer, gather, tone[6], vivid[4], beside, large, big, panel, sides, wall, shade, soft, inv_soft, edge_lim;      /* soft: the shadow's blur (sigma) */
+    double top, dim, band, bend, inner, outer, gather, tone[6], vivid[4], beside, dispersion, large, big, panel, sides, wall, shade, soft, inv_soft, edge_lim;      /* soft: the shadow's blur (sigma) */
     const double *tint;
-    double deep[3];     /* how the tint darkens (glass_deepen) */
-    double warm;        /* 1 for a red or orange tint, 0 for a cool or grey one */
+    double tint_gain[3], tint_rest, tint_end;      /* how each tint channel follows the luma of the glass under it, where it is the tint itself, and the brightest that counts (glass_tint_partner) */
     double tinted;      /* 0 without a tint, up to 1 for an opaque one: fades between the two edge looks */
     int pressed;
 };
@@ -322,16 +347,21 @@ static inline __attribute__((always_inline)) void glass_over(double g[4], double
 
 /* Blur samples are centered on the native pixel or on a block of 2 x 2.
    Map the centers, including the half-pixel offset at the lower resolution. */
-static inline __attribute__((always_inline)) void glass_sample(double g[4], const uint32_t *src, int w, int h, double x, double y) {
+static inline __attribute__((always_inline)) void glass_sample_stride(double g[4], const uint32_t *src, int w, int h,
+                                                                        int stride, double x, double y) {
     x = dmin(w - 1, dmax(0, x)); y = dmin(h - 1, dmax(0, y));
     int i = (int)x, j = (int)y;
-    const uint32_t *row0 = src + (size_t)j * w + i, *row1 = j + 1 < h ? row0 + w : row0;
+    const uint32_t *row0 = src + (size_t)j * stride + i, *row1 = j + 1 < h ? row0 + stride : row0;
     int step = i + 1 < w;
     double u = x - i, v = y - j, u0 = 1 - u, v0 = 1 - v;
     uint32_t p00 = row0[0], p10 = row0[step], p01 = row1[0], p11 = row1[step];
     glass_four a = (glass_wide_pixel(p00) * u0 + glass_wide_pixel(p10) * u) * v0 + (glass_wide_pixel(p01) * u0 + glass_wide_pixel(p11) * u) * v;
     a *= 1. / 255; memcpy(g, &a, sizeof a);
     if ((p00 & p10 & p01 & p11) >= 0xff000000u) g[3] = 1;
+}
+
+static inline __attribute__((always_inline)) void glass_sample(double g[4], const uint32_t *src, int w, int h, double x, double y) {
+    glass_sample_stride(g, src, w, h, w, x, y);
 }
 
 /* A row of the blur between its rows, for all the pixels of one row that look straight through; then a place along it. */
@@ -351,6 +381,22 @@ static inline __attribute__((always_inline)) void glass_line_at(double g[4], con
     int i = (int)x; double u = x - i;
     const double *a = l->at[i], *b = l->at[i + (i + 1 < l->n)];
     for (int c = 0; c < 4; c++) g[c] = a[c] + (b[c] - a[c]) * u;
+}
+
+/* The midpoint of two bilinear taps is exact inside a cell. Across
+   a cell centre the slope changes. Only skip the sample if that
+   change costs at most two channel levels before tone mapping. */
+static inline int glass_crosses_slope_change(const struct glass_line *line, double x, double sampling) {
+    if (!line->at) return 0;
+    int i = (int)(x + .5);
+    double span = sampling - fabs(x - i);
+    if (span <= 0 || i < 0 || i >= line->n) return 0;
+    /* A clip shifts the grid origin. Treat a two-level tie consistently
+       despite roundoff in the translated sampling coordinates. */
+    const double *l = line->at[MAX(i - 1, 0)], *m = line->at[i], *r = line->at[MIN(i + 1, line->n - 1)];
+    for (int c = 0; c < 4; c++)
+        if (fabs(l[c] + r[c] - 2 * m[c]) * span > 4. / 255 + 1e-10) return 1;
+    return 0;
 }
 
 /* Exact dyadic bilinear sample for ds == 2 unbent taps: weights in {1/4, 3/4}
@@ -398,16 +444,35 @@ static void glass_sample_twice(double g[4], const uint32_t *src, int w, int h, d
 }
 
 /* What sRGB clipped from the gradients behind the glass, on a coarse grid: the colour each shows and, scaled as in
-   host_paint.c, the part beyond it. The node (i, j) is the pixel (i, j) x cell of the region at (x0, y0). */
-struct glass_wide { float (*at)[6]; int w, h; double inv; };
-static struct glass_wide glass_wide_grid(cairo_surface_t *tgt, int x0, int y0, int rW, int rH, double sc) {
-    int cell = MAX(4, (int)lround(4 * sc));
-    struct glass_wide g = { NULL, rW / cell + 2, rH / cell + 2, 1. / cell };
+   host_paint.c, the part beyond it. The lattice belongs to the surface.
+   A clipped redraw must sample the same hidden colours near the rim. */
+struct glass_wide { float (*at)[6]; int w, h; double inv; int dx, dy; unsigned char *filtered; };
+static struct glass_wide glass_wide_samples(cairo_surface_t *tgt, int x0, int y0, int rW, int rH, double sc, int blurred) {
     const struct wide_list *l = cairo_surface_get_user_data(tgt, &wide_key);
+    /* An isolated sampled gradient has a continuous colour before
+       its final half-float rounding. Use a finer lattice for these
+       colours. Stacked backdrops retain their composite estimate. */
+    double rgb[3];
+    cairo_matrix_t user;
+    int texture = 0;
+    if (blurred && l && l->n == 1 && l->at[0].beyond) {
+        user = l->at[0].m;
+        texture = !cairo_matrix_invert(&user) && isim_host_gradient_sample(l->at[0].shown, 0, 0, rgb, 1);
+    }
+    int cell = MAX(4, (int)lround((texture ? 2 : 4) * sc));
+    int dx = x0 % cell, dy = y0 % cell;
+    if (dx < 0) dx += cell;
+    if (dy < 0) dy += cell;
+    x0 -= dx; y0 -= dy; rW += dx; rH += dy;
+    struct glass_wide g = { NULL, rW / cell + 2, rH / cell + 2, 1. / cell, dx, dy, NULL };
     for (int k = 0; l && k < l->n; k++) {
         const struct wide_gradient *w = &l->at[k];
         if (w->x0 >= x0 + rW || w->x1 <= x0 || w->y0 >= y0 + rH || w->y1 <= y0 || (!g.at && !w->beyond)) continue;
-        if (!g.at && !(g.at = calloc((size_t)g.w * g.h, sizeof *g.at))) return g;
+        if (!g.at) {
+            size_t nodes = (size_t)g.w * g.h;
+            if (!(g.at = calloc(nodes, sizeof *g.at + texture))) return g;
+            if (texture) g.filtered = (unsigned char *)(g.at + nodes);
+        }
         cairo_surface_t *s[2];
         int ok = 1;
         for (int i = 0; i < 2; i++) {
@@ -415,15 +480,20 @@ static struct glass_wide glass_wide_grid(cairo_surface_t *tgt, int x0, int y0, i
             cairo_t *c = cairo_create(s[i]);
             cairo_translate(c, .5, .5); cairo_scale(c, g.inv, g.inv); cairo_translate(c, -x0, -y0);
             cairo_transform(c, &w->m);
-            if (i && !w->beyond) cairo_set_source_rgb(c, .5, .5, .5);
-            else cairo_set_source(c, i ? w->beyond : w->shown);
-            cairo_paint(c);
+            if (!isim_host_gradient_band(c, i ? w->beyond : w->shown, i)) {
+                if (i && !w->beyond) cairo_set_source_rgb(c, .5, .5, .5);
+                else cairo_set_source(c, i ? w->beyond : w->shown);
+                cairo_paint(c);
+            }
             ok = ok && cairo_status(c) == CAIRO_STATUS_SUCCESS;
             cairo_destroy(c);
             cairo_surface_flush(s[i]);
         }
         const uint32_t *a = (const uint32_t *)cairo_image_surface_get_data(s[0]), *b = (const uint32_t *)cairo_image_surface_get_data(s[1]);
         int stride = cairo_image_surface_get_stride(s[0]) / 4;
+        /* On a smooth sampled ramp the material sees the filtered
+           texture, before display rounding. Retain the difference
+           from the visible colour in all three channels. */
         for (int y = 0; ok && y < g.h; y++) for (int x = 0; x < g.w; x++) {
             /* the last nodes lie past the region and stand for its edge */
             double px = x0 + MIN(x * cell, rW - 1) + .5, py = y0 + MIN(y * cell, rH - 1) + .5;
@@ -437,23 +507,65 @@ static struct glass_wide glass_wide_grid(cairo_surface_t *tgt, int x0, int y0, i
                 q[c] = (float)((p >> 8 * c & 255) * (1. / 255));
                 q[c + 3] = w->beyond ? (float)(((e >> 8 * c & 255) * (1. / 255) - .5) * .5) : 0;
             }
+            if (texture) {
+                cairo_matrix_transform_point(&user, &px, &py);
+                if (isim_host_gradient_sample(w->shown, px, py, rgb, 1)) {
+                    g.filtered[(size_t)y * g.w + x] = 1;
+                    for (int c = 0; c < 3; c++) q[c + 3] = (float)(rgb[2 - c] - q[c]);
+                }
+            }
         }
         cairo_surface_destroy(s[0]); cairo_surface_destroy(s[1]);
-        if (!ok) { free(g.at); g.at = NULL; return g; }
+        if (!ok) { free(g.at); return (struct glass_wide){ 0 }; }
     }
     return g;
 }
+static struct glass_wide glass_wide_grid(cairo_surface_t *tgt, int x0, int y0, int rW, int rH, double sc) {
+    return glass_wide_samples(tgt, x0, y0, rW, rH, sc, 0);
+}
+/* see_through copies a backdrop into a transparent group, but its
+   extended colours still belong to the underlying surface. Recover
+   these only if nothing in the group has covered that backdrop. */
+static struct glass_wide glass_backdrop_wide(cairo_surface_t *tgt, int x0, int y0, int w, int h, double sc) {
+    const struct seen *saved = glass_seen;
+    if (!saved || saved->group != tgt || cairo_surface_get_user_data(tgt, &wide_key))
+        return glass_wide_samples(tgt, x0, y0, w, h, sc, 1);
+    cairo_surface_t *under = saved->backdrop;
+    if (!under || !cairo_surface_get_user_data(under, &wide_key)) return (struct glass_wide){ 0 };
+    double ox, oy, ux, uy;
+    cairo_surface_get_device_offset(tgt, &ox, &oy);
+    cairo_surface_get_device_offset(under, &ux, &uy);
+    double x = x0 + ux - ox, y = y0 + uy - oy;
+    if (!(x > -w && x < cairo_image_surface_get_width(under) && y > -h && y < cairo_image_surface_get_height(under)) ||
+        floor(x) != x || floor(y) != y) return (struct glass_wide){ 0 };
+    return glass_wide_samples(under, (int)x, (int)y, w, h, sc, 1);
+}
+
 /* Give a backdrop sample at (x, y) its clipped part back, unless something else covers the gradient there. */
 static inline __attribute__((always_inline)) void glass_widen(double g[4], const struct glass_wide *wide, double x, double y) {
-    if (!wide->at || g[3] < 1 || (dmin(g[0], dmin(g[1], g[2])) > .02 && dmax(g[0], dmax(g[1], g[2])) < .98)) return;
-    x = dmin(wide->w - 1.001, dmax(0, x * wide->inv)); y = dmin(wide->h - 1.001, dmax(0, y * wide->inv));
+    if (!wide->at || g[3] < 1) return;
+    /* A rounded P3 component can affect several dark sRGB levels even
+       a little way inside the gamut. */
+    if (dmin(g[0], dmin(g[1], g[2])) > (wide->filtered ? .12 : .02) && dmax(g[0], dmax(g[1], g[2])) < .98) return;
+    x = dmin(wide->w - 1.001, dmax(0, (x + wide->dx) * wide->inv));
+    y = dmin(wide->h - 1.001, dmax(0, (y + wide->dy) * wide->inv));
     int i = (int)x, j = (int)y;
-    const float (*q)[6] = (const float (*)[6])wide->at + (size_t)j * wide->w + i, (*n)[6] = q + wide->w;
+    size_t at = (size_t)j * wide->w + i;
+    if (wide->filtered) {
+        const unsigned char *valid = wide->filtered + at;
+        if (!(valid[0] && valid[1] && valid[wide->w] && valid[wide->w + 1])) return;
+    }
+    const float (*q)[6] = (const float (*)[6])wide->at + at, (*n)[6] = q + wide->w;
     double u = x - i, v = y - j, w00 = (1 - u) * (1 - v), w10 = u * (1 - v), w01 = (1 - u) * v, w11 = u * v, e[6], off = 0;
     for (int c = 0; c < 6; c++) e[c] = q[0][c] * w00 + q[1][c] * w10 + n[0][c] * w01 + n[1][c] * w11;
     for (int c = 0; c < 3; c++) off = dmax(off, fabs(g[c] - e[c]));
     double part = clamp01(2 - 50 * off);
-    for (int c = 0; c < 3; c++) g[c] += e[c + 3] * part;
+    if (wide->filtered) {
+        /* Account for the loss from rounding the screen and the blur
+           separately. Preserve edges and unrelated overlaid colours. */
+        double restore = clamp01(2 - (255. / 2) * off);
+        for (int c = 0; c < 3; c++) g[c] += part * (e[c + 3] + restore * (e[c] - g[c]));
+    } else for (int c = 0; c < 3; c++) g[c] += e[c + 3] * part;
 }
 
 /* The same for what is drawn over such a gradient and lets it through: the grid of a region, or NULL where there is none;
@@ -477,44 +589,39 @@ static uint32_t wide_mix(const struct glass_wide *wide, int x, int y, uint32_t u
 }
 static void wide_done(struct glass_wide *wide) { free(wide->at); free(wide); }
 
-/* A tint is opaque: only the brightness behind it shows, as darker or paler
-   tones of the tint. Clear glass has the wider range of tones. */
-static inline __attribute__((always_inline)) void glass_tint(double tone[3], const struct glass_shape *s, double behind,
-    int dark, int clear, double shadow, double glow) {
-    const double *t = s->tint;
-    if (dark && !clear) {
-        /* Measured with blue, indigo and orange: warm tints and small lenses take on more of what is behind them. */
-        double lift = behind * (.199 - .108 * behind) * (1 + .47 * s->warm) * (1.4 - .4 * s->large) - .0107;
-        for (int c = 0; c < 3; c++) tone[c] = t[c] + (.89 - t[c]) * lift;
-        return;
-    }
-    /* Over white the colour strengthens a little past the tint itself, less in the pane's shadow and
-       where the rim already adds light. Keep the neutral part and give the rest up to a percent more. */
-    if (!clear && behind > .906) {
-        double white = dmax(0, dmin(t[0], dmin(t[1], t[2])));
-        /* Small controls retain the supplied tint even against white. */
-        double gain = s->centred * dmax(0, .1 * (dmin(1, behind) - .906) * (1 - glow * glow) - .5 * (1 - shadow));
-        for (int c = 0; c < 3; c++) {
-            double v = dmax(0, t[c]);
-            tone[c] = v + dmin(gain * (v - white), dmax(0, 1 - v));
-        }
-        return;
-    }
-    double shade = clear ? dmax(0, .347 - .379 * behind) : .216 * (.906 - behind);
-    for (int c = 0; c < 3; c++) tone[c] = dmax(0, t[c] - s->deep[c] * shade);
+/* The highest channel each kind of glass reaches over sRGB white. */
+static const double ClearMost = 1.0852, RegularWhite = 1.0333, DarkMost = 1.1247;
+static inline double glass_lit(double most, double b, double g, double r) { return .2126 * dmin(most, r) + .7152 * dmin(most, g) + .0722 * dmin(most, b); }
+/* Clear glass over plain light. */
+static inline double glass_clear_lit(const double g[4]) {
+    double l = .2126 * g[2] + .7152 * g[1] + .0722 * g[0], out = .1253 + .956 * l;
+    return glass_lit(ClearMost, out + 1.0667 * (g[0] - l), out + 1.0667 * (g[1] - l), out + 1.0667 * (g[2] - l));
 }
-/* How much each channel of a tint darkens with the backdrop. Cool colours become
-   more vivid: their weak channels darken by more of themselves, and
-   the blue of a blue one by less. Warm ones lose the white in them, their smallest channel, twice as fast, so
-   that they turn deeper instead of brown: the others by that much more, the more they are like the smallest, and red by less. */
-static double glass_warm(const double *t) { return clamp01(3 * (t[0] - fmax(t[1], t[2]))); }
-static void glass_deepen(double deep[3], const double *t) {
-    double warm = glass_warm(t), white = fmin(clamp01(t[0]), fmin(clamp01(t[1]), clamp01(t[2])));
+
+/* A tint lies on the finished glass, and follows only how light that is (`lit`: its luma, each channel cut off where the glass
+   itself is). So a strong colour behind the glass counts no further than the glass can show it, and the pane's own shade counts
+   too. The tint moves along a straight line in encoded sRGB, the same one on a small control and on a wide pane. */
+static inline __attribute__((always_inline)) void glass_tint(double tone[3], const struct glass_shape *s, double lit) {
+    const double *t = s->tint;
+    lit = dmin(s->tint_end, lit);
+    for (int c = 0; c < 3; c++) tone[c] = dmax(dmin(0, t[c]), dmin(dmax(1, t[c]), t[c] + s->tint_gain[c] * (lit - s->tint_rest)));
+}
+/* The other end of that line is the tint itself with its HSL lightness and saturation scaled, cut off at black and white. In
+   dark mode the tint is itself on the darkest glass and turns a little lighter and paler up to a luma of .75. In light mode,
+   and on clear glass in both, it is itself on white and turns darker and fuller towards black. Measured from where the 8-bit
+   colours of a phone's panes step, for six system colours: free fits land on these round numbers. */
+static void glass_tint_partner(struct glass_shape *s, int dark, int clear) {
+    int lighter = dark && !clear;
+    double t[3], most = 0, least = 1, black = .15, white = lighter ? .75 : 1;       /* the luma of the glass at either end */
+    for (int c = 0; c < 3; c++) { t[c] = clamp01(s->tint[c]); most = dmax(most, t[c]); least = dmin(least, t[c]); }
+    double range = most - least, sum = most + least, room = 1 - fabs(sum - 1);
+    double light = .5 * sum * (lighter ? 1.1 : .6), full = room > 0 ? range / room * (lighter ? .95 : 1.2) : 0;
+    double reach = full * dmax(0, 1 - fabs(2 * light - 1));
+    s->tint_rest = lighter ? black : white;
+    s->tint_end = lighter ? white : 2;      /* dark glass gets no lighter than that. Light glass can pass white */
     for (int c = 0; c < 3; c++) {
-        double v = clamp01(t[c]);
-        double cool = v + .274 * (1 - v) * (1 - v) - (c == 2 ? .213 * clamp01(t[2] - fmax(t[0], t[1])) : 0);
-        double like = c ? fmax(-1, fmin(1.04, 1.58 - 2.66 * (v - white) / fmax(.01, t[0] - white))) : -.98;
-        deep[c] = cool + (v + 2 * white * like - cool) * warm;
+        double other = clamp01(light + (range > 0 ? reach * ((t[c] - least) / range - .5) : 0));      /* the hue is kept */
+        s->tint_gain[c] = (lighter ? other - t[c] : t[c] - other) / (white - black);
     }
 }
 
@@ -533,9 +640,12 @@ static inline __attribute__((always_inline)) void glass_burn(double bg[4], const
 /* The corners of glass begin half a radius before a circle's would and are drawn in from it by up to a sixtieth of the radius,
    as measured around a phone's panes of 20 and 22 points and at the ends of its capsules. In radii, by the place on the
    straight side (below 0, in radii) or, on the arc, by the tangent of the angle from where it begins. */
-static double glass_ease(double t) {
-    static const float in[] = { 0, 0, .0001f, .0005f, .0013f, .0024f, .0035f, .0045f, .0056f, .0070f, .0088f, .0110f, .0134f, .0156f, .0168f, .0168f, .0155f,
+enum { GlassEases = 29 };
+static const float glass_ease_corner[GlassEases] = { 0, 0, .0001f, .0005f, .0013f, .0024f, .0035f, .0045f, .0056f, .0070f, .0088f, .0110f, .0134f, .0156f, .0168f, .0168f, .0155f,
                                 .0135f, .0113f, .0087f, .0062f, .0042f, .0027f, .0015f, .0008f, .0003f, .0001f, 0, 0 };
+/* A capsule's end has no straight side to begin on. Beyond the diagonal it still takes on a thousandth of the radius. */
+static const float glass_ease_end[GlassEases] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .00025f, .00065f, .00090f, .00097f, .00091f, .00075f, .00057f, .00040f, .00025f, .00013f, .00006f, 0 };
+static double glass_ease(const float *in, double t) {
     t = (t + .6) * 20;
     if (!(t > 1 && t < 27)) return 0;
     int i = (int)t; const float *p = in + i; t -= i;
@@ -543,43 +653,113 @@ static double glass_ease(double t) {
 }
 /* The distance from a shape's edge; dx, dy: from its corner circle's centre, outwards. */
 static inline __attribute__((always_inline)) double glass_distance(const struct glass_shape *s, double dx, double dy) {
-    double larger = dmax(dx, dy), smaller = dmin(dx, dy), ease = s->along[dx > dy];
+    double larger = dmax(dx, dy), smaller = dmin(dx, dy), ease = s->along[dx > dy], other = s->along[dx <= dy];
     double v = smaller <= 0 ? larger : sqrt(dx * dx + dy * dy);
-    if (ease > 0 && smaller > -.55 * s->radius && smaller < .75 * larger) v += ease * glass_ease(smaller <= 0 ? smaller / s->radius : smaller / larger);
+    if (dmax(ease, other) > 0 && smaller > -.55 * s->radius && smaller < .75 * larger) {
+        double t = smaller <= 0 ? smaller / s->radius : smaller / larger;
+        if (ease > 0) v += ease * glass_ease(glass_ease_corner, t);
+        if (other > ease) v += (other - ease) * glass_ease(glass_ease_end, t);
+    }
     return v - s->radius;
 }
-static inline __attribute__((always_inline)) void glass_shadow_px(uint32_t *px, double behind, double distance,
-    double contact, double sc, double ny, double dx, double lift, int dark, int clear, const struct glass_shape *s, const double seen[4]) {
-    double shade = s->shade * shadow_at(behind * s->inv_soft);
-    if (distance < contact) {
-        /* A thin deepening line along the sides; in light mode also, an eighth as strong, above and below. There a tint colours
-           it, all the way around, over a line a third as strong: in the tint darkened as on the glass, but further, less over a
-           bright backdrop and least above and below. */
-        double line = clamp01(.5 * sc + .5 - distance), upright = 1 - ny * ny;
-        double strength = dark || clear ? upright : upright + .133 * (1 - upright);
-        /* On centred glass the side line begins along the straight edge. Project the radial direction
-           onto the vertical, with a 30-degree dead zone in dark mode. */
-        if (line > 0 && s->centred > 0 && ny != 0 && dx != 0) {
-            double aside = dmin(1, fabs(dx) / (s->hx + s->radius));
-            double radial = 1 / sqrt(1 + aside * aside);
-            strength += s->centred * ny * ny * .867 * dmax(0, (dark ? .866 : 1) - radial);
+/* How much closer to the pane the line outside is at (x, y) from its middle, in points: a little at a corner that begins on a
+   straight side, whatever its radius, and not at all around a circle. */
+static double glass_stroke_inset(const struct glass_shape *s, double x, double y) {
+    double dx = fabs(x) - s->hx, dy = fabs(y) - s->hy, larger = dmax(dx, dy), smaller = dmin(dx, dy), ease = s->along[dx > dy];
+    if (!(ease > 0 && larger > 0)) return 0;
+    double t = smaller <= 0 ? smaller / s->radius : smaller / larger;
+    return .022 * ease / s->radius * clamp01((t + .45) * 5) * clamp01((.7 - t) * 5);
+}
+
+/* The panes behind a glass control. `all`: how much of a nested look it has, 0 to 1. Each pane supplies its share of that. */
+enum { GlassNests = 4 };
+struct glass_nest { double all; int n; struct { int on; double share; } at[GlassNests]; };
+/* A second pane shades the original highlights of its backing glass.
+   A channel above white can stay white under a faint shadow. The
+   drawing thread supplies a stable history for all the row workers. */
+struct glass_shadow_base {
+    const struct pane_history *history;
+    const struct glass_nest *nest;
+    const struct glass_past *past[GlassNests];
+    double x0, y0;
+};
+static int glass_shadow_under(double g[4], uint32_t v, const struct glass_shadow_base *b, int i, int j) {
+    if (v >> 24 != 255 || ((v & 255) != 255 && (v >> 8 & 255) != 255 && (v >> 16 & 255) != 255)) return 0;
+    double x = b->x0 + i, y = b->y0 + j, off[3] = { 0 };
+    const struct pane_history *h = b->history;
+    for (int m = 0; m < b->nest->n; m++) {
+        double part[3];
+        int on = b->nest->at[m].on, over = 0;
+        const struct glass_pane *p = &h->pane[on - 1];
+        if (x < p->box[0] || x >= p->box[2] || y < p->box[1] || y >= p->box[3] || !b->past[m] || !glass_past_at(b->past[m], x, y, part)) continue;
+        for (int k = h->n - 1; k >= on && !over; k--) {    /* a later lens hides the backing pane */
+            const double *q = h->pane[k].box;
+            over = x >= q[0] && x < q[2] && y >= q[1] && y < q[3];
         }
+        for (int k = 0; k < h->covers && !over; k++) over = h->cover[k].batch >= p->batch && hidden_at(h->cover[k].px, x, y);
+        if (!over) for (int c = 0; c < 3; c++) off[c] += b->nest->at[m].share * part[c];
+    }
+    int bright = 0;
+    glass_unpack(g, v);
+    for (int c = 0; c < 3; c++) if (g[c] == 1 && off[c] > 0) {
+        g[c] += off[c];
+        bright = 1;
+    }
+    return bright;
+}
+/* The outer edge of the line beside a pane, `beyond` projected pixels inside it. A pixel the edge halves keeps a little
+   more than half of its coverage and takes less than its share of the ink, at every angle and over every colour. */
+static inline double glass_stroke(double beyond) {
+    double part = clamp01(.582 + beyond);
+    return part * (1 - .3256 * (1 - part));
+}
+/* How strong the line is at (x, y) from the pane's middle, where the edge faces up or down by `ny`. It is strongest beside an
+   upright edge and ends 15 degrees from a level one. On light glass a faint line goes on around it. Beside a large pane it
+   turns with the radial direction in the pane's unit ellipse, as the inner lens does (glass_inward). `slope`: how fast the
+   distance grows, below 1 where shapes join. */
+static double glass_stroke_strength(const struct glass_shape *s, double x, double y, double ny, int single, double slope, int faint) {
+    ny = fabs(ny);
+    if (single && s->turn > 0 && ny > 0) {
+        double nx = sqrt(dmax(0, 1 - ny * ny));
+        nx += s->turn * fabs(x) / (s->hx + s->radius); ny += s->turn * fabs(y) / (s->hy + s->radius);
+        ny /= sqrt(nx * nx + ny * ny);
+    }
+    double past = dmax(0, .966 - ny), side = slope * slope * (1 - ny * ny) * dmin(1, 1.17 * past / (past + .018));
+    return faint ? side + (1 - side) * (.13 + .122 * clamp01((.9965 - ny) * 38)) : side;
+}
+static inline __attribute__((always_inline)) void glass_shadow_px(uint32_t *px, double behind, double distance,
+    double contact, double sc, double ny, double from_x, double from_y, int single, double slope, double lift, int dark, int clear, const struct glass_shape *s, const double seen[4],
+    const struct glass_shadow_base *base, int x, int y, double covered) {
+    double shade = s->shade * shadow_at(behind * s->inv_soft), bg[4];
+    int bright = base->nest && shade > .0001 && glass_shadow_under(bg, *px, base, x, y);
+    if (distance < contact) {
+        /* A tint colours the stroke. Its half-point outer edge spans one projected pixel,
+           the sum of the absolute components of the normal. Where shapes join it is wider and weaker. */
+        double upright = dmax(0, 1 - ny * ny);
+        double ramp = (fabs(ny) + sqrt(upright)) * slope;
+        double beyond = (.5 * sc - distance - (distance < .5 * sc + .83 ? sc * glass_stroke_inset(s, from_x, from_y) : 0)) / ramp;
+        double line = glass_stroke(beyond);
+        double strength = line > 0 ? glass_stroke_strength(s, from_x, from_y, ny, single, slope, !dark && !clear) : 0;
+        /* The stroke recedes under a partially covered edge. */
+        strength *= 1 - covered * (clear ? .38 : .5);
         double burn = (dark ? 1 : 1 - s->tinted) * line * strength * lift;
         if (s->tinted > 0 && !dark && line > 0) {
-            double bg[4], a = s->tinted, wide = clamp01(.532 * sc + .5 - distance) * a * lift, under, deeper;
-            glass_unpack(bg, *px);
+            double a = s->tinted, wide = clamp01(.5 + (.532 * sc - distance) / ramp) * a * lift, under, deeper;
+            if (!bright) glass_unpack(bg, *px);
             under = .2126 * seen[2] + .7152 * seen[1] + .0722 * seen[0]; deeper = dmax(0, (clear ? .39 : .42) - under * (.38 * (1 - upright) + .27 * upright * under));
             glass_over(bg, 0, 0, 0, shade * lift);
             double ink[4] = { seen[0], seen[1], seen[2], seen[3] };
             glass_over(ink, 0, 0, 0, shade * lift);
             glass_burn(bg, ink, burn + .23 * wide, 0, s->big);
-            glass_over(bg, dmax(0, s->tint[0] - deeper * s->deep[0]), dmax(0, s->tint[1] - deeper * s->deep[1]), dmax(0, s->tint[2] - deeper * s->deep[2]), wide);
+            deeper *= 2.5;      /* the tint's own line, past the glass's darkest */
+            glass_over(bg, dmax(0, s->tint[0] - deeper * s->tint_gain[0]), dmax(0, s->tint[1] - deeper * s->tint_gain[1]), dmax(0, s->tint[2] - deeper * s->tint_gain[2]), wide);
             *px = glass_pack(bg);
             return;
         }
         if (burn > .0001) {
-            double bg[4], ink[4] = { seen[0], seen[1], seen[2], seen[3] };
-            glass_unpack(bg, *px); glass_over(bg, 0, 0, 0, shade * lift); glass_over(ink, 0, 0, 0, shade * lift);
+            double ink[4] = { seen[0], seen[1], seen[2], seen[3] };
+            if (!bright) glass_unpack(bg, *px);
+            glass_over(bg, 0, 0, 0, shade * lift); glass_over(ink, 0, 0, 0, shade * lift);
             glass_burn(bg, ink, burn, dark && !clear, s->big);
             *px = glass_pack(bg);
             return;
@@ -587,6 +767,11 @@ static inline __attribute__((always_inline)) void glass_shadow_px(uint32_t *px, 
     }
     shade *= lift;
     if (shade > .0001) {
+        if (bright) {
+            glass_over(bg, 0, 0, 0, shade);
+            *px = glass_pack(bg);
+            return;
+        }
         uint32_t v = *px;
         double keep = 1 - shade;
         glass_four a = glass_wide_pixel(v) * keep + (glass_four){ .5, .5, .5, 255 * shade + .5 };
@@ -614,11 +799,23 @@ static inline double glass_shade(const struct glass_shape *s, double inside) {
    that also raises the channels that are not cut off: pure green behind clear glass comes out paler, not just lighter. */
 static pthread_once_t p3_once = PTHREAD_ONCE_INIT;
 static float p3_linear[513], p3_coded[513];
+static float p3_light[256], p3_step[257];      /* the light of each 8-bit code, and the encoded value from which a phone shows it */
 static void p3_tables(void) {
     for (int i = 0; i <= 512; i++) {
         double v = i / 256., q = i / 512. * 1.25, l = q * q;
         p3_linear[i] = (float)(v <= .04045 ? v / 12.92 : pow((v + .055) / 1.055, 2.4));
         p3_coded[i] = (float)(l <= .0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - .055);
+    }
+    /* A colour is kept in half precision, then in 16 bits, and the screen shows the upper 8 of those. So a dark code comes up to
+       half a step later than in plain rounding, and a bright one up to half a step sooner. */
+    p3_step[0] = -2; p3_step[256] = 2;
+    for (int i = 0; i < 256; i++) {
+        double v = i / 255.;
+        p3_light[i] = (float)(v <= .04045 ? v / 12.92 : pow((v + .055) / 1.055, 2.4));
+        if (!i) continue;
+        int e; frexp(v = (256 * i - .501) / 65535, &e);
+        double unit = ldexp(1, e - 11);      /* between neighbouring half-precision values, just below this one */
+        p3_step[i] = (float)((ceil(v / unit) - .5) * unit);
     }
 }
 static inline double p3_at(const float *t, double x) {
@@ -627,8 +824,25 @@ static inline double p3_at(const float *t, double x) {
 }
 static inline double p3_decode(double v) { return copysign(p3_at(p3_linear, fabs(v) * 256), v); }
 static inline double p3_encode(double l) { return l <= 0 ? 0 : p3_at(p3_coded, sqrt(l) * (512 / 1.25)); }
-static __attribute__((noinline)) void p3_clip_chroma(double *r, double *g, double *b) {
-    double x = p3_decode(dmin(1.13, *r)), y = p3_decode(dmin(1.13, *g)), z = p3_decode(dmin(1.13, *b));
+
+/* Black vibrancy takes light away in the display colour space, before
+   the display clamps its channels. On a bright pane even full coverage
+   can leave a little colour in a highlight. */
+static uint32_t glass_black_ink(uint32_t pixel, const double beyond[3], double alpha) {
+    double rgb[3], p3[3];
+    pthread_once(&p3_once, p3_tables);
+    for (int i = 0; i < 3; i++)
+        rgb[2 - i] = p3_decode((pixel >> (8 * i) & 255) / 255. + (beyond ? beyond[i] : 0));
+    glass_linear_p3(p3, rgb[0], rgb[1], rgb[2]);
+    for (int i = 0; i < 3; i++) p3[i] = p3_decode(clamp01(p3_encode(p3[i]) - alpha));
+    glass_linear_srgb(rgb, p3[0], p3[1], p3[2]);
+    uint32_t result = 0xff000000u;
+    for (int i = 0; i < 3; i++) result |= (uint32_t)lround(255 * clamp01(p3_encode(rgb[2 - i]))) << (8 * i);
+    return result;
+}
+
+static __attribute__((noinline)) void p3_clip_chroma(double *r, double *g, double *b, double limit) {
+    double x = p3_decode(dmin(limit, *r)), y = p3_decode(dmin(limit, *g)), z = p3_decode(dmin(limit, *b));
     double p[3], rgb[3];
     glass_linear_p3(p, x, y, z);
     if (dmin(p[0], dmin(p[1], p[2])) >= 0 && dmax(p[0], dmax(p[1], p[2])) <= 1) return;      /* the screen shows it */
@@ -637,76 +851,164 @@ static __attribute__((noinline)) void p3_clip_chroma(double *r, double *g, doubl
 }
 static inline __attribute__((always_inline)) void p3_clip(double *r, double *g, double *b) {
     if (*r == *g && *g == *b) { *r = *g = *b = clamp01(*r); return; }        /* a grey is cut off at white and black in both */
-    p3_clip_chroma(r, g, b);
+    p3_clip_chroma(r, g, b, 1.13);
+}
+
+/* Show a colour as the 8-bit Display P3 screen does. Leave extended colours as they are.
+   One step of a strong P3 channel can be several levels of a weak sRGB one, so the step is spread over a quarter of itself.
+   Inside it is a mix of the colours on either side as they are shown, that is after what is below black is cut off. Channels
+   that step together do so in the mix too, which keeps a grey grey. */
+static void glass_tint_surface(double tone[3], double amount) {
+    for (int c = 0; c < 3; c++) if (!(tone[c] >= 0 && tone[c] <= 1)) return;
+    double p[3], part[3], shown[3] = { 0 };
+    int code[3];
+    glass_linear_p3(p, p3_decode(tone[0]), p3_decode(tone[1]), p3_decode(tone[2]));
+    for (int c = 0; c < 3; c++) {
+        double v = clamp01(p3_encode(p[c]));
+        code[c] = (int)(v * (65535. / 256) + .5);      /* the nearest step */
+        part[c] = clamp01((v - p3_step[code[c]]) * (4 * 255) + .5);
+    }
+    for (double from = 0, to; from < 1; from = to) {
+        double rgb[3];
+        to = 1;
+        for (int c = 0; c < 3; c++) if (part[c] > from) to = dmin(to, part[c]);
+        for (int c = 0; c < 3; c++) p[c] = p3_light[part[c] > from ? code[c] : code[c] - 1];
+        glass_linear_srgb(rgb, p[0], p[1], p[2]);
+        for (int c = 0; c < 3; c++) shown[c] += (to - from) * dmin(1, p3_encode(rgb[c]));
+    }
+    for (int c = 0; c < 3; c++) tone[c] += amount * (shown[c] - tone[c]);
+}
+
+/* The display rounds the finished colour of tinted glass, with the light on
+   its edge already in it. The backlight there moves so slowly that the
+   rounding can be followed. The light on the edge of a small control is not known
+   to a step, so there the rounding fades in over that edge (`depth_pt` from it).
+   What is beyond sRGB stays there. */
+static void glass_tint_finish(double g[4], const struct glass_shape *s, double depth_pt) {
+    if (!s->tint || g[3] <= 0) return;
+    double tone[3], seen[3];
+    for (int c = 0; c < 3; c++) tone[c] = seen[c] = clamp01(g[2 - c] / g[3]);
+    glass_tint_surface(tone, s->tinted * (s->large + (1 - s->large) * clamp01(depth_pt * (1. / 9))));
+    for (int c = 0; c < 3; c++) g[2 - c] += (tone[c] - seen[c]) * g[3];
 }
 
 /* The light on the edge of clear glass is made of what is behind it too: a brighter and more colourful version of that, cut off
    at the same brightness, shines through by `glow`, and `shine` of another is added to it. So a colour that is as bright as
    it gets has no glow. Both are exact to a level over the greys and the six pure colours of a phone's panes. */
-static const double ClearMost = 1.0852;
-static void glass_shine(double *c0, double *c1, double *c2, double v0, double v1, double v2, double l, double glow, double shine) {
+static void glass_shine(double *c0, double *c1, double *c2, double v0, double v1, double v2, double l, double glow, double shine, double covered) {
     double lit = .3864 + (1.3328 - 1.5372) * l, more = .9552 + (1.2613 - 1.672) * l, *c[3] = { c0, c1, c2 }, v[3] = { v0, v1, v2 };
-    for (int i = 0; i < 3; i++) *c[i] += glow * (dmin(ClearMost, lit + 1.5372 * v[i]) - *c[i]) + shine * (more + 1.672 * v[i]);
+    /* Both reflections use the unlit channel. The narrow reflection
+       fades as it runs out of room, more steeply than the soft glow.
+       Only the covered part of the body uses that room. Together the
+       reflections can exceed the white of the glass itself. */
+    for (int i = 0; i < 3; i++) {
+        double light = dmin(more + 1.672 * v[i], 3.6 * (ClearMost - covered * *c[i]));
+        *c[i] += glow * (dmin(ClearMost, lit + 1.5372 * v[i]) - *c[i]) + shine * light;
+    }
 }
 /* How much of each there is `depth` points inside an edge that faces up or down by `facing` (1: level, 0: upright): the glow
    fades within a few points and to the sides, the other is a line of one point that reaches further around the corners. */
 static inline double glass_glow(double depth, double facing) { return .5737 * fading(depth * (1 / 1.9) + 7.2 * (1 - facing)); }
+static inline double glass_line_end(double depth, double sc) { return clamp01(4 * (1 - depth) * sc); }
+/* A broad reflection wraps around the ends of a control. A second,
+   much narrower one lights the horizontal edge. */
+static inline double glass_specular(double facing) {
+    return .3755 * fading(29.8 * (1 - facing)) + .6245 * facing * facing * (3 - 2 * facing);
+}
 static inline double glass_line(double depth, double facing, double sc) {
     double u = dmax(0, 1 - depth * (1 / 1.88));
-    return .381 * u * u * clamp01(1.15 * sc - depth * sc) * (.3755 * fading(29.8 * (1 - facing)) + .6245 * facing * facing * (3 - 2 * facing));
+    /* The inner edge of the fine line has a much shorter transition
+       than the glow. It is gone a point inside, including at fractional
+       pixel positions. */
+    double edge = clamp01((1.15 - depth) * sc) * glass_line_end(depth, sc);
+    return .381 * u * u * edge * glass_specular(facing);
 }
 
+static inline double glass_luma(const double g[3]) { return .2126 * g[2] + .7152 * g[1] + .0722 * g[0]; }
 /* Glass bends the backdrop's luma along a curve and scales its colour
    differences. The curves are fitted to a phone's glass over flat and
    photographic backdrops: large panes and small lenses differ, and dark glass
    loses chroma as the backdrop gets brighter. On large panes they are within half
    a level of a phone's over black, white and the six pure colours. */
-static const double GlassTone[2][3][6] = {        /* up to 66 points, at 89, and from 139 on; by powers of the luma */
+static const double GlassTone[2][3][6] = {        /* small, medium and large panes, by powers of the luma */
     { { .5255, .4755, .0275 }, { .5255, .5232, -.0171 }, { .5333, .5307, .0695, -.1134 } },
     { { .1255, .997, -.411 }, { .1255, .9728, -.5121, -.0176 }, { .1255, .7713, .3422, -1.7704, 1.4836, -.4777 } } };
 static const double GlassVivid[2][2][4] = { { { .958 }, { .987, -.0473, .1583 } }, { { 1.302, -.4215 }, { 1.2515, -.4225, -.2836 } } };
+/* On a striped backdrop the diffuse filter has four-pixel cells at 128 pt
+   and six at 150 pt (3x). The light tone curve follows the same transition.
+   Dark glass reaches its full contrast earlier. */
+static double glass_diffusion(double size) { return clamp01((size - 100) / 50); }
 static void glass_tones(struct glass_shape *s, double size, int dark) {
-    /* (dark panes are there by about 107 points, and light ones hardly change up to 100) */
-    double mid = clamp01((size - 66) / 23), most = clamp01((size - 89) / (dark ? 18 : 50)), all = clamp01((size - 66) / 38);
-    if (!dark) { most *= most * (3 - 2 * most); all = .3 * mid + .7 * most; }
+    /* The first row is a 66-point lens. A dark one is already on its way to
+       the darker, broader material by then: the same line goes on down to
+       64 points, and smaller controls stay as they are there. */
+    double over = dark ? dmax(size, 64) - 66 : dmax(0, size - 66);
+    double mid = dmin(1, over / 23), most = dark ? clamp01((size - 89) / 18) : glass_diffusion(size);
+    double all = dmin(1, over / 38);
+    /* Colour strength rises in the same two stages as the outer lens. */
+    if (!dark) { most *= most * (3 - 2 * most); all = .43 * mid + .57 * most; }
     for (int i = 0; i < 6; i++) {
         const double *small = GlassTone[dark][0], *between = GlassTone[dark][1], *large = GlassTone[dark][2];
         s->tone[i] = small[i] + (between[i] - small[i]) * mid + (large[i] - between[i]) * most;
     }
     for (int i = 0; i < 4; i++) s->vivid[i] = GlassVivid[dark][0][i] + (GlassVivid[dark][1][i] - GlassVivid[dark][0][i]) * all;
 }
+static inline void glass_press(double g[4], int dark, float *past) {
+    double white = dark ? .18 : .35;
+    if (past) for (int c = 0; c < 3; c++) {
+        /* Pressing lays white over the whole colour. A negative channel
+           carried in g uses up some of the white before becoming visible.
+           Do not subtract that same part again from later ink. */
+        double left = past[c] * (1 - white);
+        if (left < 0 && g[c] < 0) left = dmin(0, left + dmin(white, -(float)g[c] * (1 - white)));
+        past[c] = (float)left;
+    }
+    glass_over(g, 1, 1, 1, white);
+}
 static inline __attribute__((always_inline)) void glass_tone(double g[4], int dark, int clear, const struct glass_shape *s,
-    int reduce, double shade, double more, double amount, double mix, double min_alpha, double glow, double shine, int whole, float *past) {
+    int reduce, double shade, double more, double amount, double mix, double min_alpha, double glow, double shine, double edge_coverage, float *past) {
+    int whole = edge_coverage > 0;
     double alpha = g[3], v0 = g[0], v1 = g[1], v2 = g[2];
     if (alpha > 0 && alpha < 1) { double inv = 1 / alpha; v0 *= inv; v1 *= inv; v2 *= inv; }
-    double l = .2126 * v2 + .7152 * v1 + .0722 * v0, behind = l, out, chroma;
+    double l = .2126 * v2 + .7152 * v1 + .0722 * v0, out, chroma, lit = 0;
     if (clear) {
         out = .1253 + .956 * l;
         chroma = 1.0667;
     } else {
         const double *t = s->tone, *c = s->vivid;
-        double base = !dark && s->tinted > 0 ? shade + s->tinted * (1 - shade) : shade;
-        out = (t[0] + l * (t[1] + l * (t[2] + l * (t[3] + l * (t[4] + l * t[5]))))) * base;
+        out = (t[0] + l * (t[1] + l * (t[2] + l * (t[3] + l * (t[4] + l * t[5]))))) * shade;
         chroma = c[0] + l * (c[1] + l * (c[2] + l * c[3]));
         if (!dark) { out = l + (out - l) * (1 - .36 * s->panel) * (1 + .45 * more); chroma -= .5 * more; }
+        /* The darker ring near the raised edge attenuates colour
+           differences as well as luma. On small dark controls the
+           colour is much less affected. */
+        chroma *= 1 + (shade - 1) * (dark ? s->large : .8);
     }
     double c0 = out + chroma * (v0 - l), c1 = out + chroma * (v1 - l), c2 = out + chroma * (v2 - l), more0 = 0, more1 = 0, more2 = 0;
+    if (s->tint) lit = glass_lit(clear ? ClearMost : dark ? DarkMost : RegularWhite, c0, c1, c2);      /* before the light on its edge */
     if (clear) {
         c0 = dmin(ClearMost, c0); c1 = dmin(ClearMost, c1); c2 = dmin(ClearMost, c2);
-        if (glow > 0) glass_shine(&c0, &c1, &c2, v0, v1, v2, l, glow, shine);
+        if (glow > 0) glass_shine(&c0, &c1, &c2, v0, v1, v2, l, glow, shine, edge_coverage);
         if (!whole) {
             c0 = dmin(ClearMost, c0); c1 = dmin(ClearMost, c1); c2 = dmin(ClearMost, c2);
-            if (dmax(c0, dmax(c1, c2)) > 1.002) p3_clip(&c2, &c1, &c0);
+            if (dmax(c0, dmax(c1, c2)) > 1.002) {
+                double blue = c0, green = c1, red = c2;
+                p3_clip(&c2, &c1, &c0);
+                /* Black ink on light glass subtracts before this clip.
+                   On dark clear glass white ink adds to the visible colour. */
+                if (!dark) { more0 = blue - c0; more1 = green - c1; more2 = red - c2; }
+            }
         }
     } else if (dmax(c0, dmax(c1, c2)) > 1.002) {
-        double most = dark ? 1.1247 : 1.0333;                                  /* regular glass's own limits */
+        double most = dark ? DarkMost : RegularWhite;                                  /* regular glass's own limits */
         c0 = dmin(most, c0); c1 = dmin(most, c1); c2 = dmin(most, c2);
         more0 = c0; more1 = c1; more2 = c2;
         if (!whole) p3_clip(&c2, &c1, &c0);
         more0 -= c0; more1 -= c1; more2 -= c2;
     }
     if (past) {                                               /* the part beyond sRGB, for what is drawn on the glass */
-        double kept = s->tint && s->tinted > 0 ? 0 : dmin(1, amount);            /* (a tint's colours are cut off) */
+        /* A tint leaves the uncovered fraction of the backdrop for later ink. */
+        double kept = dmin(1, amount) * (1 - s->tinted);
         past[0] = (float)((more0 + c0 - clamp01(c0)) * kept); past[1] = (float)((more1 + c1 - clamp01(c1)) * kept); past[2] = (float)((more2 + c2 - clamp01(c2)) * kept);
     }
     /* What is below 0 stays there: the light on the edge is added to it, and only the result is cut off. */
@@ -723,10 +1025,32 @@ static inline __attribute__((always_inline)) void glass_tone(double g[4], int da
     g[0] = v0 * alpha; g[1] = v1 * alpha; g[2] = v2 * alpha; g[3] = alpha;
     if (s->tint) {
         double tone[3];
-        glass_tint(tone, s, behind, dark, clear, shade, glow);
+        glass_tint(tone, s, lit);
         glass_over(g, tone[0], tone[1], tone[2], s->tinted);
+        /* A tint can reveal what the display clipped, up to the room the tint
+           opens in the channel. Only the remainder is for later ink. A whole
+           edge already has the full colour in g. */
+        if (s->tinted < 1 && (!whole || past)) {
+            double uncovered = alpha * (1 - s->tinted);
+            const double raw[] = { c0, c1, c2 }, clipped[] = { more0, more1, more2 }, body[] = { v0, v1, v2 };
+            for (int c = 0; c < 3; c++) {
+                double beyond = clipped[c] + raw[c] - clamp01(raw[c]);
+                if (beyond == 0 || (clear && raw[c] <= 1)) continue;
+                double left = beyond * amount * uncovered;
+                double room = s->tinted * (clamp01(body[c]) - tone[2 - c]);
+                double shown = left > 0 ? dmin(left, dmax(0, room)) : dmax(left, dmin(0, room));
+                if (!whole) {
+                    /* Some or all of a negative channel is already in g,
+                       depending on the accessibility wash. Keep any part
+                       still below zero for the bevel. */
+                    double carried = dmin(0, body[c]) * uncovered;
+                    g[c] += shown < 0 ? dmin(0, shown - carried) : shown;
+                }
+                if (past) past[c] = (float)(left - shown);
+            }
+        }
     }
-    if (s->pressed) glass_over(g, 1, 1, 1, dark ? .18 : .35);
+    if (s->pressed) glass_press(g, dark, past);
 }
 
 /* What surrounds the glass, for the light on its edge: averages over cells of
@@ -739,12 +1063,18 @@ static struct glass_around glass_around_grid(const uint32_t *px, int stride, int
     if (a.w < 1 || a.h < 1 || !(a.at = malloc(sizeof *a.at * (size_t)a.w * a.h))) return a;
     for (int j = 0; j < a.h; j++)
         for (int i = 0; i < a.w; i++) {
-            int sum[3] = { 0 };
+            /* At integral scale the taps lie between four pixels. A
+               nearest tap consistently chooses the lower right one
+               and reflects a narrow stripe differently at either end. */
+            double sum[3] = { 0 };
             for (int k = 0; k < 16; k++) {
-                uint32_t p = px[(size_t)MIN(sh - 1, MAX(0, (int)floor((a.y0 + j + ((k >> 2) + .5) * .25) * a.cell + oy))) * stride + MIN(sw - 1, MAX(0, (int)floor((a.x0 + i + ((k & 3) + .5) * .25) * a.cell + ox)))];
-                for (int c = 0; c < 3; c++) sum[c] += p >> 8 * c & 255;
+                double x = (a.x0 + i + ((k & 3) + .5) * .25) * a.cell + ox - .5;
+                double y = (a.y0 + j + ((k >> 2) + .5) * .25) * a.cell + oy - .5;
+                double sample[4];
+                glass_sample_stride(sample, px, sw, sh, stride, x, y);
+                for (int c = 0; c < 3; c++) sum[c] += sample[c];
             }
-            for (int c = 0; c < 3; c++) a.at[(size_t)j * a.w + i][c] = (float)(sum[c] / 4080.);
+            for (int c = 0; c < 3; c++) a.at[(size_t)j * a.w + i][c] = (float)(sum[c] / 16);
         }
     return a;
 }
@@ -756,22 +1086,66 @@ static void glass_around_at(double g[3], const struct glass_around *a, double x,
     for (int c = 0; c < 3; c++) g[c] = (p[0][c] * (1 - x) + p[r][c] * x) * (1 - y) + (p[d][c] * (1 - x) + p[d + r][c] * x) * y;
 }
 
-static void glass_cut(double g[4], int clear) {
+static void glass_cut(double g[4], int clear, int dark, double depth, double vertical, double tint) {
     if (dmax(g[0], dmax(g[1], g[2])) <= 1.002 * g[3]) return;
     double inv = 1 / g[3], c0 = g[0] * inv, c1 = g[1] * inv, c2 = g[2] * inv;
-    if (clear) { c0 = dmin(ClearMost, c0); c1 = dmin(ClearMost, c1); c2 = dmin(ClearMost, c2); }
-    p3_clip(&c2, &c1, &c0);
+    /* Only the narrow specular highlight adds headroom to the
+       untinted light body. Too much green for the screen to display
+       would otherwise bleed into red, especially on a cyan edge. */
+    double glint = clamp01(1 - depth) * vertical * vertical;
+    /* Resolve clear highlights in Display P3 before limiting them to
+       white. Clipping an intense green in sRGB also loses visible red. */
+    double limit = clear ? ClearMost + (2 - ClearMost) * (1 - tint) : dark ? 1.1247 :
+        RegularWhite + (1.13 - RegularWhite) * (tint + (1 - tint) * glint * glint * glint);
+    c0 = dmin(limit, c0); c1 = dmin(limit, c1); c2 = dmin(limit, c2);
+    if (clear) p3_clip_chroma(&c2, &c1, &c0, limit);
+    else p3_clip(&c2, &c1, &c0);
     g[0] = c0 * g[3]; g[1] = c1 * g[3]; g[2] = c2 * g[3];
 }
 /* The highlight adds to sRGB values beyond 0 and 1, so that a pure colour's missing channels stay as low as they are. */
-static void glass_rim(double g[4], const double from[3], double part, double side, double line, int dark) {
+static void glass_rim(double g[4], const double from[3], double part, double side, double line,
+                      int dark, double broad, double sides, double rim) {
     double inv = 1 / g[3], under = (.0722 * g[0] + .7152 * g[1] + .2126 * g[2]) * inv, around = .0722 * from[0] + .7152 * from[1] + .2126 * from[2];
+    /* A wide pane reflects less light as its surroundings or the
+       glass itself become bright. On dark glass this loss grows with
+       the incoming light. The upright band (sides) and this diffuse
+       reflection develop together. More of the material's own colour
+       shows towards the inside of the rim. */
+    double depth = .5 - rim;
+    double lift = dark ? .22 - .48 * under + around * (.8 * (1 - under) - .175 * around) - .02 * depth
+                       : .14 * (.77 - under) + .02 * (.5 - around);
+    /* A broad pane reflects more diffuse light, reducing colour
+       contrast. Keep the neutral side reflection independent of hue. */
     for (int c = 0; c < 3; c++) {
         double own = g[c] * inv, shine;
-        if (dark) shine = part * dmax(0, .262 + .834 * from[c] - .429 * around - .293 * own - .342 * under) + line;
-        else shine = part * dmax(0, .493 + .889 * from[c] - .589 * around - .275 * own - .224 * under);
-        if (dark) shine += side * (.035 + .286 * from[c] - .09 * around - .375 * own + .1 * under);
-        else shine += side * (.4 + .513 * from[c] - .278 * around - .434 * own - .192 * under);
+        if (dark) {
+            /* On compact glass a saturated channel has room for the
+               thin white line alone. A broad lens scatters more light
+               across the whole rim. */
+            double reflection = .262 + .834 * from[c] - .429 * around - .293 * own - .342 * under;
+            if (sides > 0) {
+                /* The source's colour fades with its brilliance. Across
+                   the rim the reflected colour yields to the material. */
+                double source = 1 - .125 * under - around / 3 - .1 * depth;
+                double body = .2 * under - .25 - .05 * around + .6 * depth;
+                double diffuse = lift + source * (from[c] - around) + body * (own - under);
+                reflection += sides * (diffuse - reflection);
+            }
+            reflection = dmax(0, reflection);
+            double room = dmax(0, 1.1247 - own);
+            reflection -= (1 - broad) * dmax(0, reflection - room);
+            shine = part * reflection + line;
+        }
+        else {
+            double reflection = .493 + .889 * from[c] - .589 * around - .275 * own - .224 * under;
+            reflection += broad * (.09 * (around - from[c]) + .03 * (under - own) + .04 * (around - under) - .02 * under);
+            double diffuse = lift + .05 * (around - from[c] + own - under)
+                             + depth * (.08 - .17 * dmax(0, reflection) + .2 * (own - under));
+            shine = part * dmax(0, reflection + sides * diffuse);
+        }
+        if (dark) shine += side * (.035 + .286 * from[c] - .09 * around - .355 * own + .08 * under);
+        else shine += side * (.4 + .513 * from[c] - .278 * around - .434 * own - .192 * under +
+                              broad * (.05 * (around - from[c]) + .08 * (under - own)));
         g[c] += shine * g[3];
     }
 }
@@ -790,9 +1164,11 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
                               const struct glass_shape *s, const struct glass_style *style, const double around[3], double behind, double aside, double covered, double sc, int held, int whole) {
     /* Fade the control bevel into the flatter profile of large panes. */
     double edge = style->contrast ? .32 : style->extra_edge ? (dark ? .22 : .10) * (1 - s->large) : 0;
-    if (edge && !s->pressed) glass_over(g, 0, 0, 0, edge * clamp01(1 - (depth - 1.1) / 3));
+    double dim = edge && !s->pressed ? edge * clamp01(1 - (depth - 1.1) / 3) : 0;
+    if (dim) glass_over(g, 0, 0, 0, dim);
     double facing = vertical * vertical, tint = s->tinted, plain = 1 - tint;
-    double rim = clamp01(1 - depth / (clear ? 1.18 : dark ? 1. : 1.085)), glow = clamp01(1 - depth / (clear ? 8 : 9)), light, gain = 0, own = 0;
+    double scatter[3] = { 0 };
+    double rim = clamp01(1 - depth / (clear ? 1.18 : dark ? 1. : 1.085)), glow = clamp01(1 - depth / (clear ? 8 : 9)), light, own = 0;
     double most = covered < 1 || whole ? 4 : g[3];       /* the edge's own pixels are mixed before the light is cut off at white */
     if (clear) {
         double luma = .2126 * g[2] + .7152 * g[1] + .0722 * g[0];
@@ -802,28 +1178,147 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
         own = plain * .47 * rim * facing;              /* the thin highlight takes up some of the colour below */
     }
     else {
-        double turned = vertical < 1 && s->sides > 0 && (dark || rim > 0) ? plain * (vertical == 0 ? 1 : pow(1 - vertical, dark ? .255 : .92)) * s->sides : 0;
-        double up = vertical < 1 ? plain * fading(8.4 * (1 - vertical)) : plain;
-        if (dark && turned > 0) for (int c = 0; c < 3; c++) g[c] -= g[c] * turned * .0143 * clamp01((10.3 - depth) * .25);
+        double turned = vertical < 1 && s->sides > 0 && ((dark && s->wall > 0) || rim > 0) ? plain * (vertical == 0 ? 1 : pow(1 - vertical, dark ? .255 : .92)) * s->sides : 0;
+        double halo = vertical < 1 ? fading(8.4 * (1 - vertical)) : 1;
+        double up = plain * halo;
+        /* A broad pane's glow falls off towards either end of the long
+           edge. The rounded cap is already shaded by its normal. */
+        double run = s->hx > 0 ? dmin(aside, s->hx / (s->hx + s->radius)) : 0;
+        double falloff = 1 - (dark ? .67 : .47) * s->centred * run * run;
+        /* Only broad panels have a dark band behind the upright rim.
+           Compact controls keep their body colour there. Fade the band
+           to zero by the end of the bevel, even on a straight wall. */
+        if (dark && turned > 0 && s->wall > 0) {
+            double band = turned * .04 * s->wall * s->wall * clamp01((9 - depth) / 3);
+            for (int c = 0; c < 3; c++) g[c] -= g[c] * band;
+        }
         light = up * (dark ? .0595 - .027 * s->large : .0574) * glow * glow * glow;
         if (dark) own = up * .0324 * s->large * s->large * glow * glow * glow;
-        if (rim > 0 && plain > 0 && g[3] > 0) {
-            double vpow = vertical == 1 ? 1 : vertical == 0 ? 0 : pow(vertical, 2 - (dark ? 1.43 : 1.15) * s->large);
-            double part = plain * plain * rim * vpow;
-            part *= covered * (1 + s->large * (dark ? .22 - .739 * dmin(1, aside) : .115 - .38 * dmin(1, aside)));
-            glass_rim(g, around, part, turned * (dark ? clamp01(1 - depth * depth) : rim) * covered, dark ? part / rim * clamp01((1.19 - depth) * sc) * (.0417 + .0416 * s->large * behind * behind) : 0, dark);
-            if (!whole) glass_cut(g, 0);
+        /* The narrow rim reflects its surroundings. Just inside it the softer glow
+           follows the glass's own colour, with the same falloff as on clear glass.
+           A channel near white has little room to brighten. Dark glass also scatters
+           some neutral light over black. Work in premultiplied channels and let the
+           rim's neutral highlight give way to this glow across its width. */
+        double neutral = 0;
+        if (plain > 0) {
+            double open = 1 - rim, part = open * open * open;
+            double luma = glass_luma(g);
+            double veil = dark ? s->tone[0] * (g[3] - luma) : 0;
+            /* On dark neutral material the white edge remains visible. Blend in
+               coloured scatter as the channel spread overtakes the neutral veil.
+               Both quantities are premultiplied, including on antialiased edges. */
+            if (veil > 0) {
+                double spread = dmax(g[0], dmax(g[1], g[2])) - dmin(g[0], dmin(g[1], g[2]));
+                double u = dmin(spread / veil, 1);
+                double chroma = u * u * (3 - 2 * u);
+                part *= chroma;
+                neutral = (1 - chroma) * (1 - s->large);
+            }
+            double diffuse = plain * part * glass_glow(dmax(0, depth), vertical) * falloff;
+            /* The stronger colour on a dark pane replaces part of the
+               neutral reflection. Keep at least three quarters of the
+               veil, and never subtract more than the added luma. */
+            double boost = (dark ? .055 : .012) * s->large;
+            /* The glow is more saturated than the body. Let the weak
+               channel recede and leave the brighter one some headroom.
+               A large dark pane already has this colour in its veil. */
+            double range = dmax(g[0], dmax(g[1], g[2])) - dmin(g[0], dmin(g[1], g[2]));
+            double chroma = g[3] > 0 ? clamp01(2 * range / g[3]) : 0;
+            chroma *= chroma * (3 - 2 * chroma);
+            double vivid = dark ? (1 - s->large) * chroma : s->large + (1 - s->large) * chroma;
+            double colour = .18 + boost + (dark ? 0 : (.018 - .03 * s->large) * vivid);
+            double white = RegularWhite + (dark ? .045 * s->large : 0) + .025 * vivid;
+            if (dark) veil -= dmin(.24 * s->large * veil, boost * luma);
+            for (int c = 0; c < 3; c++) {
+                double reflected = colour * g[c] + veil + .06 * vivid * (g[c] - luma);
+                scatter[c] = diffuse * dmax(0, dmin(white * g[3] - g[c], reflected));
+            }
+            light *= 1 - part;
+            own *= 1 - part;
+        }
+        /* The white reflection outlasts the coloured rim on a dark
+           neutral control. Elsewhere it ends at the same point as the
+           fine line on clear glass. */
+        double end = glass_line_end(depth, sc);
+        double line = dark ? clamp01((1.19 - depth) * sc) * (end + neutral * (1 - end)) : 0;
+        if ((rim > 0 || line > 0) && plain > 0 && g[3] > 0) {
+            /* The reflection wraps farther around the corner as the
+               upright band forms. */
+            double slope = dark ? 1.8 - 1.18 * s->sides + .3 * neutral : 2.15 - 1.23 * s->sides;
+            /* The extra reflection forms on the inward-facing part
+               of a compact edge. A pixel centred on the outline
+               still receives the ordinary broad reflection. */
+            double inside = dmax(0, 2 * covered - 1);
+            double vpow = vertical;
+            if (vertical > 0 && vertical < 1) {
+                vpow = pow(vertical, slope);
+                /* In dark mode a little of the broad glint persists
+                   until the upright reflection has formed. In light
+                   mode a compact control carries a narrower peak too.
+                   Both terms meet at full strength on a level edge. */
+                if (dark && s->sides < 1) {
+                    double broad = (.15 + .2 * s->centred) * (1 - s->sides) * inside;
+                    vpow += broad * (glass_specular(vertical) - vpow);
+                } else if (!dark && s->large < 1) {
+                    double peak = vertical * halo;
+                    vpow += .5 * (1 - s->large) * (glass_specular(vertical) - vpow);
+                    vpow += .2 * rim * (1 - s->large) * inside * (peak - vpow);
+                }
+            }
+            double part = plain * plain * vpow;
+            /* The surroundings matter most on a large pane. The pixel
+               itself will be mixed by coverage again after lighting. */
+            double scene = glass_luma(around);
+            double centre = dark ? .22 - .14 * scene : .115 - .12 * (1 - scene);
+            /* On dark neutral controls a pixel centred outside catches
+               half the reflection. The rest builds up as the pixel
+               moves inside. Apply actual coverage after lighting. */
+            double lit = 1;
+            if (covered < 1) {
+                double root = sqrt(covered);
+                lit = dark ? root + neutral * (.5 * (1 + inside * inside) - root)
+                           : covered + s->large * (root - covered);
+            }
+            part *= lit * (1 + s->large * (centre - (dark ? .739 : .38) * dmin(1, aside)));
+            double side = turned * covered * rim * (dark ? 1.1 + .4 * rim : 1);
+            // On broad panes the white component recedes where the
+            // surrounding reflection is strongest, towards the centre.
+            double wash = s->large * (1 - dmin(1, aside * aside));
+            line *= part * (.0417 + .0416 * s->large * behind * behind) * (1 - .16 * wash);
+            glass_rim(g, around, part * rim, side, line, dark, s->large, s->sides, rim);
+            if (!whole) glass_cut(g, 0, dark, depth, vertical, tint);
         }
     }
     if (tint > 0) {
-        double thin = clamp01(1 - depth / 1.1) * covered * (dark ? sqrt(covered) : covered), inner = clamp01(1 - depth / 5.5);
-        inner *= inner;
-        if (clear) {                                 /* whiter on pale tints */
-            double luma = .2126 * g[2] + .7152 * g[1] + .0722 * g[0];
-            light += tint * (.38 * thin + dmin(.22, dmax(0, luma - .28)) * thin * thin + .085 * inner) * facing; gain = tint * (.27 * thin + .2 * inner) * facing; }
+        if (clear) {
+            /* The tint has its own glow and narrow line. Light the tint before
+               mixing with the already lit backdrop. A translucent backdrop
+               changes the mixture's alpha, while the tint's own colour is opaque. */
+            double coat[4], *body = g;
+            if (tint < 1 && !held) {
+                double tone[3];
+                glass_tint(tone, s, behind);
+                coat[0] = tone[2]; coat[1] = tone[1]; coat[2] = tone[0]; coat[3] = 1;
+                if (s->pressed) glass_press(coat, dark, NULL);
+                if (dim) glass_over(coat, 0, 0, 0, dim);
+                body = coat;
+            }
+            double luma = .2126 * body[2] + .7152 * body[1] + .0722 * body[0];
+            double in = dmax(0, depth), inner = tint * glass_glow(in, vertical);
+            double line = tint * glass_line(in, vertical, sc) * covered * (dark ? sqrt(covered) : covered);
+            double lit = .25 * body[3] - .22 * luma;
+            double pale = dmin(.22 * body[3], dmax(0, luma - .30 * body[3]));
+            double white = .82 * body[3] + 4 * pale * dmax(0, 1 - in);
+            for (int c = 0; c < 3; c++) {
+                double soft = dmin(ClearMost * body[3] - body[c], lit + .5372 * body[c]);
+                g[c] += inner * soft + line * (white + .95 * body[c]);
+            }
+        }
         else {                                       /* its own light and what surrounds it, in the tint's colours, the same in both modes */
             double bright = (.0722 * g[0] + .7152 * g[1] + .2126 * g[2]) / g[3];
-            double soft = glow * glow * glow * (vertical < 1 ? fading(8.4 * (1 - vertical)) : 1) * (1 - .6 * bright);
+            /* The glow of clear glass, which ends where the light does. It lifts every channel alike and makes the colour a little
+               stronger, so a channel the tint has little of gains less under a bright colour than under a dark one. */
+            double soft = dmax(0, glass_glow(dmax(0, depth), vertical) - glass_glow(9, vertical));
             double line = clamp01(1 - depth / 1.128) * covered;
             if (line > 0) {
                 double turn = vertical == 1 || vertical == 0 ? vertical : pow(vertical, 2 - 1.5 * s->large);
@@ -831,21 +1326,17 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
                 line *= 1 - .9 * bright;
                 line *= 1 - .52 * s->large * dmin(1, aside);
             }
-            double wall = dark ? 0 : .219 * s->wall * (1 - facing) * thin;
+            double wall = dark ? 0 : .219 * s->wall * (1 - facing) * clamp01(1 - depth / 1.1) * covered * covered;
             for (int c = 0; c < 3; c++) {
                 double t = s->tint[2 - c], own_c = g[c] / g[3], room = clamp01((1.02 - own_c) / .17);
-                g[c] += tint * room * (soft * (.02 + .132 * t) + line * (.113 + .57 * t + .13 * t * around[c]) + wall * own_c) * g[3];
+                g[c] += tint * room * (soft * (.141 + .32 * (own_c - bright)) + line * (.113 + .57 * t + .13 * t * around[c]) + wall * own_c) * g[3];
             }
         }
     }
-    for (int c = 0; c < 3; c++) {
-        double full = tint > 0 ? 1 - clamp01((1.02 - g[c] / g[3]) / .17) : 0;        /* a channel that is nearly full takes less of a tint's light */
-        double brighter = own + gain * (1 - full);
-        g[c] = dmax(0, dmin(most, g[c] + brighter * g[c] + light * (clear ? 1 - tint * full : 1) * g[3]));
-    }
+    for (int c = 0; c < 3; c++) g[c] = dmax(0, dmin(most, g[c] + own * g[c] + light * g[3] + scatter[c]));
 }
 
-static void glass_shapes(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags);
+static void glass_shapes(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags, const struct glass_nest *given);
 /* Copies the gradients that `from` knows (see wide_gradient) to a surface it was drawn into by m, for glass_wide_grid. */
 static void wide_copy(cairo_surface_t *from, cairo_surface_t *to, const cairo_matrix_t *m) {
     const struct wide_list *l = cairo_surface_get_user_data(from, &wide_key);
@@ -921,11 +1412,44 @@ static inline __attribute__((always_inline)) void glass_outside(double to[4], co
     glass_sample(to, blur, bW, bH, x * sampling - .5, y * sampling - .5);
     glass_widen(to, wide, x - .5, y - .5);
 }
-/* Mixes it in: its colour and a little of its brightness, more over light in light mode and over dark in dark mode. */
-static inline __attribute__((always_inline)) void glass_beside(double g[4], const double under[3], const double beside[4], const struct glass_shape *s, int dark) {
-    double away = .2126 * beside[2] + .7152 * beside[1] + .0722 * beside[0], luma = .2126 * under[2] + .7152 * under[1] + .0722 * under[0];
-    double bright = s->beside * (dark ? .118 - .149 * luma : .1 * luma * luma) * (away - luma), colour = s->beside * (dark ? .178 - .203 * luma : .42 * luma);
-    for (int c = 0; c < 3; c++) g[c] += bright + colour * (beside[c] - away - under[c] + luma);
+/* On compact lenses the upright part of the rim picks up colour
+   beyond the edge, before the material's tone curve. Compare the
+   reflected image with only the visible part of the incoming colour.
+   The wide backdrop can still carry a channel below black. */
+static inline void glass_side(double g[4], const double from[3], const struct glass_shape *s,
+                              double depth, double facing, double coverage, int dark) {
+    double rim = clamp01(1 - depth / (dark ? 1 : 1.085));
+    double part = .5 * rim * (1 - facing * facing) * (1 - s->centred) * (1 - s->tinted) * coverage;
+    for (int c = 0; c < 3; c++) g[c] += part * (from[c] - clamp01(g[c]));
+}
+/* The diffuse backdrop sets the strength of the outer lens. Mix its colour
+   with the colour already there after inner refraction. Otherwise the two
+   lenses add their changes independently and oversaturate crossing edges. */
+static inline __attribute__((always_inline)) void glass_beside(double g[4], double diffuse, const double beside[4], const struct glass_shape *s, int dark) {
+    double away = glass_luma(beside), bent = glass_luma(g);
+    /* The inner ray has already darkened or brightened this sample.
+       Account for that light before adding the outer reflection. The
+       chroma response on a light pane follows the square of its diffuse
+       light. Dark panes lose the least colour in shadows, with a weaker
+       reflection in highlights. These are empirical gains measured over
+       a range of backdrops. A uniform field is unchanged. */
+    double outer = away - diffuse, inner = bent - diffuse;
+    double bright, colour;
+    if (dark) {
+        double offset = diffuse - .66;
+        bright = .1 * (1 - diffuse) + .025 * outer - .16 * inner;
+        colour = .045 + .48 * offset * offset - .028 * outer;
+    } else {
+        /* The outer ray modulates the diffuse field. A fully
+           absorbing backdrop reflects no additional light through it.
+           Fade the highlight response over the darkest fifth. */
+        double light = clamp01(5 * diffuse);
+        bright = light * light * (3 - 2 * light) * (.023 + diffuse * (.163 * diffuse - .074));
+        colour = .059 + diffuse * (.053 + .43 * diffuse) + .336 * inner;
+    }
+    bright = s->beside * outer * bright;
+    colour = (s->beside - s->dispersion) * colour;
+    for (int c = 0; c < 3; c++) g[c] += bright + colour * (beside[c] - away - g[c] + bent);
 }
 static inline __attribute__((always_inline)) void glass_put(uint32_t *to, const double g[4], double opacity) {
     double all[4], bg[4];
@@ -978,7 +1502,7 @@ static int glass_turned(int n, const double *shapes, const double *tints, const 
     cairo_matrix_init(&device, sc, 0, 0, sc, -x0, -y0);
     cairo_set_matrix(c, &device);
     thread_cr = c;
-    glass_shapes(n, shapes, tints, pressed, spacing, flags);
+    glass_shapes(n, shapes, tints, pressed, spacing, flags, NULL);
     thread_cr = saved;
     free(glass_past.at); glass_past.at = NULL;             /* it is in the copy's pixels, not the target's */
     cairo_surface_flush(flat);
@@ -1019,10 +1543,44 @@ static int glass_turned(int n, const double *shapes, const double *tints, const 
     if (before) cairo_surface_destroy(before);
     return 1;
 }
+
+/* All four channels fit in 32 bits each throughout the filter:
+   even 65535 times the weight sum (4096) plus rounding does. */
+static inline glass_ints glass_cell_at(const uint16_t *p) {
+    uint16_t v __attribute__((vector_size(8)));
+    memcpy(&v, p, sizeof v);
+    return __builtin_convertvector(v, glass_ints);
+}
+static void glass_cell_row(uint32_t *out, const uint16_t *cell, int w, int h, int j) {
+    const uint16_t *r0 = cell + 4 * (size_t)w * (MAX(j - 2, 0) % 5);
+    const uint16_t *r1 = cell + 4 * (size_t)w * (MAX(j - 1, 0) % 5);
+    const uint16_t *r2 = cell + 4 * (size_t)w * (j % 5);
+    const uint16_t *r3 = cell + 4 * (size_t)w * (MIN(j + 1, h - 1) % 5);
+    const uint16_t *r4 = cell + 4 * (size_t)w * (MIN(j + 2, h - 1) % 5);
+    uint32_t *orow = out + (size_t)j * w;
+    for (int i = 0; i < w; i++) {
+        int m = 4 * i;
+        int a = m - 8, b = m - 4, d = m + 4, e = m + 8;
+        if (i < 2 || i >= w - 2) {
+            a = MAX(a, 0); b = MAX(b, 0);
+            d = MIN(d, 4 * (w - 1)); e = MIN(e, 4 * (w - 1));
+        }
+        glass_ints v = 440 * glass_cell_at(r2 + m)
+            + 355 * (glass_cell_at(r2 + b) + glass_cell_at(r2 + d) + glass_cell_at(r1 + m) + glass_cell_at(r3 + m))
+            + 308 * (glass_cell_at(r1 + b) + glass_cell_at(r1 + d) + glass_cell_at(r3 + b) + glass_cell_at(r3 + d))
+            + 225 * (glass_cell_at(r2 + a) + glass_cell_at(r2 + e) + glass_cell_at(r0 + m) + glass_cell_at(r4 + m))
+            + 13 * (glass_cell_at(r1 + a) + glass_cell_at(r1 + e) + glass_cell_at(r3 + a) + glass_cell_at(r3 + e)
+                  + glass_cell_at(r0 + b) + glass_cell_at(r0 + d) + glass_cell_at(r4 + b) + glass_cell_at(r4 + d));
+        glass_bytes p = __builtin_convertvector((v + (1 << 18)) >> 19, glass_bytes);
+        orow[i] = (uint32_t)p[3] << 24 | p[2] << 16 | p[1] << 8 | p[0];
+    }
+}
 /* The backdrop of a large pane as the phone blurs it: averaged into cells of `size` pixels, then every cell mixed with those up
    to two away by a round filter. It is enlarged linearly where it is shown. (x0, y0) may lie outside the picture. */
 static uint32_t *glass_cells(const uint32_t *px, int stride, int x0, int y0, int x1, int y1, int size, int w, int h) {
-    uint16_t *cell = malloc(sizeof *cell * 4 * (size_t)w * h);
+    /* Emit each row as soon as its last neighbour is available. Only
+       the five input rows under the filter need the extra precision. */
+    uint16_t *cell = malloc(sizeof *cell * 4 * (size_t)w * MIN(h, 5));
     uint32_t *out = malloc(sizeof *out * (size_t)w * h), *sum = malloc(sizeof *sum * 4 * (size_t)w);
     if (!cell || !out || !sum) { free(cell); free(out); free(sum); return NULL; }
     int left = MAX(x0, 0);
@@ -1053,7 +1611,7 @@ static uint32_t *glass_cells(const uint32_t *px, int stride, int x0, int y0, int
                 to[0] += even & 0xffff; to[1] += odd & 0xffff; to[2] += even >> 16; to[3] += odd >> 16;
             }
         }
-        uint16_t *crow = cell + 4 * (size_t)j * w;
+        uint16_t *crow = cell + 4 * (size_t)(j % 5) * w;
         int full_row = size <= 64 && (end - top) == size;
         int i = 0;
         if (full_row) {
@@ -1070,35 +1628,172 @@ static uint32_t *glass_cells(const uint32_t *px, int stride, int x0, int y0, int
             int n = (MIN(x0 + (i + 1) * size, x1) - MAX(x0 + i * size, 0)) * (end - top);
             for (int c = 0; c < 4; c++) crow[4 * i + c] = (uint16_t)(n > 0 ? (sum[4 * i + c] * 128u + (unsigned)n / 2) / (unsigned)n : 0);
         }
+        if (j >= 2) glass_cell_row(out, cell, w, h, j - 2);
     }
+    for (int j = MAX(h - 2, 0); j < h; j++) glass_cell_row(out, cell, w, h, j);
     free(sum);
-    for (int j = 0; j < h; j++) {
-        const uint16_t *r0 = cell + 4 * (size_t)w * MIN(MAX(j - 2, 0), h - 1);
-        const uint16_t *r1 = cell + 4 * (size_t)w * MIN(MAX(j - 1, 0), h - 1);
-        const uint16_t *r2 = cell + 4 * (size_t)w * j;
-        const uint16_t *r3 = cell + 4 * (size_t)w * MIN(j + 1, h - 1);
-        const uint16_t *r4 = cell + 4 * (size_t)w * MIN(j + 2, h - 1);
-        uint32_t *orow = out + (size_t)j * w;
-        for (int i = 0; i < w; i++) {
-            int m = 4 * i;
-            int a = m - 8, b = m - 4, d = m + 4, e = m + 8;
-            if (i < 2 || i >= w - 2) {
-                a = MAX(a, 0); b = MAX(b, 0);
-                d = MIN(d, 4 * (w - 1)); e = MIN(e, 4 * (w - 1));
-            }
-            uint32_t p = 0;
-            for (int c = 3; c >= 0; c--) {
-                uint32_t v = 440u * r2[m + c] + 355u * (r2[b + c] + r2[d + c] + r1[m + c] + r3[m + c])
-                    + 308u * (r1[b + c] + r1[d + c] + r3[b + c] + r3[d + c])
-                    + 225u * (r2[a + c] + r2[e + c] + r0[m + c] + r4[m + c])
-                    + 13u * (r1[a + c] + r1[e + c] + r3[a + c] + r3[e + c] + r0[b + c] + r0[d + c] + r4[b + c] + r4[d + c]);
-                p = p << 8 | (v + (1u << 18)) >> 19;
-            }
-            orow[i] = p;
-        }
-    }
     free(cell);
     return out;
+}
+
+/* A control in the corner of a circle's frame may lie outside
+   its rounded outline. */
+static int glass_inside_pane(const struct glass_pane *p, double x, double y, double inset) {
+    double a = dmin(x - p->box[0], p->box[2] - x), b = dmin(y - p->box[1], p->box[3] - y);
+    if (a <= inset || b <= inset) return 0;
+    double r = p->radius;
+    if (a >= r || b >= r) return 1;
+    return (r - a) * (r - a) + (r - b) * (r - b) < (r - inset) * (r - inset);
+}
+
+/* The part of rounded box `a` that lies inside rounded box `b`. Each row's overlap is exact, and the rows span
+   only the common height, so the result follows any motion smoothly and is exactly 1 inside. */
+static double glass_overlap(const double a[4], double ar, const double b[4], double br) {
+    enum { ROWS = 32 };
+    double area[2] = { 0 };
+    for (int common = 0; common < 2; common++) {
+        double top = common ? dmax(a[1], b[1]) : a[1], end = common ? dmin(a[3], b[3]) : a[3];
+        if (!(end > top)) return 0;
+        for (int i = 0; i < ROWS; i++) {
+            double y = top + (end - top) * (i + .5) / ROWS, u = ar - dmin(y - a[1], a[3] - y), v = br - dmin(y - b[1], b[3] - y);
+            double in = u > 0 ? ar - sqrt(dmax(0, ar * ar - u * u)) : 0, left = a[0] + in, right = a[2] - in;
+            if (common) {
+                in = v > 0 ? br - sqrt(dmax(0, br * br - v * v)) : 0;
+                left = dmax(left, b[0] + in); right = dmin(right, b[2] - in);
+            }
+            area[common] += dmax(0, right - left) * (end - top);
+        }
+    }
+    return area[0] > 0 ? area[1] / area[0] : 0;
+}
+/* How much of box `a` a region covers. */
+static double glass_covered(const cairo_region_t *px, const double a[4]) {
+    double area = 0;
+    for (int i = px ? cairo_region_num_rectangles(px) - 1 : -1; i >= 0; i--) {
+        cairo_rectangle_int_t r;
+        cairo_region_get_rectangle(px, i, &r);
+        area += dmax(0, dmin(a[2], r.x + r.width) - dmax(a[0], r.x)) * dmax(0, dmin(a[3], r.y + r.height) - dmax(a[1], r.y));
+    }
+    return area / ((a[2] - a[0]) * (a[3] - a[1]));
+}
+/* How nested a control is in pane `on`: entirely when it lies inside, and not at all once half of it is outside, when its
+   middle reaches the edge. In between, and while the pane fades, it changes in proportion. The same goes for opaque fills
+   on the pane: they count from half of the control on. A repaint of the same pane is no nested glass, so the two sizes
+   must differ, by two points for the full effect. */
+static double glass_nested_in(int on, const double a[4], double radius, double sc) {
+    const struct glass_pane *p = &glass_ground.pane[on - 1];
+    const double *b = p->box;
+    double room = dmax(0, (b[2] - b[0]) - (a[2] - a[0])) + dmax(0, (b[3] - b[1]) - (a[3] - a[1]));
+    if (!(p->shown > 0 && room > 0 && a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1])) return 0;
+    double part = 2 * glass_overlap(a, radius, b, p->radius) - 1;
+    if (!(part > 0)) return 0;
+    cairo_region_t *hidden = glass_hidden(on, a[0], a[1], a[2], a[3]);
+    if (p->lost) {
+        if (!hidden) hidden = cairo_region_copy(p->lost);
+        else cairo_region_union(hidden, p->lost);
+    }
+    double visible = 2 * (1 - glass_covered(hidden, a));
+    cairo_region_destroy(hidden);
+    return part * p->shown * clamp01(visible) * dmin(1, room / (2 * sc));
+}
+/* The panes under every member of the group, from the front one on. Compare the full bounds in device coordinates, even on
+   a partial redraw. Stay in the range of Cairo's integer regions. */
+static struct glass_nest glass_backing(const double *shapes, int n) {
+    struct glass_nest nest = { 0 };
+    if (glass_ground.on != cr || !glass_ground.n || cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return nest;
+    double left = 1, ux = 1, uy = 0;
+    cairo_user_to_device_distance(cr, &ux, &uy);
+    double sc = hypot(ux, uy);
+    for (int on = glass_ground.n; on > 0 && left > 0 && nest.n < GlassNests; on--) {
+        double part = 1;
+        int any = 0;
+        for (int i = 0; i < n && part > 0; i++) {
+            const double *q = shapes + (size_t)i * 5;
+            if (!(q[2] > 0 && q[3] > 0)) continue;
+            double a[4];
+            device_box(q[0], q[1], q[2], q[3], a);
+            if (!(a[0] > -INT32_MAX / 2 && a[1] > -INT32_MAX / 2 && a[2] < INT32_MAX / 2 && a[3] < INT32_MAX / 2)) return (struct glass_nest){ 0 };
+            part = dmin(part, glass_nested_in(on, a, dmin(dmax(0, q[4]) * sc, .5 * dmin(a[2] - a[0], a[3] - a[1])), sc));
+            any = 1;
+        }
+        if (!any) return nest;
+        if (!(part > 0)) continue;
+        nest.at[nest.n].on = on; nest.at[nest.n++].share = left * part;
+        nest.all += left * part;
+        left *= 1 - part;
+    }
+    for (int i = 0; i < nest.n; i++) nest.at[i].share /= nest.all;
+    nest.all = round(256 * nest.all) / 256;                 /* a smaller step cannot be seen */
+    return nest;
+}
+
+/* A lens looks through a composited Display P3 layer. Quantize its
+   straight colour before diffusion. The blur and the local image
+   share the same linear-light samples and retain the original alpha. */
+static void glass_layer_light(double p[3], const double color[4]) {
+    double inv = 1 / color[3];
+    glass_linear_p3(p, p3_decode(color[2] * inv), p3_decode(color[1] * inv), p3_decode(color[0] * inv));
+    for (int c = 0; c < 3; c++) {
+        double encoded = clamp01(p3_encode(p[c]));
+        p[c] = p3_decode((int)(encoded * 255 + .5) * (1. / 255));
+    }
+}
+
+/* The diffuse part of nested glass comes from its enclosing panes. Exclude
+   neighbouring controls and the pane's bright rim, and average in linear
+   light with the coverage as weight. Preserve the local backdrop alpha. */
+static void glass_scatter(uint32_t *blur, int w, int h, double x0, double y0, int step, int radius, const struct glass_nest *nest, int clear) {
+    size_t total = (size_t)w * h;
+    float (*light)[3] = calloc(total, 2 * sizeof *light);
+    if (!light) return;
+    float (*weight)[3] = light + total;
+    const struct pane_history *history = pane_history_current();
+    pthread_once(&p3_once, p3_tables);
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        double x = x0 + (i + .5) * step, y = y0 + (j + .5) * step;
+        double part = 0;
+        for (int m = 0; m < nest->n; m++) {
+            int on = nest->at[m].on;
+            if (!glass_inside_pane(&history->pane[on - 1], x, y, 2 * step)) continue;
+            double seen = nest->at[m].share;
+            for (int k = on; k < history->n && seen > 0; k++)
+                if (glass_inside_pane(&history->pane[k], x, y, -step)) seen *= 1 - history->pane[k].shown;
+            part += seen;
+        }
+        if (!(part > 0)) continue;
+        size_t p = (size_t)j * w + i;
+        double color[4]; glass_unpack(color, blur[p]);
+        if (color[3] <= 0) continue;
+        weight[p][0] = (float)(color[3] * part);
+        double p3[3];
+        glass_layer_light(p3, color);
+        for (int c = 0; c < 3; c++) light[p][c] = (float)(color[3] * part * p3[c]);
+    }
+    if (!soften(light, w, h, radius) || !soften(weight, w, h, radius)) {
+        free(light);
+        return;
+    }
+    for (size_t p = 0; p < total; p++) {
+        /* Past the panes' edge there is less and less of that light. */
+        double most = dmin(1, weight[p][0] * 20), far = .75 * most;
+        if (!(most > .002)) continue;
+        double color[4]; glass_unpack(color, blur[p]);
+        if (color[3] <= 0) continue;
+        double p3[3], rgb[3];
+        glass_layer_light(p3, color);
+        for (int c = 0; c < 3; c++) p3[c] = (1 - far) * p3[c] + far * light[p][c] / weight[p][0];
+        glass_linear_srgb(rgb, p3[0], p3[1], p3[2]);
+        for (int c = 0; c < 3; c++) color[c] = color[3] * clamp01(p3_encode(rgb[2 - c]));
+        /* A clear layer lets a little of the backing pane's scattered
+           light back through. It grows with the illuminance, and must
+           not change the local coverage. */
+        if (clear) {
+            double l = glass_luma(color), light_back = .008 * most * l * l / color[3];
+            for (int c = 0; c < 3; c++) color[c] = dmin(color[3], color[c] + light_back);
+        }
+        blur[p] = glass_pack(color);
+    }
+    free(light);
 }
 
 /* At full resolution a narrow regular pane shows two different spreads of a step, even
@@ -1183,6 +1878,7 @@ struct glass_rows {
     float *past;
     struct glass_wide wide;
     struct glass_around around;
+    struct glass_shadow_base backing;
     struct glass_style gs;
     int stride, pitch, w, h, W, above, offset, cx0, cy0, rx0, ry0, sw, sh, bW;
     int bH, ds, dark, clear, shadow, lens, single, reduce, half, odd, first_x, end_x, layer;
@@ -1233,6 +1929,8 @@ static void *glass_rows(void *job) {
         double beside[4] = { 0 }, last[7] = { -1 };             /* for glass's outer lens */
         int pair = -2;
         int flat_ready = 0;
+        int edge_x = -9;
+        double edge_depth = 0, edge_color[4];
         if (blur) {
             if (ds == 1) { if (src_y >= 0 && src_y < bH) brow0 = blur + (size_t)src_y * bW; }
             else if (2 * src_y + 1 >= ds && 2 * src_y + 1 < (2 * bH - 1) * ds) {
@@ -1245,18 +1943,22 @@ static void *glass_rows(void *job) {
             if (half) {
                 const struct glass_shape *s = &shapes_px[near ? near[start + x] : 0];
                 if (-dr[x] < from) { if (x < 0 || x >= w) continue; }
-                else if (((odd + x) & 1) && done_x == x - 1 && s == shaded && -dr[x + 1] >= from && (!near || near[start + x + 1] == near[start + x])) {
+                else if (((odd + x) & 1) && done_x == x - 1 && s == shaded && -dr[x + 1] >= from && (!near || near[start + x + 1] == near[start + x])
+                         && !glass_crosses_slope_change(&line, (cx0 - rx0 + x + .5) * sampling - .5, sampling)) {
                     mean_x = x; mean_kept = past && !((x | y) & 3) ? past + 3 * ((size_t)(y >> 2) * ((w + 3) >> 2) + (x >> 2)) : NULL;
                     continue;
                 }
             }
             int inside = x >= 0 && x < w;
-            double distance = dr[x], ramp = 1;
-            if (!lens && fabs(distance) < .71) {       /* the outline is smoothed over a pixel's width along its normal's larger part, as a GPU does it */
+            double distance = dr[x], ramp = 1, slope = 1;
+            /* The outline is smoothed over a pixel's width along its normal's larger part, as a GPU does it. Where shapes
+               join, their distance grows by less than a pixel from one to the next: by `slope`. */
+            if (!lens && (fabs(distance) < .71 || (!single && fabs(distance) < 9 * sc))) {
                 double nx = fabs(dr[x + 1] - dr[x - 1]), ny = fabs(down[x] - up[x]), len = sqrt(nx * nx + ny * ny);
-                if (len > 1e-9) ramp = (nx + ny) / len;
+                if (len > 1e-9 && fabs(distance) < .71) ramp = (nx + ny) / len;
+                if (!single && len < 1.99) slope = dmax(.05, .5 * len);
             }
-            if (distance >= .5 * ramp) {
+            if (distance >= .5 * ramp * slope) {
                 if (!shadow || (behind[x] >= max_soft && distance >= contact)) continue;
                 double ny = 0;
                 if (distance < contact) {
@@ -1268,20 +1970,20 @@ static void *glass_rows(void *job) {
                 if (!lens && s->bow && single && distance < contact) ny = glass_facing(s, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, ny);
                 double seen[4] = { 0 };
                 if (distance < lined) glass_seen_at(seen, blur, bW, bH, sampling, &wide, cx0 - rx0 + x, src_y, row[x]);
-                glass_shadow_px(&row[x], behind[x], distance, contact, sc, ny, single ? cx0 + x + .5 - s->cx : 0, lift, dark, clear, s, seen);
+                glass_shadow_px(&row[x], behind[x], distance, contact, sc, ny, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, single, slope, lift, dark, clear, s, seen, &j->backing, x, y, 0);
                 continue;
             }
             const struct glass_shape *s = &shapes_px[near ? near[start + x] : 0];
-            if (s != shaded) { shaded = s; flat_ready = 0; last[0] = -1; pair = -2; at_shade = INFINITY; }
+            if (s != shaded) { shaded = s; flat_ready = 0; edge_x = -9; last[0] = -1; pair = -2; at_shade = INFINITY; }
             if (s->dim > 0) {
                 float lower = shadow && offset ? behind[x] : (float)glass_distance(s, fabs(cx0 + x + .5 - s->cx) - s->hx, fabs(cy0 + y + .5 - drop * sc - s->cy) - s->hy);
                 if (lower != at_shade) {
                     double now = glass_shade(s, -lower * inv);
                     at_shade = lower;
-                    if (now != shade) { shade = now; flat_ready = 0; last[0] = -1; }
+                    if (now != shade) { shade = now; flat_ready = 0; edge_x = -9; last[0] = -1; }
                 }
             } else shade = 1;
-            double depth = -distance, depth_pt = depth * inv;
+            double depth = -distance, depth_pt = depth * inv / slope;
             int src_x = cx0 - rx0 + x;
             float *kept = mean_x == x - 1 && mean_kept ? mean_kept : inside && past && !((x | y) & 3) ? past + 3 * ((size_t)(y >> 2) * ((w + 3) >> 2) + (x >> 2)) : NULL;
             int far = s->outer > 0 && depth >= 3 * sc && depth < s->edge_lim;
@@ -1321,23 +2023,27 @@ static void *glass_rows(void *job) {
                     glass_widen(g, &wide, src_x, src_y);
                 }
                 glass_tone(g, dark, clear, s, reduce, shade, more, amount, mix, min_alpha, 0, 0, 0, past ? flat_past : NULL);
+                /* A wide tint can exceed premultiplied white on a translucent
+                   target. Apply the same limit as the outer lens before reuse. */
+                for (int c = 0; c < 3; c++) g[c] = dmin(g[3], g[c]);
+                glass_tint_finish(g, s, 9);      /* the edge is far */
                 if (kept) memcpy(kept, flat_past, sizeof flat_past);
                 if (even) { flat = brow0[tap]; memcpy(flat_g, g, sizeof g); flat_ready = 1; }
                 goto soft;
             }
             if (!split && s->outer > 0 && depth >= s->inner) {
                 /* Past the inner lens and the light, only the outer lens is left, and often all is as it was for the last pixel. */
-                double under[3];
                 if (ds == 1) glass_unpack(g, brow0[src_x]);
                 else if (ds == 2) glass_sample_ds2(g, blur, brow0, brow1, bW, bH, src_x, src_y, vh);
                 else glass_line_at(g, &line, (src_x + .5) * sampling - .5);
                 glass_widen(g, &wide, src_x, src_y);
                 if (!kept && last[0] == g[0] && last[1] == g[1] && last[2] == g[2] && last[3] == g[3] &&
                     last[4] == beside[0] && last[5] == beside[1] && last[6] == beside[2]) { memcpy(g, last_g, sizeof g); goto soft; }
-                memcpy(last, g, sizeof g); memcpy(last + 4, beside, 3 * sizeof *beside); memcpy(under, g, sizeof under);
-                glass_beside(g, under, beside, s, dark);
+                memcpy(last, g, sizeof g); memcpy(last + 4, beside, 3 * sizeof *beside);
+                glass_beside(g, glass_luma(g), beside, s, dark);
                 glass_tone(g, dark, clear, s, reduce, shade, more, amount, mix, min_alpha, 0, 0, 0, kept);
                 for (int c = 0; c < 3; c++) g[c] = dmin(g[3], g[c]);
+                glass_tint_finish(g, s, 9);      /* the edge is far */
                 memcpy(last_g, g, sizeof g);
             soft:
                 if (half) {
@@ -1350,7 +2056,7 @@ static void *glass_rows(void *job) {
                 if (inside) glass_put(&row[x], g, opacity);
                 continue;
             }
-            double coverage = clamp01(.5 - distance / ramp), nx = 0, ny = 0;
+            double coverage = clamp01(.5 - distance / (ramp * slope)), nx = 0, ny = 0;
             if (depth < s->edge_lim) {
                 nx = dr[x + 1] - dr[x - 1]; ny = down[x] - up[x];
                 if (nx == 0) { if (ny > 1e-9) ny = 1; else if (ny < -1e-9) ny = -1; }
@@ -1359,10 +2065,12 @@ static void *glass_rows(void *job) {
             }
             double glow = 0, shine = 0, facing = fabs(ny);
             if (!lens && depth_pt < 9 && s->bow && single) facing = glass_facing(s, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, ny);
+            uint32_t page = 0;
             if (coverage < 1 && shadow) {
+                page = row[x];
                 double seen[4];
                 glass_seen_at(seen, blur, bW, bH, sampling, &wide, src_x, src_y, row[x]);
-                glass_shadow_px(&row[x], behind[x], distance, contact, sc, facing, single ? cx0 + x + .5 - s->cx : 0, lift, dark, clear, s, seen);
+                glass_shadow_px(&row[x], behind[x], distance, contact, sc, facing, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, single, slope, lift, dark, clear, s, seen, &j->backing, x, y, coverage);
             }
             if (lens) {
                 double u = clamp01(1 - depth / s->band), shift = s->bend * u * u;
@@ -1378,13 +2086,16 @@ static void *glass_rows(void *job) {
                     if (shift) glass_inward(s, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, &tx, &ty, 1);
                     if (s->outer > 0 && !far) glass_inward(s, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, &mx, &my, 0);
                 }
+                /* A refracted clear pixel has no diffuse sample. Only read g
+                   for the outer lens after the straight-through lookup. */
+                double diffuse = 0;
                 if (!clear || !shift) {
                     if (ds == 1) glass_unpack(g, brow0[src_x]);
                     else if (ds == 2) glass_sample_ds2(g, blur, brow0, brow1, bW, bH, src_x, src_y, vh);
                     else glass_line_at(g, &line, (src_x + .5) * sampling - .5);
                     glass_widen(g, &wide, src_x, src_y);
+                    if (s->outer > 0) diffuse = glass_luma(g);
                 }
-                double under[3] = { g[0], g[1], g[2] };
                 if (shift || split) {
                     double sx = src_x - tx * shift, sy = src_y - ty * shift, *to = clear ? g : bent;
                     if (!shift) glass_unpack(to, focus[(size_t)src_y * bW + src_x]);
@@ -1394,44 +2105,122 @@ static void *glass_rows(void *job) {
                     if (!clear && bent[3] > 0) {
                         /* Keep the diffuse alpha. Compare colours premultiplied by that same alpha. */
                         double scale = g[3] == bent[3] ? 1 : g[3] / bent[3];
+                        /* A wide blur carries more of the darker image
+                           at low contrast. A bright crossing keeps the
+                           original attenuation. */
                         double up = dark ? .056 : .49, down = dark ? .51 - .05 * s->beside : .05;
+                        if (dark && s->wall > 0) {
+                            double contrast = fabs(glass_luma(bent) * scale - glass_luma(g));
+                            down += .10 * s->wall * s->wall * clamp01(1 - 2 * contrast);
+                        }
                         for (int c = 0; c < 3; c++) { double v = bent[c] * scale - g[c]; g[c] += v * (v > 0 ? up : down); }
                     }
                 }
                 if (s->outer > 0 && depth < s->edge_lim) {
                     if (!far) { glass_outside(beside, blur, bW, bH, sampling, &wide, s, depth, mx, my, cx0 + x + .5, cy0 + y + .5, rx0, ry0, sw, sh); pair = -2; }
-                    glass_beside(g, under, beside, s, dark);
+                    glass_beside(g, diffuse, beside, s, dark);
                 }
             }
-            if (clear && !lens && depth_pt < 9) {
-                double plain = 1 - s->tinted;
-                glow = plain * glass_glow(dmax(0, depth_pt), facing); shine = plain * glass_line(dmax(0, depth_pt), facing, sc);
-                if (depth < .5 * (fabs(nx) + fabs(ny))) shine *= .3 + .27 * coverage;      /* a pixel that the outline cuts has half of the line */
-            } else if (!dark && !clear && s->tinted > 0) glow = clamp01(1 - depth_pt / 9);
+            /* Along a level bevel, reuse exact matches only when there
+               is no position-dependent glow. Stay beyond the rim, and
+               always calculate the samples retained for later ink. */
+            if (!lens && (clear || !s->centred || s->tinted == 1) && facing == 1 && depth >= 1 && depth_pt >= 1.3 && depth < from) {
+                if (!kept && edge_x == x - 1 && edge_depth == depth && !memcmp(g, edge_color, sizeof g)) {
+                    edge_x = x;
+                    row[x] = row[x - 1];
+                    continue;
+                }
+                edge_x = x;
+                edge_depth = depth;
+                memcpy(edge_color, g, sizeof g);
+            }
+            if (clear && !lens && depth_pt < 9 && s->tinted < 1) {
+                /* glass_tone composites the tint over this light, applying its opacity once. */
+                glow = glass_glow(dmax(0, depth_pt), facing); shine = glass_line(dmax(0, depth_pt), facing, sc);
+                /* A wider lens spreads the line farther around the corner.
+                   Both lobes still vanish on an upright wall. */
+                shine *= 1 + s->wall * (1 - facing) * (.4 + .8 * (1 - facing));
+                if (coverage < 1) {
+                    /* A diagonal cut spans more of the narrow reflection.
+                       Approach the uncut line continuously at full coverage. */
+                    double turn = clamp01((ramp - 1) * (1 + M_SQRT2));
+                    double part = dmax(turn * coverage, clamp01(4 * coverage - 3));
+                    shine *= 1 - (.7 - .27 * coverage) * (1 - part);
+                }
+            }
             /* Colours beyond sRGB stay whole until the light is added and the edge mixed with what is behind. */
             int whole = !lens && depth_pt < 1.3 && g[3] == 1;
-            double behind = .2126 * g[2] + .7152 * g[1] + .0722 * g[0];
-            glass_tone(g, dark, clear, s, reduce, shade, more, amount, mix, min_alpha, glow, shine, whole, kept);
-            if (depth_pt < 9) {
-                double light[3] = { 0 };
-                if (around.at && depth_pt < 1.18) {
-                    double out = glass_light_reach(dmin(s->hx, s->hy) + s->radius) + depth;
-                    glass_around_at(light, &around, cx0 + x + .5 + nx * out, cy0 + y + .5 + ny * out);
+            double light[3] = { 0 };
+            if (around.at && depth_pt < 1.19) {
+                double out = glass_light_reach(dmin(s->hx, s->hy) + s->radius) + depth;
+                /* The reflected ray turns outward on a broad pane.
+                   Its projection lies between the normal and the
+                   direction sampled by the outer lens. */
+                double dx = nx, dy = ny;
+                if (s->centred > 0 && single && s->tinted < 1) {
+                    double turn = .8 * (1 - s->tinted);
+                    glass_inward(s, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, &dx, &dy, 0);
+                    dx = nx + turn * (dx - nx); dy = ny + turn * (dy - ny);
                 }
+                glass_around_at(light, &around, cx0 + x + .5 + dx * out, cy0 + y + .5 + dy * out);
+                if (whole) glass_side(g, light, s, depth_pt, facing, coverage, dark);
+            }
+            double behind = .2126 * g[2] + .7152 * g[1] + .0722 * g[0];
+            if (clear && s->tinted > 0 && s->tinted < 1) {        /* the bevel lights the tint on its own: how light the glass under it is */
+                double seen[4] = { g[0], g[1], g[2], 1 };
+                if (g[3] > 0 && g[3] < 1) for (int c = 0; c < 3; c++) seen[c] /= g[3];
+                behind = glass_clear_lit(seen);
+            }
+            glass_tone(g, dark, clear, s, reduce, shade, more, amount, mix, min_alpha, glow, shine, whole ? coverage : 0, kept);
+            if (depth_pt < 9) {
                 glass_bevel(g, depth_pt, facing, clear, dark, s, &gs, light, behind, fabs(cx0 + x + .5 - s->cx) / (s->hx + s->radius), coverage, sc, lens, whole);
             }
             else for (int c = 0; c < 3; c++) g[c] = dmin(g[3], g[c]);      /* no light is left, only the bevel's limit */
+            if (!whole) glass_tint_finish(g, s, depth_pt);      /* a whole edge keeps its precision until coverage is applied */
             if (depth >= from) goto soft;
             if (coverage < 1 || opacity < 1) {
                 double bg[4]; glass_unpack(bg, row[x]);
-                if (whole) { for (int i = 0; i < 4; i++) g[i] = bg[i] + (g[i] - bg[i]) * coverage; coverage = 1; glass_cut(g, clear); }
+                if (whole) {
+                    /* Restore the hidden part of a gradient on the
+                       uncovered side too. At a fractional edge it mixes
+                       with the light before the screen clips it. Match
+                       the gradient against the page before the stroke. */
+                    if (wide.at && coverage < 1) {
+                        double under[4];
+                        glass_unpack(under, shadow ? page : row[x]);
+                        glass_widen(under, &wide, src_x, src_y);
+                        for (int i = 0; i < 3; i++) bg[i] += (under[i] - clamp01(under[i])) * (1 - s->tinted);
+                    }
+                    for (int i = 0; i < 4; i++) g[i] = bg[i] + (g[i] - bg[i]) * coverage;
+                    coverage = 1;
+                    glass_cut(g, clear, dark, depth_pt, facing, s->tinted);
+                }
                 for (int i = 0; i < 4; i++) g[i] = bg[i] + (g[i] - bg[i]) * coverage * opacity;
-            } else if (whole) glass_cut(g, clear);
+                /* The rim can exceed white until it mixes with the backdrop. On a
+                   transparent target the stored premultiplied white is alpha. */
+                if (g[3] < 1) for (int c = 0; c < 3; c++) g[c] = dmin(g[c], g[3]);
+            } else if (whole) glass_cut(g, clear, dark, depth_pt, facing, s->tinted);
             row[x] = glass_pack(g);
         }
     }
     free(line.at);
     return NULL;
+}
+/* Shapes that join do so along an arc, as an iPhone's do: `gap` is how much closer than the reach k the distances to
+   them are. */
+static inline double glass_join(double gap, double k) {
+    double h = gap / k;
+    return .5 * k * (1 + h - sqrt(1 + h * (2 - h)));
+}
+/* How far a shape's join with those before it reaches. It begins when the space between two of them is their container's
+   spacing, and draws in as they approach: circles 2 and 14 points apart, spaced 22, join over 15.6 and 19.5 points. */
+static double glass_join_reach(const struct glass_shape *shapes, int i, double spacing) {
+    double least = spacing;
+    for (const struct glass_shape *s = shapes + i, *q = shapes; q < s; q++) {
+        double dx = dmax(0, fabs(s->cx - q->cx) - s->hx - q->hx), dy = dmax(0, fabs(s->cy - q->cy) - s->hy - q->hy);
+        least = dmin(least, dmax(0, sqrt(dx * dx + dy * dy) - s->radius - q->radius));
+    }
+    return i ? spacing - .318 * (spacing - least) : 0;
 }
 struct glass_sdf_job {
     const struct glass_shape *shapes_px;
@@ -1439,7 +2228,7 @@ struct glass_sdf_job {
     float *d;
     int *near;
     int count, w, h, W, H, above, offset, cx0, cy0, shadow, clear, lens, parallel;
-    double limit, shadow_lim, contact_lim, lim_k, k, inv_4k, max_soft;
+    double limit, shadow_lim, contact_lim, lim_k, k, max_soft;
     float seen_lim;
     atomic_int next;
     atomic_int gx0, gy0, gx1, gy1;
@@ -1454,13 +2243,26 @@ static void *glass_sdf_rows(void *arg) {
     const int above = j->above, offset = j->offset, cx0 = j->cx0, cy0 = j->cy0;
     const int shadow = j->shadow, clear = j->clear, lens = j->lens, parallel = j->parallel;
     const double limit = j->limit, shadow_lim = j->shadow_lim, contact_lim = j->contact_lim;
-    const double lim_k = j->lim_k, k = j->k, inv_4k = j->inv_4k, max_soft = j->max_soft;
+    const double lim_k = j->lim_k, k = j->k, max_soft = j->max_soft;
     const float seen_lim = j->seen_lim;
     double dy_s[32], *dy_h = NULL;
     double *dy_a = count <= 32 ? dy_s : (dy_h = malloc(sizeof *dy_h * (size_t)count));
     double dyb_s[32], *dyb_h = NULL;
     double *dy_beh = count <= 32 ? dyb_s : (dyb_h = malloc(sizeof *dyb_h * (size_t)count));
     if (count > 1 && (!dy_a || !dy_beh)) { free(dy_h); free(dyb_h); return NULL; }
+    /* In the middle of a wide pane dx is too far inside to ease the
+       corners. For a stack take the common span where dx <= dy for
+       every row as well, including the ones used by the shadow. There
+       the distances, their smooth minimum and the closest pane depend
+       only on y. Find the ends once from the same dx used below. */
+    int mid0 = 0, mid1 = dx_all ? W : 0;
+    for (int i = 0; i < count && mid0 < mid1; i++) {
+        const double *dx = dx_all + (size_t)i * W;
+        double cut = -.55 * shapes_px[i].radius;
+        if (count > 1) cut = dmin(cut, -shapes_px[i].hy);
+        while (mid0 < mid1 && dx[mid0] > cut) mid0++;
+        while (mid0 < mid1 && dx[mid1 - 1] > cut) mid1--;
+    }
     int lgx0 = w, lgy0 = h, lgx1 = -1, lgy1 = -1;
     for (int from_y; (from_y = atomic_fetch_add(&j->next, GLASS_ROWS)) < H;)
     for (int y = from_y; y < H && y < from_y + GLASS_ROWS; y++) {
@@ -1470,19 +2272,17 @@ static void *glass_sdf_rows(void *arg) {
         if (count == 1) {
             const struct glass_shape *s = shapes_px;
             double dy = fabs(cy - s->cy) - s->hy, far = dmin(limit, row_need) + s->radius, r = s->radius;
-            if (dy >= far) {
+            if (dy >= far || dy <= -.55 * r) {
                 for (int x = 0; x < W; x++) {
                     double dx = dx_all ? dx_all[x] : fabs((cx0 + x - 1.5) - s->cx) - s->hx;
                     dr[x] = (float)(dmax(dx, dy) - r);
                 }
-            } else if (dy <= -.55 * r) {
-                for (int x = 0; x < W; x++) {
-                    double dx = dx_all ? dx_all[x] : fabs((cx0 + x - 1.5) - s->cx) - s->hx;
-                    if (dx <= 0 || dx >= far) dr[x] = (float)(dmax(dx, dy) - r);
-                    else dr[x] = (float)glass_distance(s, dx, dy);
-                }
             } else {
                 for (int x = 0; x < W; x++) {
+                    if (x == mid0 && x < mid1) {
+                        for (; x < mid1; x++) dr[x] = (float)(dy - r);
+                        if (x == W) break;
+                    }
                     double dx = dx_all ? dx_all[x] : fabs((cx0 + x - 1.5) - s->cx) - s->hx;
                     dr[x] = (float)(dmax(dx, dy) >= far ? dmax(dx, dy) - r : glass_distance(s, dx, dy));
                 }
@@ -1496,8 +2296,14 @@ static void *glass_sdf_rows(void *arg) {
                 if (chk_beh && parallel) dy_beh[i] = fabs(cy_beh - shapes_px[i].cy) - shapes_px[i].hy;
             }
             int *nr = near + (size_t)y * W;
-            double beh_cut = max_soft + .25 * k * (count - 1);
+            double beh_cut = max_soft + .3 * k * (count - 1);
             for (int x = 0; x < W; x++) {
+                if (x == mid0 + 1 && x < mid1) {
+                    float v = dr[mid0];
+                    int shape = nr[mid0];
+                    for (; x < mid1; x++) { dr[x] = v; nr[x] = shape; }
+                    if (x == W) break;
+                }
                 double cx = cx0 + x - 1.5, u_lb = INFINITY, min_beh = INFINITY;
                 int start_i = 0;
                 for (int i = 0; i < count; i++) {
@@ -1505,9 +2311,9 @@ static void *glass_sdf_rows(void *arg) {
                     double dy = dy_a[i], larger = dmax(dx, dy), r = shapes_px[i].radius, lb = larger - r;
                     if (chk_beh && parallel) min_beh = dmin(min_beh, dmax(dx, dy_beh[i]) - r);
                     if (i > 0 && (dx > 0 && dy > 0 ? dx + dy : larger) - .98 * r < u_lb - k - 1e-6 * (1 + fabs(u_lb))) start_i = i;
-                    double gap = k - fabs(u_lb - lb);
+                    double join = shapes_px[i].join, gap = join - fabs(u_lb - lb);
                     u_lb = dmin(u_lb, lb);
-                    if (gap > 0) u_lb -= gap * gap * inv_4k;
+                    if (gap > 0) u_lb -= glass_join(gap, join);
                 }
                 if (u_lb >= row_need + 1e-6) {
                     int skip = 1;
@@ -1518,9 +2324,9 @@ static void *glass_sdf_rows(void *arg) {
                         for (int i = 0; i < count; i++) {
                             double dx = dx_all ? dx_all[(size_t)i * W + x] : fabs(cx - shapes_px[i].cx) - shapes_px[i].hx;
                             double lb = dmax(dx, dy_beh[i]) - shapes_px[i].radius;
-                            double gap = k - fabs(ub - lb);
+                            double join = shapes_px[i].join, gap = join - fabs(ub - lb);
                             ub = dmin(ub, lb);
-                            if (gap > 0) ub -= gap * gap * inv_4k;
+                            if (gap > 0) ub -= glass_join(gap, join);
                         }
                         if (ub < max_soft) skip = 0;
                     }
@@ -1535,19 +2341,21 @@ static void *glass_sdf_rows(void *arg) {
                     if (lb >= best && lb >= u + k) continue;
                     double v = larger >= lim_k + s->radius ? lb : glass_distance(s, dx, dy);
                     if (v < best) { best = v; closest = i; }
-                    double gap = k - fabs(u - v);
+                    double gap = s->join - fabs(u - v);
                     u = dmin(u, v);
-                    if (gap > 0) u -= gap * gap * inv_4k;
+                    if (gap > 0) u -= glass_join(gap, s->join);
                 }
                 dr[x] = (float)u; nr[x] = closest;
             }
         }
         if (y >= above && y < h + above) {
-            int py = y - above;
-            for (int x = 0; x < w; x++) if (dr[x + 2] < seen_lim) {
-                lgx0 = MIN(lgx0, x); lgx1 = MAX(lgx1, x);
-                lgy0 = MIN(lgy0, py); lgy1 = MAX(lgy1, py);
-            }
+            /* Only the two outermost visible samples can widen the footprint. */
+            int left = 0, right = w - 1;
+            while (left < w && !(dr[left + 2] < seen_lim)) left++;
+            if (left == w) continue;
+            while (right > left && !(dr[right + 2] < seen_lim)) right--;
+            lgx0 = MIN(lgx0, left); lgx1 = MAX(lgx1, right);
+            lgy0 = MIN(lgy0, y - above); lgy1 = MAX(lgy1, y - above);
         }
     }
     int cur;
@@ -1591,7 +2399,63 @@ static void glass_run(struct glass_rows *j) {
     glass_rows(j);
     while (n) pthread_join(more[--n], NULL);
 }
-static void glass_shapes(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags) {
+/* A control that is only partly on glass, or on glass that fades, is between two materials with a different grid and spread.
+   Draw both over the same page and mix them. (x, y, w, h): all that the clip lets them change, on the surface. */
+static int glass_between(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags,
+                         struct glass_nest nest, cairo_surface_t *tgt, int x, int y, int w, int h) {
+    /* One copy of the affected pixels, bounded to 64 MiB on very large
+       targets. The caller can draw the nearer state without a copy. */
+    if (w <= 0 || h <= 0 || w > 16 * 1024 * 1024 / h) return 0;
+    cairo_surface_flush(tgt);
+    int stride = cairo_image_surface_get_stride(tgt) / 4;
+    unsigned char *data = cairo_image_surface_get_data(tgt);
+    if (!data || stride <= 0) return 0;
+    size_t row = (size_t)w * sizeof(uint32_t);
+    uint32_t *page = malloc(row * h);
+    if (!page) return 0;
+    uint32_t *px = (uint32_t *)data + (size_t)y * stride + x;
+    for (int j = 0; j < h; j++) memcpy(page + (size_t)j * w, px + (size_t)j * stride, row);
+    struct seen *seen = glass_seen;
+    uint32_t part = (uint32_t)lround(256 * nest.all);
+    glass_seen = NULL;                                      /* the second one tells what is covered */
+    free(glass_past.at); glass_past.at = NULL;
+    glass_shapes(n, shapes, tints, pressed, spacing, flags, &(struct glass_nest){ 0 });
+    glass_seen = seen;
+    struct glass_past past = glass_past;
+    glass_past.at = NULL;
+    cairo_surface_flush(tgt);
+    /* Restore the backdrop while keeping the plain draw in its place. */
+    for (int j = 0; j < h; j++) {
+        uint32_t *saved = page + (size_t)j * w, *live = px + (size_t)j * stride;
+        for (int i = 0; i < w; i++) {
+            uint32_t original = saved[i];
+            saved[i] = live[i];
+            live[i] = original;
+        }
+    }
+    cairo_surface_mark_dirty_rectangle(tgt, x, y, w, h);
+    nest.all = 1;
+    glass_shapes(n, shapes, tints, pressed, spacing, flags, &nest);
+    cairo_surface_flush(tgt);
+    for (int j = 0; j < h; j++) {
+        const uint32_t *from = page + (size_t)j * w;
+        uint32_t *to = px + (size_t)j * stride;
+        for (int i = 0; i < w; i++) {
+            uint32_t a = from[i], b = to[i];
+            uint32_t even = (a & 0xff00ff) * (256 - part) + (b & 0xff00ff) * part + 0x800080;
+            uint32_t odd = (a >> 8 & 0xff00ff) * (256 - part) + (b >> 8 & 0xff00ff) * part + 0x800080;
+            to[i] = (even >> 8 & 0xff00ff) | (odd & 0xff00ff00);
+        }
+    }
+    cairo_surface_mark_dirty_rectangle(tgt, x, y, w, h);
+    if (past.at && glass_past.at) for (size_t i = 0; i < (size_t)past.w * past.h * 3; i++)
+        glass_past.at[i] += (float)((256 - part) / 256. * (past.at[i] - glass_past.at[i]));
+    free(past.at);
+    free(page);
+    return 1;
+}
+/* `given`: draw all or nothing of that nested look. NULL: find out what is behind. */
+static void glass_shapes(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags, const struct glass_nest *given) {
     cairo_matrix_t m; cairo_get_matrix(cr, &m);
     cairo_surface_t *tgt = cairo_get_group_target(cr);
     if ((fabs(m.xy) > 1e-6 || fabs(m.yx) > 1e-6 || m.xx < 0) && cairo_surface_get_type(tgt) == CAIRO_SURFACE_TYPE_IMAGE
@@ -1646,15 +2510,18 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         double size = fmin(q[2], q[3]);
         if (!clear) glass_tones(s, size, dark);
         s->large = clamp01((size - 66) / 45); s->big = clamp01((size - 60) / 45);
+        s->turn = clear ? 0 : .82 * clamp01((size - 66) / 12);         /* the phone: 0 at 62 points, .78 at 78, .82 at 90 and 151 */
         s->centred = clear ? 0 : clamp01((size - 66) / 23);     /* the phone: 0 at 56 points, 1 at 89 and 150 */
         s->panel = clamp01((size - 160) / 120);
         s->wall = .55 * clamp01((size - 100) / 50);
-        s->sides = clamp01((size - 66) / 23);
-        /* Regular glass casts a shadow 8 points below itself, faint and almost sharp under a control. From 66 points on it
-           grows wider and darker, until it is the one under a menu or an alert at 160. Clear glass casts none. */
-        double rise = clamp01((size - 66) / 94), reach = 8;
-        s->shade = clear ? 0 : .011 + (dark ? .169 : .109) * rise;
-        s->soft = (2 + 15 * rise) * sc;
+        s->sides = clamp01((size - 89) / 36);
+        /* A control's faint shadow falls 8 points below it, with a spread
+           of about 2.7 points. The spread and density grow together from
+           64 to 160 points. Clear glass casts no shadow. */
+        double rise = clamp01((size - 64) / 96), reach = 8;
+        rise += s->large * (clamp01((size - 66) / 94) - rise);
+        s->shade = clear ? 0 : .011 + (dark ? .169 : .109) * rise + .0008 * (1 - s->large);
+        s->soft = (2 + 15 * rise + .7 * (1 - s->large)) * sc;
         if (lens) { rise = clamp01((size - 66) / 85); s->shade = (.018 + .087 * pow(rise, .6)) * (dark ? 1.48 : 1); s->soft = .8 * (5 + 10 * rise) * sc; reach = 3 + 5 * rise; }
         s->inv_soft = s->soft > 0 ? 1 / (M_SQRT2 * s->soft) : 0; max_soft = fmax(max_soft, 2.7 * s->soft); drop = fmax(drop, reach);
         s->band = fmin(20, (clear ? .36 : .25) * size) * sc;
@@ -1662,7 +2529,16 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         if (lens) { s->band = .2 * size * sc; s->bend = .22 * lift * size * sc; }
         /* A large pane also bends in what lies outside it, faintly and from far wider: its colour, and in dark mode its
            brightness. The phone has this at 151 points and not up to 78; it is taken to come in with the blur. */
-        if (!clear && !lens && size > 66) { s->beside = .43 * clamp01((size - 66) / 23) + .57 * clamp01((size - 89) / 50); s->outer = fmin(52, .346 * size) * sc; s->gather = fmin(55, .362 * size) * sc; }
+        if (!clear && !lens && size > 66) {
+            /* The outer lens reaches full colour strength with the large
+               spread at 150 pt. Luma settles sooner, which matters where
+               a bright stripe crosses a dark one. */
+            double rise = clamp01((size - 89) / 50);
+            s->beside = .43 * s->centred + .57 * rise;
+            s->dispersion = .57 * (rise - clamp01((size - 89) / (150 - 89)));
+            s->outer = fmin(52, .346 * size) * sc;
+            s->gather = fmin(53, .35 * size) * sc;
+        }
         max_gather = fmax(max_gather, s->gather);
         s->inner = dmax(s->band, 9 * sc);
         s->edge_lim = dmax(dmax(s->inner, s->outer), .5);
@@ -1670,19 +2546,18 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         if (tints && tints[(size_t)4 * i + 3] > 0) {
             s->tint = tints + (size_t)4 * i;
             s->tinted = clamp01(s->tint[3]);
-            glass_deepen(s->deep, s->tint);
-            s->warm = glass_warm(s->tint);
+            glass_tint_partner(s, dark, clear);
         }
-        /* A light tint also sees the full shadow, before the untinted part scales it down. */
-        s->dim = clear || lens ? 0 : .0175 * (dark ? 1 - s->tinted : 1);
+        s->dim = clear || lens ? 0 : .0175;      /* a tint sees it too, by how light the glass is there */
         max_bent = fmax(max_bent, s->centred);
-        max_blur = fmax(max_blur, clamp01((size - 89) / 50));       /* panes up to 89 pt are almost sharp, 150 pt ones are not */
+        max_blur = fmax(max_blur, glass_diffusion(size));
         max_bend = fmax(max_bend, s->bend + .5 * shrink * fmax(w, h));
         bx0 = fmin(bx0, x); by0 = fmin(by0, y); bx1 = fmax(bx1, x + w); by1 = fmax(by1, y + h);
     }
     if (!count) { free(shapes_px); return; }
     /* Limit the blend radius before multiplying to avoid inf/inf. */
     double k = isfinite(spacing) ? fmin(fmax(0, spacing), extent / (2 * sc)) * (2 * sc) : 0;
+    for (int i = 0; k > 0 && i < count; i++) shapes_px[i].join = glass_join_reach(shapes_px, i, k);
     double pad = 2 * sc + (shadow && (!clear || lens) ? drop * sc + max_soft : 0) + k / 2, limit = pad + 2;
     double left, top, right, bottom;
     cairo_save(cr);
@@ -1705,6 +2580,15 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
        on either side, shadows one per row at the drop offset. For a very
        thin clip, skip the unused gap between these two sets of rows. */
     int w = cx1 - cx0, h = cy1 - cy0;
+    struct glass_nest nest = given ? *given : lens ? (struct glass_nest){ 0 } : glass_backing(shapes, n);
+    if (!given && nest.all > 0 && nest.all < 1) {
+        if (glass_between(n, shapes, tints, pressed, spacing, flags, nest, tgt, cx0, cy0, w, h)) {
+            free(shapes_px);
+            return;
+        }
+        if (nest.all < .5) nest = (struct glass_nest){ 0 };
+        else nest.all = 1;
+    }
     int offset = shadow ? (int)lround(drop * sc) : 0;
     int above = MAX(1, MIN(offset, h + 1));
     int W = w + 4, H = h + above + 1;                         /* two at each end: every second pixel may look one further */
@@ -1722,9 +2606,9 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
     /* Evaluate the SDF before blurring so shadow-only clips skip the blur
        and single-shape glass tightens the blur footprint. Cache 1D dx
        (capped at <= 2 MiB) and hoist dy per row. */
-    double contact = 1.4 * sc, contact_lim = dmax(.5, contact) + 2;
+    double contact = dmax(1.4 * sc, .5 * sc + .83), contact_lim = dmax(.5, contact) + 2;
     double shadow_lim = shadow && (!clear || lens) ? dmax(max_soft, contact_lim) : contact_lim;
-    double lim_k = count == 1 ? limit : limit + k, inv_4k = k > 0 ? 1 / (4 * k) : 0;
+    double lim_k = count == 1 ? limit : limit + k;
     double *dx_all = (size_t)count <= 262144u / (size_t)W ? malloc(sizeof *dx_all * (size_t)count * (size_t)W) : NULL;
     for (int i = 0; dx_all && i < count; i++) {
         const struct glass_shape *s = &shapes_px[i];
@@ -1732,16 +2616,16 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         for (int x = 0; x < W; x++) dxr[x] = fabs((cx0 + x - 1.5) - s->cx) - s->hx;
     }
 
-    /* A polynomial smooth minimum joins nearby shapes. The closest
+    /* A circular smooth minimum joins nearby shapes. The closest
        original shape supplies the tint and interaction state. */
-    double lined = shadow ? .55 * sc + .5 : 0;          /* the line outside shows the blurred backdrop too */
+    double lined = shadow ? .5 * sc + .83 : 0;          /* the line outside shows the blurred backdrop too */
     float seen_lim = (float)dmax(.71, lined);
     struct glass_sdf_job sjob = {
         .shapes_px = shapes_px, .dx_all = dx_all, .d = d, .near = near,
         .count = count, .w = w, .h = h, .W = W, .H = H, .above = above, .offset = offset,
         .cx0 = cx0, .cy0 = cy0, .shadow = shadow, .clear = clear, .lens = lens,
         .limit = limit, .shadow_lim = shadow_lim, .contact_lim = contact_lim,
-        .lim_k = lim_k, .k = k, .inv_4k = inv_4k, .max_soft = max_soft, .seen_lim = seen_lim,
+        .lim_k = lim_k, .k = k, .max_soft = max_soft, .seen_lim = seen_lim,
         .next = 0, .gx0 = w, .gy0 = h, .gx1 = -1, .gy1 = -1
     };
     glass_sdf_run(&sjob);
@@ -1753,16 +2637,24 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
 
     struct glass_style gs = glass_style();
     if (lens) { gs.reduce = 0; gs.tint = fmin(.5, gs.tint); }      /* it covers the labels: keep them readable */
-    double sigma_pt = clear ? .28 : .4714 + 1.8667 * max_blur;
+    /* Clear glass normally shows the backdrop at half its resolution.
+       Within another pane, both styles show a narrow image and a wider
+       glow. About a quarter of the local contrast survives. */
+    int nested = nest.all > 0 && !gs.reduce;
+    double sigma_pt = nested ? 2 * 1.169 : clear ? .28 : .4714 + 1.8667 * max_blur;
     double sigma_px = sigma_pt * sc * (.6 + .8 * gs.tint);
-    /* clear glass is not blurred: it shows the backdrop at half its resolution, enlarged again */
-    int cells = clear || lens ? 0 : (int)lround(sigma_px / 1.169);       /* 2 points at 150 */
-    if (cells < 3) cells = 0;
+    int cells = (clear && !nested) || lens ? 0 : (int)lround(sigma_px / 1.169);
+    if (nested) cells = MIN(64, MAX(3, cells));         /* also filter at live preview scale */
+    else if (cells < 3) cells = 0;
     int ds = cells ? cells : sigma_px >= 3.5 || (clear && sc >= 2) ? 2 : 1, rx0 = 0, ry0 = 0, bW = 0, bH = 0;
+    /* The broad image is tighter in dark mode. Three radius-r
+       box blurs give a spread of about r + .5 cells. */
+    double spread = dark ? 15 : 21;
+    int soft = nested ? MAX(1, (int)lround(spread * sc / ds - .5)) : 0;
     if (gx0 <= gx1) {
         /* Allow for all three passes and bilinear taps beyond the maximum
            displacement. Align the downsample grid to the surface, not the clip. */
-        double margin = ceil(sigma_px * 3) + 2 * ds;
+        double margin = ceil(sigma_px * 3) + (2 + 3 * soft) * ds;
         /* A lens samples outwards even without a shadow. Bound its source by the displacement
            and the surface, independently of the destination's padding. */
         if (lens) { xmin = ymin = 0; xmax = sw; ymax = sh; }
@@ -1808,6 +2700,7 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
                 }
             }
         }
+        if (soft) glass_scatter(blur, bW, bH, rx0 - ox, ry0 - oy, ds, soft, &nest, clear);
         if (radii[0] && !focus) {
             double bend = lens ? 0 : (dark ? .16 : -.154) * max_bent;
             if (bend != 0) glass_bend(blur, (size_t)bW * bH, bend, 0);
@@ -1824,7 +2717,7 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
             reach += 8 * sc;
             around = glass_around_grid(px, stride, sw, sh, ox, oy, cx0 + gx0 - reach, cy0 + gy0 - reach, cx0 + gx1 + reach, cy0 + gy1 + reach, sc);
         }
-        wide = glass_wide_grid(tgt, rx0, ry0, rW, rH, sc);
+        wide = glass_backdrop_wide(tgt, rx0, ry0, rW, rH, sc);
     }
     pthread_once(&p3_once, p3_tables);
     if (shadow) pthread_once(&shadow_once, shadow_table);
@@ -1854,7 +2747,7 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
     double more = dmax(0, gs.tint - .5), amount = dmin(1, clear ? .5 + gs.tint : 2 * gs.tint);
     double mix = clear || dark ? 1.1 * more : 0, min_alpha = dmax(clear ? .30 : .70, gs.reduce ? .92 : 0);
     int reduce = gs.reduce;
-    /* Away from the edges a pane that blurs over cells changes so slowly that every second pixel is the mean of its neighbours.
+    /* In smooth areas of the pane we estimate every second pixel from its neighbours.
        They are always the same ones on the surface, so a clip needs one more pixel at its ends. */
     double from = 9 * sc;                                     /* no light of the edge is left there */
     int half = ds > 2 && !lens, odd = (cx0 - (int)lround(ox)) & 1, first_x = half ? -odd : 0, end_x = w + (half && !((odd + w) & 1));
@@ -1866,6 +2759,10 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         .sc = sc, .inv = inv, .sampling = sampling, .lift = lift, .opacity = opacity, .shrink = shrink, .drop = drop,
         .max_soft = max_soft, .contact = contact, .lined = lined, .more = more, .amount = amount, .mix = mix, .min_alpha = min_alpha,
         .from = from };
+    if (shadow && !clear && nest.all > 0) {
+        job.backing = (struct glass_shadow_base){ .history = pane_history_current(), .nest = &nest, .x0 = cx0 - ox, .y0 = cy0 - oy };
+        for (int i = 0; i < nest.n; i++) job.backing.past[i] = glass_past_of(nest.at[i].on);
+    }
     glass_run(&job);
     if (layer) {
         cairo_surface_mark_dirty(layer);
@@ -1914,7 +2811,7 @@ ISIM_GUEST_ABI void isim_gfx_glass_shapes(int n, const double *shapes, const dou
     if (right > left) seen = see_through(left, top, right - left, bottom - top, margin);
     struct seen *outer = glass_seen;
     glass_seen = &seen;
-    glass_shapes(n, shapes, tints, pressed, spacing, flags);
+    glass_shapes(n, shapes, tints, pressed, spacing, flags, NULL);
     glass_seen = outer;
     cairo_matrix_t m; cairo_get_matrix(cr, &m);
     if (seen.group && !seen.cover && (fabs(m.xy) > 1e-6 || fabs(m.yx) > 1e-6 || m.xx <= 0 || m.yy <= 0) && !(flags & 16 && !(spacing > 0))) {
@@ -1927,8 +2824,11 @@ ISIM_GUEST_ABI void isim_gfx_glass_shapes(int n, const double *shapes, const dou
     if (flags & 16) return;                                                   /* a lens lies over the ink */
     struct glass_past drawn = glass_past;
     glass_past.at = NULL;
-    glass_ground.batch++;
-    for (int i = 0; i < n; i++) glass_ground_add(shapes[5 * (size_t)i], shapes[5 * (size_t)i + 1], shapes[5 * (size_t)i + 2], shapes[5 * (size_t)i + 3], flags & 1);
+    if (!glass_begin_batch()) { free(drawn.at); return; }
+    for (int i = 0; i < n; i++) {
+        const double *q = shapes + 5 * (size_t)i;
+        glass_ground_add(q[0], q[1], q[2], q[3], q[4], flags & 1, flags & 2);
+    }
     /* one map for all of them; the last holds it, and the others are only looked at where it is not */
     if (glass_ground.on == cr && glass_ground.n && drawn.at) glass_ground.pane[glass_ground.n - 1].past = drawn; else free(drawn.at);
 }
@@ -1938,8 +2838,8 @@ ISIM_GUEST_ABI void isim_gfx_glass_ground(double x, double y, double w, double h
 ISIM_GUEST_ABI void isim_gfx_glass_ground(double x, double y, double w, double h, int dark, const float *beyond, int nx, int ny) {
     cairo_matrix_t m;
     if (!cr || !(w > 0 && h > 0)) return;
-    glass_ground.batch++;
-    glass_ground_add(x, y, w, h, dark);
+    if (!glass_begin_batch()) return;
+    glass_ground_add(x, y, w, h, 0, dark, 0);
     cairo_get_matrix(cr, &m);
     if (!beyond || nx < 1 || ny < 1 || nx > 4096 || ny > 4096 || m.xy || m.yx || !(m.xx > 0 && m.yy > 0)) return;
     double step = w * m.xx / nx;

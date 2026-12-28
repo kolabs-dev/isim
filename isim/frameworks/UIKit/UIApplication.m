@@ -643,7 +643,7 @@ static UIWindowScene *implicit_scene(void);
 }
 - (UIResponder *)nextResponder { return (UIResponder *)_windowScene ?: (UIResponder *)UIApplication.sharedApplication; }
 - (void)sendEvent:(UIEvent *)e {}
-- (void)_isim_renderFrame { [self _isim_render]; }
+- (void)_isim_renderFrame { isim_ui_render_window(self); }
 - (BOOL)_isim_isSystemWindow { return NO; }
 @end
 
@@ -976,17 +976,48 @@ static BOOL touch_cancelled;
 static NSMutableDictionary<NSNumber *, UITouch *> *active_touches;     /* finger -> touch */
 static BOOL view_gets_touch(UITouch *t);
 
+static BOOL scroll_view_pan(UIGestureRecognizer *g) {
+    UIView *v = g.view;
+    return [v isKindOfClass:[UIScrollView class]] && g == ((UIScrollView *)v).panGestureRecognizer;
+}
+
+/* A sideways start is not a veto of the whole touch sequence. Wait
+   for travel on a scrollable axis. For a large first sample crossing
+   both thresholds, let a competing pan take the dominant direction. */
+BOOL isim_ui_scroll_pan_waits(UIPanGestureRecognizer *pan) {
+    if (!scroll_view_pan(pan) || pan.numberOfTouches != 1) return NO;
+    UIScrollView *s = (UIScrollView *)pan.view;
+    BOOL x = [s _canScrollX], y = [s _canScrollY];
+    if (x == y) return NO;
+    CGPoint t = [pan translationInView:s];
+    double along = fabs(x ? t.x : t.y), across = fabs(x ? t.y : t.x);
+    if (along <= 10) return YES;
+    if (along >= across || ![cur_gestures containsObject:pan]) return NO;
+    for (UIGestureRecognizer *g in cur_gestures) {
+        if (g == pan || !g.enabled || g.state != UIGestureRecognizerStatePossible || !scroll_view_pan(g)) continue;
+        UIScrollView *other = (UIScrollView *)g.view;
+        if (!other.scrollEnabled) continue;
+        CGPoint p = [pan translationInView:other];
+        if (fabs(p.x) > fabs(p.y) ? [other _canScrollX] : [other _canScrollY]) return YES;
+    }
+    return NO;
+}
+
 /* A recognizer that cancels touches in its view just recognized: the hit view gets
  * touchesCancelled once and no further touch callbacks for this sequence. */
 void isim_ui_gesture_recognized(UIGestureRecognizer *g) {
     if (g.state == UIGestureRecognizerStateBegan && [cur_gestures containsObject:g]) {
         /* other recognizers still waiting give way to an exclusive one (or to anyone, if their delegate says not simultaneous) */
         for (UIGestureRecognizer *o in [cur_gestures copy]) {
-            if (o == g || o.state != UIGestureRecognizerStatePossible) continue;
+            if (o == g || o.state != UIGestureRecognizerStatePossible || ![cur_gestures containsObject:o]) continue;
             id<UIGestureRecognizerDelegate> d = g.delegate, od = o.delegate;
             BOOL simul = ([d respondsToSelector:@selector(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:)] && [d gestureRecognizer:g shouldRecognizeSimultaneouslyWithGestureRecognizer:o])
                       || ([od respondsToSelector:@selector(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:)] && [od gestureRecognizer:o shouldRecognizeSimultaneouslyWithGestureRecognizer:g]);
-            if (g._isim_exclusive && !simul) [cur_gestures removeObjectIdenticalTo:o];
+            /* The innermost scroll view able to pan in this direction wins, unless both can participate. */
+            if (!simul && (g._isim_exclusive || (scroll_view_pan(g) && scroll_view_pan(o)))) {
+                [cur_gestures removeObjectIdenticalTo:o];
+                [o _isim_yieldTouchSequence:cur_touch event:cur_event];
+            }
         }
     }
     if (!g.cancelsTouchesInView || !cur_touch || touch_cancelled || ![cur_gestures containsObject:g]) return;
@@ -1095,16 +1126,18 @@ static void handle_scroll(const struct isim_event *ev) {
             for (UIGestureRecognizer *r in v.gestureRecognizers) {
                 if (![r isKindOfClass:[UIPanGestureRecognizer class]] || !r.enabled) continue;
                 if (!(((UIPanGestureRecognizer *)r).allowedScrollTypesMask & (1 << type)) || ![r shouldReceiveEvent:e]) continue;
-                g = (UIPanGestureRecognizer *)r; break;
+                /* A vertical wheel/trackpad gesture over a horizontal child can belong to its parent. */
+                UIPanGestureRecognizer *candidate = (UIPanGestureRecognizer *)r;
+                CGPoint wp = CGPointMake(p.x - v.window.frame.origin.x, p.y - v.window.frame.origin.y);
+                [candidate _isim_setLastEvent:e];
+                if (![candidate _isim_scrollPhase:0 delta:CGPointZero at:wp time:ev->timestamp] ||
+                    ![candidate _isim_scrollPhase:1 delta:CGPointMake(dx, dy) at:CGPointZero time:ev->timestamp]) continue;
+                g = candidate; break;
             }
         if (!g) return;
-        CGPoint wp = CGPointMake(p.x - g.view.window.frame.origin.x, p.y - g.view.window.frame.origin.y);
-        [g _isim_setLastEvent:e];
-        if (![g _isim_scrollPhase:0 delta:CGPointZero at:wp time:ev->timestamp]) return;
         NSLog(@"isim: %@ scroll to %@", type == UIScrollTypeContinuous ? @"trackpad" : @"wheel", NSStringFromClass(g.view.class));
         scroll_pan = g;
-    }
-    if (![g _isim_scrollPhase:1 delta:CGPointMake(dx, dy) at:CGPointZero time:ev->timestamp]) { scroll_pan = nil; return; }
+    } else if (![g _isim_scrollPhase:1 delta:CGPointMake(dx, dy) at:CGPointZero time:ev->timestamp]) { scroll_pan = nil; return; }
     NSUInteger gen = ++scroll_gen;
     if (ev->mods == 3 || type == UIScrollTypeDiscrete) { end_scroll(); return; }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1155,6 +1188,7 @@ static void handle_touch(const struct isim_event *ev) {
         UIControl *control = nil;
         for (UIView *v = hit; v; v = v.superview) if ([v isKindOfClass:[UIControl class]] && ((UIControl *)v).enabled) { control = (UIControl *)v; break; }
         BOOL aboveControl = NO;
+        NSUInteger firstScrollPan = NSNotFound;
         /* like UIScrollView.touchesShouldCancel(in:): dragging a control that tracks drags (a slider, a color spectrum, a
            custom control overriding continueTracking) does not scroll its scroll view; buttons still scroll lists */
         BOOL dragControl = [control isKindOfClass:[UISlider class]] || (control && [control methodForSelector:@selector(continueTrackingWithTouch:withEvent:)] !=
@@ -1162,14 +1196,22 @@ static void handle_touch(const struct isim_event *ev) {
         for (UIView *v = hit; v; v = v.superview) {
             for (UIGestureRecognizer *g in v.gestureRecognizers) {
                 if (!g.enabled || (aboveControl && [g isKindOfClass:[UITapGestureRecognizer class]] && !g._isim_takesControlTaps)) continue;
-                if ([v isKindOfClass:[UIScrollView class]] && g == ((UIScrollView *)v).panGestureRecognizer) {
+                BOOL isScrollPan = scroll_view_pan(g);
+                if (isScrollPan) {
                     if (!isim_ui_scroll_may_take((UIScrollView *)v, hit, !(aboveControl && dragControl))) continue;   /* touchesShouldCancelInContentView: */
                 } else if (aboveControl && dragControl && [g isKindOfClass:[UIPanGestureRecognizer class]]) continue;
                 id<UIGestureRecognizerDelegate> gd = g.delegate;
                 if (![g _isim_allowsTouch:cur_touch]) continue;              /* allowedTouchTypes */
                 if ([gd respondsToSelector:@selector(gestureRecognizer:shouldReceiveTouch:)] && ![gd gestureRecognizer:g shouldReceiveTouch:cur_touch]) continue;
                 [g _isim_beginTouchSequence];         /* forget touches of an earlier sequence it was dropped from */
-                [cur_gestures addObject:g];
+                /* An exclusive pan (notably a leading-edge pop) must decide before the scroll pan
+                   crosses the same movement threshold. A declined edge drag still scrolls normally. */
+                if (firstScrollPan != NSNotFound && g._isim_exclusive && [g isKindOfClass:[UIPanGestureRecognizer class]]) {
+                    [cur_gestures insertObject:g atIndex:firstScrollPan++];
+                } else {
+                    if (firstScrollPan == NSNotFound && isScrollPan) firstScrollPan = cur_gestures.count;
+                    [cur_gestures addObject:g];
+                }
             }
             if (v == control) aboveControl = YES;
         }
@@ -1251,7 +1293,7 @@ static void handle_key(const struct isim_event *ev) {
 
 static void dump_view_to(FILE *out, UIView *v, int depth) {
     CGRect f = [v _isim_layoutFrame];                         /* (untransformed: tests compare layouts) */
-    NSString *ident = v.accessibilityIdentifier, *label = [v respondsToSelector:@selector(_isim_dumpText)] ? [(id)v _isim_dumpText]
+    NSString *ident = isim_ui_accessibility_identifier(v), *label = [v respondsToSelector:@selector(_isim_dumpText)] ? [(id)v _isim_dumpText]
         : [v isKindOfClass:[UILabel class]] ? ((UILabel *)v).text : [v isKindOfClass:[UIButton class]] ? ((UIButton *)v).currentTitle
         : [v isKindOfClass:[UITextField class]] ? [NSString stringWithFormat:@"\"%@\"%@", ((UITextField *)v).text, v.isFirstResponder ? @" (editing)" : @""]
         : [v isKindOfClass:[UIScrollView class]] ? [NSString stringWithFormat:@"offset %g, content %g x %g, inset bottom %g%@", ((UIScrollView *)v).contentOffset.y,
@@ -1286,7 +1328,7 @@ static void dump_views_file(const char *path) {
 static UIView *find_identified(UIView *v, NSString *ident) {
     if (v.hidden || v.alpha <= 0.01) return nil;
     for (UIView *s in v.subviews.reverseObjectEnumerator) { UIView *f = find_identified(s, ident); if (f) return f; }
-    return [v.accessibilityIdentifier isEqualToString:ident] ? v : nil;
+    return [isim_ui_accessibility_identifier(v) isEqualToString:ident] ? v : nil;
 }
 static UIView *find_text(UIView *v, NSString *text, CGRect visible) {
     if (v.hidden || v.alpha <= 0.01) return nil;

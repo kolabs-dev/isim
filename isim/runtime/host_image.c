@@ -31,7 +31,7 @@ void isim_host_pop_ink(int on);                                /* pushed as a gr
 enum { IMG_RASTER = 1, IMG_SVG, IMG_PROC };
 enum { PROC_NUM_CIRCLE = 1, PROC_CHECK_CIRCLE, PROC_GRID, PROC_PLACEHOLDER, PROC_KB_DOWN, PROC_GLOBE, PROC_CIRCLE, PROC_MINUS_CIRCLE, PROC_ELLIPSIS, PROC_GLYPH };
 struct img { int kind; cairo_surface_t *surf; RsvgHandle *svg; double w, h; int proc, fill; char text[8];
-             const struct glyph *g; const struct symbol_fit *fit; const struct symbol_box *box; int encl, slash; };      /* PROC_GLYPH: glyph, text or svg (Adwaita) + variants */
+             const struct glyph *g; const struct symbol_fit *fit; const struct symbol_box *box; int encl, slash; unsigned dim; };      /* PROC_GLYPH: glyph, text or svg (Adwaita) + variants */
 static _Thread_local int symbol_scale;                                      /* its UIImage.SymbolScale (0 unspecified, 1 small, 2 medium, 3 large) */
 static _Thread_local double symbol_points;                                  /* and point size, 0 unspecified */
 static _Thread_local int symbol_weight;                                     /* UIImage.SymbolWeight of the symbol being drawn */
@@ -176,7 +176,7 @@ static const struct { const char *sf, *adw; } symbol_map[] = {
     /* more stand-ins (drawn glyphs in host_symbols.inc take precedence over these) */
     { "airplane", "status/airplane-mode-symbolic" }, { "bluetooth", "devices/bluetooth-symbolic" },
     { "desktopcomputer", "devices/video-display-symbolic" }, { "display", "devices/video-display-symbolic" },
-    { "laptopcomputer", "devices/computer-symbolic" }, { "ipad", "devices/computer-apple-ipad-symbolic" }, { "tv", "devices/tv-symbolic" },
+    { "laptopcomputer", "devices/computer-symbolic" }, { "ipad", "devices/computer-apple-ipad-symbolic" },
     { "hifispeaker", "devices/audio-speakers-symbolic" }, { "scanner", "devices/scanner-symbolic" },
     { "externaldrive", "devices/drive-harddisk-symbolic" }, { "internaldrive", "devices/drive-harddisk-solidstate-symbolic" },
     { "opticaldisc", "devices/media-optical-symbolic" }, { "terminal", "legacy/utilities-terminal-symbolic" },
@@ -262,29 +262,56 @@ static int proc_symbol(int proc, int fill, const char *text, double *w, double *
 }
 
 ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h);
-/* A variable-value SF Symbol (UIImage(systemName:variableValue:)): the symbols whose variable layers are signal or
-   volume levels draw Adwaita's icon for that level (adapted); every other symbol draws as without a value, as iOS draws
-   symbols that have no variable layers. value: 0 ... 1. */
+/* Keep the Adwaita signal and volume icons for legacy callers. Modern draws
+   use a fixed silhouette with the original symbol's activation steps. */
 ISIM_GUEST_ABI int isim_image_symbol_variable(const char *name, double value, double *w, double *h) {
     static const char *signal[] = { "none", "weak", "ok", "good", "excellent" }, *volume[] = { "muted", "low", "medium", "high" };
     char base[128]; snprintf(base, sizeof base, "%s", name);
     size_t n = strlen(base);
-    if (n > 5 && !strcmp(base + n - 5, ".fill")) base[n - 5] = 0;
+    int fill = n > 5 && !strcmp(base + n - 5, ".fill");
+    if (fill) base[n - 5] = 0;
+    if (isnan(value)) return isim_image_symbol(name, w, h);
     double v = value < 0 ? 0 : value > 1 ? 1 : value;
     char path[256] = "";
+    const struct glyph *speaker = NULL;
+    const struct symbol_fit *signal_fit = NULL;
     if (!strcmp(base, "wifi") || !strcmp(base, "cellularbars")) {
+        signal_fit = find_fit(base);
         int k = v <= 0 ? 0 : 1 + (int)(v * 3.999);                 /* 0: no bar lit, then one to four */
         snprintf(path, sizeof path, "/usr/share/icons/Adwaita/symbolic/status/network-%s-signal-%s-symbolic.svg",
                  base[0] == 'w' ? "wireless" : "cellular", signal[k]);
-    } else if (!strncmp(base, "speaker.wave.", 13)) {
+    } else if (!strncmp(base, "speaker.wave.", 13) && (speaker = find_glyph(base))) {
+        /* Only the plain horns have a matching volume icon. Resolve composed
+           names below so a variable value cannot discard a circle or slash. */
         int k = v <= 0 ? 0 : 1 + (int)(v * 2.999);                 /* 0: no wave lit, then one to three */
         snprintf(path, sizeof path, "/usr/share/icons/Adwaita/symbolic/status/audio-volume-%s-symbolic.svg", volume[k]);
     }
     if (path[0]) {
         double sw, sh; int hd = isim_image_load(path, &sw, &sh);
-        if (hd) { struct img *im = get(hd); im->w = 1.2; im->h = 1.2 * sh / sw; *w = im->w; *h = im->h; return hd; }
+        if (hd) {
+            struct img *im = get(hd);
+            im->w = 1.2; im->h = 1.2 * sh / sw; *w = im->w; *h = im->h;
+            if (speaker) {
+                /* Lay out the same horn whether or not a variable value was supplied. */
+                if ((im->fit = find_fit(base))) {
+                    *w = im->w = im->fit->w; *h = im->h = im->fit->h;
+                }
+                im->g = speaker; im->fill = fill;
+                im->dim = glyph_dimmed(speaker, v);
+            } else if (signal_fit) {
+                /* Match the ordinary Wi-Fi and cellular image at every level. */
+                im->g = find_glyph(base); im->fill = fill;
+                im->dim = glyph_dimmed(im->g, v);
+                im->fit = signal_fit;
+                *w = im->w = im->fit->w; *h = im->h = im->fit->h;
+            }
+            return hd;
+        }
     }
-    return isim_image_symbol(name, w, h);
+    int hd = isim_image_symbol(name, w, h);
+    struct img *im = get(hd);
+    if (im) im->dim = glyph_dimmed(im->g, v);
+    return hd;
 }
 
 /* SF Symbol substitute. Size is relative to a 1pt font (multiply by the point size). */
@@ -297,7 +324,7 @@ ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h) {
         char num[4] = {0}; memcpy(num, base, n - 7);
         if (strspn(num, "0123456789") == strlen(num)) return proc_symbol(PROC_NUM_CIRCLE, fill, num, w, h);
     }
-    if (!strncmp(base, "circle.grid.3x3", 15)) return proc_symbol(PROC_GRID, 1, NULL, w, h);
+    if (!strncmp(base, "circle.grid.3x3", 15) && base[15]) return proc_symbol(PROC_GRID, 1, NULL, w, h);
     if (!strcmp(base, "globe")) return proc_symbol(PROC_GLOBE, 0, NULL, w, h);
     if (!strcmp(base, "keyboard.chevron.compact.down")) return proc_symbol(PROC_KB_DOWN, 0, NULL, w, h);
     if (!strcmp(base, "ellipsis.circle")) return proc_symbol(PROC_ELLIPSIS, fill ? 3 : 2, NULL, w, h);
@@ -316,7 +343,8 @@ ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h) {
         int hd = proc_symbol(PROC_GLYPH, fill, text, w, h);
         struct img *im = get(hd); im->g = g; im->encl = encl; im->slash = slash;
         if (g && !slash && n > 7 && !strcmp(base + n - 7, ".circle")) im->box = find_box(name);
-        if (!text && !slash && (im->fit = find_fit(encl == ENCL_CIRCLE ? "circle" : base))) {
+        if (!text && (!slash || (!encl && g && g->strike)) &&
+            (im->fit = find_fit(encl == ENCL_CIRCLE ? "circle" : base))) {
             im->box = find_box(name);
             *w = im->w = im->fit->w; *h = im->h = im->fit->h;
         }
@@ -348,6 +376,7 @@ ISIM_GUEST_ABI int isim_image_symbol(const char *name, double *w, double *h) {
 
 /* A symbol's image at a point size, weight (UIImageSymbolWeight) and scale (1 small, 2 medium, 3 large): width, height and
    baseline above its bottom, in points; 0 if isim does not know iOS's. */
+double isim_host_device_scale(void);
 ISIM_GUEST_ABI int isim_image_symbol_size(int hd, double pt, int weight, int scale, double size[3]) {
     struct img *im = get(hd);
     if (!im || !(pt > 0)) return 0;
@@ -367,7 +396,7 @@ ISIM_GUEST_ABI int isim_image_symbol_size(int hd, double pt, int weight, int sca
         size[2] = 0;
         return 1;
     }
-    if (!im->box) return 0;
+    if (!im->box) return im->fit && im->fit->ink_h && fitted_size(im->fit, pt, weight, scale, isim_host_device_scale(), size, NULL);
     symbol_box_size(im->box, pt, weight, scale >= 1 && scale <= 3 ? scale : 2, size);
     return 1;
 }
@@ -377,9 +406,30 @@ static void draw_proc(cairo_t *c, struct img *im, double w, double h) {
     double s = fmin(w, h), cx = w / 2, cy = h / 2, r = s / 2 - s * 0.06, lw = s * 0.085;
     cairo_set_line_width(c, lw); cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND); cairo_set_line_join(c, CAIRO_LINE_JOIN_ROUND);
     switch (im->proc) {
-    case PROC_GLYPH:
-        draw_symbol(c, im->g, im->fit, im->box ? box_em(im->box, w, h, symbol_weight, symbol_scale, symbol_points) : im->fit ? fit_em(im->fit, w, h, symbol_weight) : fmin(w / im->w, h / im->h), im->text[0] ? im->text : NULL, im->svg, im->fill, im->encl, im->slash, w, h, symbol_weight_factor(symbol_weight), symbol_scale == 3 ? 1.28 : symbol_scale == 1 ? .86 : 1, symbol_part);
+    case PROC_GLYPH: {
+        /* Legacy UIKit reserves a square even for very flat glyphs such as
+           minus. Estimate the point size from the fitted image in that square,
+           keeping the actual destination for centring the artwork. */
+        double factor = fmin(w / im->w, h / im->h);
+        double fw = symbol_points > 0 ? w : factor * im->w, fh = symbol_points > 0 ? h : factor * im->h;
+        double em = im->box ? box_em(im->box, fw, fh, symbol_weight, symbol_scale, symbol_points) :
+                    im->fit ? fit_em(im->fit, fw, fh, symbol_weight) : factor;
+        if (symbol_points > 0 && im->fit && (im->fit->ink_h || im->encl == ENCL_TRIANGLE)) {
+            double px = isim_host_device_scale(), natural[3];
+            int has_margin = 0;
+            int at_size = fitted_size(im->fit, symbol_points, symbol_weight, symbol_scale, px, natural, &has_margin) &&
+                          fabs(w - natural[0]) * px < .5 && fabs(h - natural[1]) * px < .5;
+            /* The natural image has rounded bearings. Do not turn them back into
+               changes to the size of the artwork. In a resized image, or when a
+               margin rounds to zero, keep the drawing inside the tighter axis. */
+            if (at_size) em = 1.007 * symbol_points * fitted_scale(symbol_scale);
+            if (!at_size || !has_margin) em = fmin(em, factor);
+        }
+        draw_symbol(c, im->g, im->fit, em, im->text[0] ? im->text : NULL, im->svg, im->fill, im->encl, im->slash,
+                    w, h, symbol_weight_factor(symbol_weight), symbol_scale == 3 ? 1.28 : symbol_scale == 1 ? .86 : 1,
+                    symbol_part, symbol_points > 0 ? im->dim : 0, symbol_points > 0);
         break;
+    }
     case PROC_NUM_CIRCLE: case PROC_CHECK_CIRCLE:
         cairo_new_sub_path(c); cairo_arc(c, cx, cy, r, 0, 2 * M_PI);
         if (im->fill) cairo_fill(c); else cairo_stroke(c);
@@ -461,11 +511,55 @@ static void draw_proc(cairo_t *c, struct img *im, double w, double h) {
     }
 }
 
-double isim_host_device_scale(void);
+/* The image backend truncates the bilinear fractions to seven bits.
+ * Bias each magnified axis by half a step for nearest rounding.
+ * Keep the image rectangle and the parent clip in device coordinates. */
+static void image_bilinear_round(cairo_t *c, cairo_pattern_t *bitmap) {
+    cairo_matrix_t m;
+    cairo_get_matrix(c, &m);
+    if (m.xy || m.yx || m.xx < 1 || m.yy < 1 || (m.xx == 1 && m.yy == 1) ||
+        cairo_surface_get_type(cairo_get_group_target(c)) != CAIRO_SURFACE_TYPE_IMAGE) return;
+    cairo_matrix_init_translate(&m, m.xx > 1 ? 1. / 256 : 0, m.yy > 1 ? 1. / 256 : 0);
+    cairo_pattern_set_matrix(bitmap, &m);
+}
+
 /* Draws image `h` into (x, y, w, h) in current user space. tint (rgba) != NULL renders it as a template. */
 ISIM_GUEST_ABI void isim_image_draw(int hd, double x, double y, double w, double h, const double *tint, double alpha) {
     struct img *im = get(hd); cairo_t *c = isim_host_cairo();
     if (!im || !c || w <= 0 || h <= 0) return;
+    if (im->kind == IMG_RASTER) {
+        /* The bitmap already has its own alpha. Drawing it through a group
+           applies a soft parent clip twice, once inside and once outside.
+           Bound the padded sampler to the image, then composite just once. */
+        cairo_save(c);
+        cairo_translate(c, x, y);
+        cairo_scale(c, w / im->w, h / im->h);
+        cairo_new_path(c);
+        cairo_rectangle(c, 0, 0, im->w, im->h);
+        cairo_clip(c);
+        cairo_pattern_t *bitmap = cairo_pattern_create_for_surface(im->surf);
+        cairo_pattern_set_filter(bitmap, CAIRO_FILTER_GOOD);
+        cairo_pattern_set_extend(bitmap, CAIRO_EXTEND_PAD);
+        if (!tint && alpha == 1) image_bilinear_round(c, bitmap);
+        if (tint) {
+            cairo_set_source_rgba(c, tint[0], tint[1], tint[2], tint[3] * alpha);
+            cairo_mask(c, bitmap);
+        } else {
+            cairo_set_source(c, bitmap);
+            cairo_paint_with_alpha(c, alpha);
+        }
+        cairo_pattern_destroy(bitmap);
+        cairo_restore(c);
+        return;
+    }
+    /* Modern UIKit sends a packed point size. Substitute only at draw time so the
+       old SDK can still draw the SVG representation. */
+    struct img variable;
+    if (im->kind == IMG_SVG && im->g && im->g->levels && symbol_points > 0) {
+        variable = *im;
+        variable.kind = IMG_PROC; variable.proc = PROC_GLYPH; variable.svg = NULL;
+        im = &variable;
+    }
     cairo_save(c);
     cairo_translate(c, x, y);
     /* Cairo sizes the group from the clip, which can be the whole window
@@ -509,14 +603,6 @@ ISIM_GUEST_ABI void isim_image_draw(int hd, double x, double y, double w, double
     } else if (im->kind == IMG_SVG) {
         RsvgRectangle vp = { 0, 0, w, h };
         rsvg_handle_render_document(im->svg, c, &vp, NULL);
-    } else {
-        cairo_scale(c, w / im->w, h / im->h);
-        cairo_set_source_surface(c, im->surf, 0, 0);
-        cairo_pattern_set_filter(cairo_get_source(c), CAIRO_FILTER_GOOD);
-        cairo_pattern_set_extend(cairo_get_source(c), CAIRO_EXTEND_PAD);        /* the border is not blended with nothing */
-        cairo_new_path(c);
-        cairo_rectangle(c, 0, 0, im->w, im->h);
-        cairo_fill(c);
     }
     cairo_pattern_t *pat = cairo_pop_group(c);
     if (between) {
@@ -545,20 +631,65 @@ ISIM_GUEST_ABI void isim_image_draw_symbol(int hd, double x, double y, double w,
     symbol_weight = saved; symbol_scale = scale; symbol_points = points;
 }
 
-/* rendering-mode layers of a symbol image: 2 for a glyph in an enclosure (primary: the glyph, secondary: the
-   enclosure), else 1 */
+/* Group count is independent of variable steps. A slash or an enclosure
+   has two inks, even when its inner mark would have three on its own. */
 ISIM_GUEST_ABI int isim_image_symbol_layers(int hd) {
     struct img *im = get(hd);
-    return im && im->kind == IMG_PROC && im->proc == PROC_GLYPH && im->encl ? 2 : 1;
+    if (!im || im->kind != IMG_PROC || im->proc != PROC_GLYPH) return 1;
+    if (im->encl || im->slash || battery_percent(im->g) > 0) return 2;
+    return im->g && im->g->tertiary ? 3 : im->g && im->g->secondary ? 2 : 1;
 }
-/* a symbol with one colour per layer (rgba: primary, then secondary), for the hierarchical, palette and multicolor
-   rendering modes; a one-layer symbol takes the primary colour */
-ISIM_GUEST_ABI void isim_image_draw_symbol_layered(int hd, double x, double y, double w, double h, const double *rgba2, double alpha, int weight) {
-    if (isim_image_symbol_layers(hd) < 2) { isim_image_draw_symbol(hd, x, y, w, h, rgba2, alpha, weight); return; }
+
+static void draw_palette(int hd, double x, double y, double w, double h, const double *rgba, int count, double alpha, int weight) {
+    struct img *im = get(hd);
+    if (!im || w <= 0 || h <= 0) return;
+    int modern = (weight >> 10) > 0;
+    int groups = isim_image_symbol_layers(hd);
+    if (groups < 2 || (!modern && !im->encl)) {
+        isim_image_draw_symbol(hd, x, y, w, h, rgba, alpha, weight);
+        return;
+    }
+    /* Image opacity applies once to the combined drawing, even where the foreground
+       completely covers a solid enclosure. Each style still has its own alpha. */
+    cairo_t *group = modern ? isim_host_cairo() : NULL;
+    int blend = group && cairo_get_operator(group) != CAIRO_OPERATOR_OVER;
+    if (!blend && alpha >= 1) group = NULL;
+    if (group) {
+        cairo_save(group);
+        /* Copy, clear and other destination-dependent operators act on the
+           combined image, and must never clear the rest of the caller's clip. */
+        if (blend) {
+            cairo_new_path(group);
+            cairo_rectangle(group, x, y, w, h);
+            cairo_clip(group);
+        }
+        cairo_push_group(group);
+        cairo_set_operator(group, CAIRO_OPERATOR_OVER);
+    }
     int saved = symbol_part;
-    symbol_part = 2; isim_image_draw_symbol(hd, x, y, w, h, rgba2 + 4, alpha, weight);
-    symbol_part = 1; isim_image_draw_symbol(hd, x, y, w, h, rgba2, alpha, weight);
+    /* An intrinsic multicolour badge supplies a third ink to fill a cutout.
+       A two-style draw leaves the gap transparent, including on old guests. */
+    if (count == 3 && !im->encl && !im->slash && im->g && im->g->inlay) groups = 3;
+    for (symbol_part = groups; symbol_part > 0; --symbol_part) {
+        int ink = symbol_part < count ? symbol_part : count;
+        isim_image_draw_symbol(hd, x, y, w, h, rgba + 4 * (ink - 1), group ? 1 : alpha, weight);
+    }
     symbol_part = saved;
+    if (group) {
+        cairo_pop_group_to_source(group);
+        cairo_paint_with_alpha(group, alpha);
+        cairo_restore(group);
+    }
+}
+
+/* Keep the two-ink calling convention for older guests. A missing tertiary
+   style repeats the secondary, without reading past the supplied pair. */
+ISIM_GUEST_ABI void isim_image_draw_symbol_layered(int hd, double x, double y, double w, double h, const double *rgba2, double alpha, int weight) {
+    draw_palette(hd, x, y, w, h, rgba2, 2, alpha, weight);
+}
+
+ISIM_GUEST_ABI void isim_image_draw_symbol_palette(int hd, double x, double y, double w, double h, const double *rgba3, double alpha, int weight) {
+    draw_palette(hd, x, y, w, h, rgba3, 3, alpha, weight);
 }
 
 /* Draws the source rectangle (sx, sy, sw, sh in image pixels) of a raster image into (x, y, w, h).

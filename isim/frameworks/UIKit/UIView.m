@@ -249,7 +249,7 @@ static void cg_rgba(CGColorRef c, double out[4]) {
     if (!v) return self;
     isim_ui_animations_tick();                       /* values for now, not for the last rendered frame */
     double x[6];
-    CGRect f = v.frame; CGAffineTransform t = v.transform; double alpha = v.alpha;
+    CGRect f = [v _isim_layoutFrame]; CGAffineTransform t = v.transform; double alpha = v.alpha;
     CALayer *p = [CALayer new];
     p.cornerRadius = self.cornerRadius; p.borderWidth = self.borderWidth; p.shadowOpacity = self.shadowOpacity; p.shadowRadius = self.shadowRadius;
     p.shadowOffset = self.shadowOffset; p.borderColor = self.borderColor; p.shadowColor = self.shadowColor; p.backgroundColor = v.backgroundColor.CGColor ?: self.backgroundColor;
@@ -262,12 +262,13 @@ static void cg_rgba(CGColorRef c, double out[4]) {
     if (anim_presentation(v, AK_SHADOWRAD, x)) p.shadowRadius = x[0];
     if (anim_presentation(v, AK_SHADOWOFF, x)) p.shadowOffset = CGSizeMake(x[0], x[1]);
     if (anim_presentation(v, AK_BG, x)) p.backgroundColor = [UIColor colorWithRed:x[0] green:x[1] blue:x[2] alpha:x[3]].CGColor;
-    p.bounds = CGRectMake(0, 0, f.size.width, f.size.height);
+    /* Keep the layer's bounds and transform separate, just as when drawing the in-flight view.
+       Starting from v.frame would apply its model transform a second time. */
+    p.bounds = (CGRect){v.bounds.origin, f.size};
     CGPoint an = view_anchor(v);
     p.anchorPoint = an;
-    CGPoint c = CGPointMake(f.origin.x + an.x * f.size.width, f.origin.y + an.y * f.size.height);
-    CGRect r = CGRectApplyAffineTransform(CGRectMake(-an.x * f.size.width, -an.y * f.size.height, f.size.width, f.size.height), t);
-    p.frame = CGRectOffset(r, c.x, c.y);
+    p.position = CGPointMake(f.origin.x + an.x * f.size.width, f.origin.y + an.y * f.size.height);
+    p.transform = [self _isim_has3D] ? self.transform : CATransform3DMakeAffineTransform(t);
     p.opacity = (float)(alpha * self.opacity);
     if ([self _isim_hasAnimations]) [self _isim_applyAnimationsTo:p at:CACurrentMediaTime()];   /* Core Animation (CoreAnimation.m) */
     return (id)p;
@@ -1223,8 +1224,241 @@ static double concentric_radius(UIView *v, int corner, double minimum) {
     if (radiusOut) *radiusOut = radius;
     return f;
 }
+/* Scroll content and controls are composited on a separate surface.
+   Scope the colour treatment to their subtree and to an actual frame.
+   Rendering a sibling or exporting a view into an app bitmap must not
+   acquire the surface's colour treatment. */
+static __thread struct display_ink {
+    CGContextRef context;
+    BOOL active, composite, isolated;
+} display;
+BOOL isim_ui_display_ink(void) {
+    return display.composite && !isim_gfx_offscreen_depth() && display.context == isim_cg_current_context();
+}
+void isim_ui_render_window(UIWindow *w) {
+    struct display_ink saved = display;
+    display = (struct display_ink){ isim_cg_current_context(), isim_ui_glass(), NO, NO };
+    @try { [w _isim_render]; }
+    @finally { display = saved; }
+}
+/* An opaque group can use a wider backing when a blurred, toned colour
+   leaves sRGB. Estimate that excursion from the complete layer geometry,
+   not the dirty rect or pixels read back during a partial display pass.
+   Keep the simple path bounded for large or irregular layer trees. */
+enum { backingLimit = 128, edgeLimit = 2 * backingLimit, cellLimit = 4096 };
+struct backing_tile {
+    double l, t, r, b, c[4], sigma, tone[5];
+    int palette;
+};
+static int backing_edges(const struct backing_tile *a, int n, int y, double *v) {
+    int count = 0;
+    for (int k = 0; k < n; ++k) for (int j = 0; j < 2; ++j) {
+        double x = y ? (j ? a[k].b : a[k].t) : (j ? a[k].r : a[k].l);
+        int p = 0;
+        while (p < count && v[p] < x) ++p;
+        if (p < count && v[p] == x) continue;
+        memmove(v + p + 1, v + p, (count - p) * sizeof(double));
+        v[p] = x;
+        ++count;
+    }
+    return count - 1;
+}
+static int backing_owner(const struct backing_tile *a, int n, double x, double y) {
+    while (n--) if (x >= a[n].l && x < a[n].r && y >= a[n].t && y < a[n].b) return n;
+    return -1;
+}
+/* The normalized Gaussian weight of a constant rectangle is the product
+   of two differences of normal CDFs. Normalize over the blur's extent. */
+static void backing_weights(const double *e, int n, double l, double r, double s, double x, double *w) {
+    double prev = erf((l - x) / s), total = erf((r - x) / s) - prev;
+    for (int i = 0; i < n; ++i) {
+        double next = erf((fmin(r, fmax(l, e[i + 1])) - x) / s);
+        w[i] = total > 0 ? (next - prev) / total : 0;
+        prev = next;
+    }
+}
+static double backing_gain(const struct backing_tile *a, int n, const struct backing_tile *pane,
+                           const double *x, int nx, const double *y, int ny, const int *owner) {
+    const double *q = pane->tone;
+    double rgb[backingLimit][3], row[edgeLimit][3], wx[edgeLimit], wy[edgeLimit], excess = 0;
+    for (int i = 0; i < n; ++i) {
+        const double *c = a[i].c;
+        double l = .2126 * c[0] + .7152 * c[1] + .0722 * c[2];
+        double lift = q[0] + l * (q[2] + l * (q[3] + l * q[4]));
+        for (int k = 0; k < 3; ++k) rgb[i][k] = lift + q[1] * c[k];
+    }
+    /* Quarter-sigma spacing, including both ends. The last sample
+       coincides with the preceding one as the pane width changes. */
+    double step = pane->sigma / 4, unit = M_SQRT2 * pane->sigma;
+    for (double u = pane->l; ; u = fmin(pane->r, u + step)) {
+        backing_weights(x, nx, pane->l, pane->r, unit, u, wx);
+        for (int j = 0; j < ny; ++j) {
+            memset(row[j], 0, sizeof row[j]);
+            if (y[j] >= pane->b || y[j + 1] <= pane->t) continue;
+            for (int i = 0; i < nx; ++i) if (wx[i] > 0) {
+                int src = owner[j * nx + i];
+                if (src < 0) return 0;
+                for (int k = 0; k < 3; ++k) row[j][k] += wx[i] * rgb[src][k];
+            }
+        }
+        for (double v = pane->t; ; v = fmin(pane->b, v + step)) {
+            backing_weights(y, ny, pane->t, pane->b, unit, v, wy);
+            for (int k = 0; k < 3; ++k) {
+                double c = 0;
+                for (int j = 0; j < ny; ++j) c += wy[j] * row[j][k];
+                excess = fmax(excess, fmax(-c, c - 1));
+            }
+            if (v >= pane->b) break;
+        }
+        if (u >= pane->r) break;
+    }
+    double t = fmin(1, 255 * excess);       /* fade over one sRGB code */
+    return t * t * (3 - 2 * t);
+}
+
+extern int isim_ui_palette_sample(UIColor *, double *);
+extern void isim_ui_resolve_plate(double *, double);
+extern int isim_ui_backdrop_transfer(UIVisualEffectView *, double *, double *);
+
+/* Model-only restrictions shared by the tiles and their ancestors.
+   Opacity, clips and transforms of ancestors are known at render time. */
+static BOOL backing_layer(UIView *v) {
+    CALayer *layer = v->_layer;
+    return !v->_shade && !v->_vfx && !layer.mask && !layer.zPosition && !layer.shouldRasterize &&
+        !layer.geometryFlipped && ![layer _isim_has3D] && CATransform3DIsIdentity(layer.sublayerTransform) &&
+        ![layer _isim_subsRaw].count && !v.motionEffects.count;
+}
+/* A UIView keeps its animation record after all tracks end. Frame, alpha
+   and translation have stable presentation values for this display pass.
+   Keep declining active paint tracks and independently timed CA layers. */
+static BOOL backing_animated(UIView *v) {
+    if ([v->_layer _isim_hasAnimations]) return YES;
+    if (v->_anim) {
+        double x[6];
+        for (int k = AK_BG; k < AK_COUNT; ++k) if (anim_presentation(v, k, x)) return YES;
+    }
+    return NO;
+}
+static BOOL backing_translation(CGAffineTransform t) {
+    return t.a == 1 && t.d == 1 && !t.b && !t.c;
+}
+/* Empty layout views contribute no ink. Do not call app colour providers. */
+static BOOL backing_empty(UIView *v) {
+    return v->_hidden || v->_layer.hidden || (object_getClass(v) == UIView.class && !v->_subs.count &&
+        (!v->_backgroundColor || v->_backgroundColor == UIColor.clearColor) && !v->_layer.backgroundColor &&
+        !v->_layer.contents && !v->_layer.borderWidth && !v->_layer.shadowOpacity && !v->_layer.shadowPath &&
+        !v->_shade && !v->_vfx && ![v->_layer _isim_subsRaw].count && !backing_animated(v));
+}
+
+/* Resolve a rectangular backing followed by non-overlapping blur views.
+   Leave their sampling rectangles in the original colour space until the
+   material pass, including the corners of rounded materials. */
+/* Keep the workspace out of the recursive per-view stack frame. */
+static __attribute__((noinline)) void resolve_backing(UIView *parent) {
+    NSArray<UIView *> *children = parent->_subs;
+    if (children.count > backingLimit || UIAccessibilityIsReduceTransparencyEnabled() ||
+        UIAccessibilityIsDarkerSystemColorsEnabled()) return;
+    UITraitCollection *traits = isim_ui_current_traits();
+    if (traits.displayGamut != UIDisplayGamutP3 || traits.accessibilityContrast == UIAccessibilityContrastHigh) return;
+
+    int depth = 0;
+    for (UIView *v = parent; v; v = v->_superview)
+        if (++depth > backingLimit || !backing_layer(v)) return;
+    CGAffineTransform ctm = CGContextGetCTM(isim_cg_current_context());
+    if (ctm.b || ctm.c || !ctm.a || !ctm.d || fabs(ctm.a) != fabs(ctm.d)) return;
+    struct backing_tile a[backingLimit] = {0};
+    int m = 0, n = 0, palette = 0;
+    BOOL foreground = NO;
+    for (UIView *v in children) {
+        if (backing_empty(v)) continue;
+        BOOL pane = object_getClass(v) == UIVisualEffectView.class;
+        /* Later content cannot affect an earlier blur. A further pane
+           could sample that content, so keep declining interleaved groups. */
+        if (m && !pane) { foreground = YES; continue; }
+        if (foreground || (!pane && object_getClass(v) != UIView.class)) return;
+        if (!backing_layer(v) || backing_animated(v) || v->_layer.shadowOpacity > 0 || v->_layer.contents ||
+            v->_vc || [v _isim_hasTraitOverrides]) return;
+        CGRect r = v->_frame;
+        CGAffineTransform xf = v->_transform;
+        double alpha = v->_alpha, x[6];
+        if (v->_anim) {
+            if (anim_presentation(v, AK_FRAME, x)) r = CGRectMake(x[0], x[1], x[2], x[3]);
+            if (anim_presentation(v, AK_ALPHA, x)) alpha = fmin(1, x[0]);
+            if (anim_presentation(v, AK_TRANSFORM, x)) xf = (CGAffineTransform){ x[0], x[1], x[2], x[3], x[4], x[5] };
+        }
+        if (alpha != 1 || v->_layer.opacity != 1 || !backing_translation(xf)) return;
+        /* A translation preserves even fractional sizes exactly. The blur
+           draws at its presented origin using its model bounds size. */
+        r = CGRectOffset(r, xf.tx, xf.ty);
+        struct backing_tile *s = a + n;
+        s->l = r.origin.x; s->t = r.origin.y;
+        s->r = s->l + r.size.width; s->b = s->t + r.size.height;
+        if (!(s->r > s->l && s->b > s->t && fabs(s->l) + fabs(s->t) + fabs(s->r) + fabs(s->b) < 1e6)) return;
+        if (pane) {
+            UIVisualEffectView *effect = (UIVisualEffectView *)v;
+            if (!palette || v->_backgroundColor || v->_layer.backgroundColor ||
+                !CGSizeEqualToSize(r.size, v->_frame.size) ||
+                !isim_ui_backdrop_transfer(effect, &s->sigma, s->tone)) return;
+            if (!v->_clipsToBounds && effect.contentView.subviews.count) foreground = YES;
+            if (!m) m = n;
+            for (int k = m; k < n; ++k)
+                if (s->l < a[k].r && s->r > a[k].l && s->t < a[k].b && s->b > a[k].t) return;
+        } else {
+            if (v->_subs.count > backingLimit || !v->_backgroundColor || v->_layer.cornerRadius || v->_cornerConfig ||
+                v->_layer.borderWidth) return;
+            for (UIView *child in v->_subs) if (!backing_empty(child)) return;
+            int type = isim_ui_palette_sample(v->_backgroundColor, s->c);
+            if (!type) return;
+            s->palette = type == 2;
+            palette |= s->palette;
+        }
+        ++n;
+    }
+    if (!m) return;
+    double x[edgeLimit], y[edgeLimit];
+    int nx = backing_edges(a, n, 0, x), ny = backing_edges(a, n, 1, y);
+    if (nx <= 0 || ny <= 0 || nx * ny > cellLimit) return;
+    /* Bound the whole group's separable convolution, even for large
+       offscreen frames. Per x probe, visit the grid and each y probe. */
+    double work = 0;
+    for (int i = m; i < n; ++i) {
+        double cols = 2 + 4 * (a[i].r - a[i].l) / a[i].sigma;
+        double rows = 2 + 4 * (a[i].b - a[i].t) / a[i].sigma;
+        work += cols * ny * (nx + rows);
+    }
+    if (work > (1 << 20)) return;
+    int *owner = malloc((size_t)nx * ny * sizeof(int));
+    if (!owner) return;
+    for (int j = 0; j < ny; ++j) for (int i = 0; i < nx; ++i)
+        owner[j * nx + i] = backing_owner(a, m, (x[i] + x[i + 1]) * .5, (y[j] + y[j + 1]) * .5);
+    double gain = 0;
+    for (int i = m; i < n && gain < 1; ++i)
+        gain = fmax(gain, backing_gain(a, m, a + i, x, nx, y, ny, owner));
+    if (gain > 0) {
+        for (int i = 0; i < m; ++i) if (a[i].palette) {
+            double original[4];
+            memcpy(original, a[i].c, sizeof original);
+            isim_ui_resolve_plate(a[i].c, gain);
+            a[i].palette = memcmp(original, a[i].c, sizeof original) != 0;
+        }
+        double sx = fabs(ctm.a), tx = ctm.a < 0 ? -ctm.tx : ctm.tx;
+        double sy = fabs(ctm.d), ty = ctm.d < 0 ? -ctm.ty : ctm.ty;
+        for (int j = 0; j < ny; ++j) for (int i = 0; i < nx; ++i) {
+            int src = owner[j * nx + i];
+            if (src < 0 || !a[src].palette ||
+                backing_owner(a + m, n - m, (x[i] + x[i + 1]) * .5, (y[j] + y[j + 1]) * .5) >= 0) continue;
+            /* Do not cover a partly antialiased edge a second time. */
+            double l = (ceil(x[i] * sx + tx) - tx) / sx, t = (ceil(y[j] * sy + ty) - ty) / sy;
+            double r = (floor(x[i + 1] * sx + tx) - tx) / sx, b = (floor(y[j + 1] * sy + ty) - ty) / sy;
+            if (l < r && t < b) isim_gfx_fill_rounded(l, t, r - l, b - t, 0, a[src].c);
+        }
+    }
+    free(owner);
+}
+
 static IMP base_drawRect;
 - (BOOL)_isim_contentCastsShadow { return NO; }
+- (BOOL)_isim_preservesMaterialColors { return NO; }
 - (void)_isim_render {
     /* presentation values: model values, or the in-flight value of a running animation */
     CGRect frame = _frame; CGFloat alpha = _alpha; CGAffineTransform xf = _transform;
@@ -1270,17 +1504,37 @@ static IMP base_drawRect;
     BOOL pushedStyle = _vc || [self _isim_hasTraitOverrides] || !_superview;
     BOOL wasRTL = isim_ui_drawing_rtl;
     isim_ui_drawing_rtl = [self _isim_isRTL];
+    BOOL wasComposite = display.composite;
+    if (display.active && !wasComposite)
+        display.composite = [self isKindOfClass:UIScrollView.class] || [self isKindOfClass:UIControl.class];
     if (pushedStyle) isim_ui_push_traits(self.traitCollection);
     double a = alpha * caOpacity;
     CALayer *maskLayer = _layer.mask;
-    BOOL group = a < 0.999 || maskLayer || _vfx;
+    /* Keep the configured effect even when this frame has intrinsic
+       colours. Draw callbacks can change it for the next frame. */
+    double values[32];
+    const double *effect = NULL;
+    if (_vfx && !(_vfx[29] == 2 && [self _isim_preservesMaterialColors])) {
+        memcpy(values, _vfx, sizeof values);
+        effect = values;
+    }
+    BOOL group = a < 0.999 || maskLayer || effect;
     if (_shade) isim_gfx_push_group();               /* a SwiftUI shader runs on everything below, last */
-    if (_vfx) isim_gfx_push_group();                 /* the effects apply to the masked content */
-    if (group && (!_vfx || maskLayer)) isim_gfx_push_group();
+    BOOL vibrantLabel = NO;
+    if (effect && effect[29] == 2) {
+        /* A label can draw a whole line even in a shorter frame. Leave
+           room for its ink, subject to the view's and its parent's clips. */
+        double pad = fmax(1, fmin(sz.width, sz.height));
+        vibrantLabel = [self isKindOfClass:[UILabel class]];
+        if (vibrantLabel) pad = fmax(pad, ((UILabel *)self).font.lineHeight);
+        isim_gfx_clip_rounded(-pad, -pad, sz.width + 2 * pad, sz.height + 2 * pad, 0);
+    }
+    if (effect) isim_gfx_push_group();                 /* the effects apply to the masked content */
+    if (group && (!effect || maskLayer)) isim_gfx_push_group();
     BOOL caTransition = isim_ca_view_transition_begin(_layer, sz);
     double bg[4];
     if (bgAnim) memcpy(bg, bgv, sizeof bg);
-    else if (_backgroundColor) isim_ui_rgba(_backgroundColor, bg);
+    else if (_backgroundColor) isim_ui_paint_rgba(_backgroundColor, bg);
     else if (_layer.backgroundColor) cg_rgba(_layer.backgroundColor, bg);
     else bg[3] = 0;
     /* drop shadow of the shadow path or the background shape, Gaussian-blurred (CoreAnimation.m) */
@@ -1305,6 +1559,8 @@ static IMP base_drawRect;
         isim_gfx_restore();
     }
     BOOL clip = _clipsToBounds || _layer.masksToBounds, floats = clip && [self _isim_contentCastsShadow];
+    extern int isim_gfx_vibrant_text(int);
+    int priorInk = vibrantLabel ? isim_gfx_vibrant_text(1) : 0;
     if (floats) [self _isim_drawContent];     /* glass has the view's shape already; its shadow falls outside it */
     if (clip) {
         isim_gfx_save();
@@ -1313,6 +1569,7 @@ static IMP base_drawRect;
     }
     ca_end_corner_curve(curve);
     if (!floats) [self _isim_drawContent];
+    if (vibrantLabel) isim_gfx_vibrant_text(priorInk);
     [_layer _isim_renderLayerContents];      /* drawInContext: overrides (AVPlayerLayer) and sublayers */
     if (!base_drawRect) base_drawRect = class_getMethodImplementation([UIView class], @selector(drawRect:));
     if (class_getMethodImplementation(object_getClass(self), @selector(drawRect:)) != base_drawRect && ![self _isim_skipsDrawRect]) {
@@ -1321,7 +1578,21 @@ static IMP base_drawRect;
         CGContextRestoreGState(isim_cg_current_context()); isim_gfx_restore();
     }
     isim_gfx_translate(-_boundsOrigin.x, -_boundsOrigin.y);
-    for (UIView *s in _subs) [s _isim_render];
+    /* Inherit the actual drawing conditions. An ancestor's animation can
+       leave this subtree on exactly the same opaque, rectangular surface. */
+    BOOL wasIsolated = display.isolated;
+    display.isolated = wasIsolated || group || a != 1 || _shade || caTransition ||
+        (clip && (radius || corners)) || !backing_translation(xf);
+    Class backdrop = display.active && !display.composite && !display.isolated &&
+        _subs.count > 1 && _subs.count <= backingLimit ? UIVisualEffectView.class : Nil;
+    for (UIView *s in _subs) {
+        if (backdrop && object_getClass(s) == backdrop && !s->_hidden && !s->_layer.hidden) {
+            if (display.context == isim_cg_current_context() && !isim_gfx_offscreen_depth()) resolve_backing(self);
+            backdrop = Nil;
+        }
+        [s _isim_render];
+    }
+    display.isolated = wasIsolated;
     [self _isim_drawOverlay];
     if (clip) isim_gfx_restore();
     if (borderW > 0 && (_layer.borderColor || borderAnim)) {
@@ -1334,11 +1605,12 @@ static IMP base_drawRect;
         ca_end_corner_curve(curve);
     }
     if (caTransition) isim_ca_view_transition_end(_layer, sz);
-    if (group && maskLayer) { isim_gfx_push_group(); isim_gfx_save(); isim_ca_render_mask(maskLayer); isim_gfx_restore(); isim_gfx_pop_group_masked(_vfx ? 1 : a); }
-    else if (group && !_vfx) isim_gfx_pop_group(a);
-    if (_vfx) isim_gfx_pop_group_filtered(_vfx, a, 0, 0, sz.width, sz.height);
+    if (group && maskLayer) { isim_gfx_push_group(); isim_gfx_save(); isim_ca_render_mask(maskLayer); isim_gfx_restore(); isim_gfx_pop_group_masked(effect ? 1 : a); }
+    else if (group && !effect) isim_gfx_pop_group(a);
+    if (effect) isim_gfx_pop_group_filtered(effect, a, 0, 0, sz.width, sz.height);
     if (_shade) isim_gfx_pop_group_shaded(_shade, (__bridge void *)_shadeContext, _shadeMargin, 1, 0, 0, sz.width, sz.height);
     if (pushedStyle) isim_ui_pop_traits();
+    display.composite = wasComposite;
     isim_ui_drawing_rtl = wasRTL;
     isim_gfx_restore();
 }
@@ -1432,7 +1704,7 @@ static double tl_now(__IsimTimeline *tl) { return tl->paused ? tl->v0 : tl->v0 +
 static NSMutableArray<__IsimTimeline *> *timelines;    /* running timelines watched for their end */
 static __IsimTimeline *capture_tl;                     /* isim_ui_timeline_capture_begin: plain animations join it */
 
-@interface __IsimAnimationGroup : NSObject { @public void (^completion)(BOOL); int pending; BOOL closed; __IsimTimeline *timeline; }
+@interface __IsimAnimationGroup : NSObject { @public void (^completion)(BOOL); int pending; BOOL closed, interrupted; __IsimTimeline *timeline; }
 @end
 @implementation __IsimAnimationGroup
 @end
@@ -1455,7 +1727,10 @@ static NSMutableSet *live_groups;
 static BOOL anim_capturing(void) { return cur_ctx && !suppress_depth && animations_enabled; }
 
 static void group_done(__IsimAnimationGroup *g, BOOL finished) {
-    if (!g || g->pending > 0 || !g->closed) return;
+    if (!g) return;
+    if (!finished) g->interrupted = YES;
+    if (!g->closed || g->pending > 0) return;
+    finished = !g->interrupted;
     void (^c)(BOOL) = g->completion; g->completion = nil;
     [live_groups removeObject:g];
     if (c) dispatch_async(dispatch_get_main_queue(), ^{ c(finished); });
@@ -1478,7 +1753,10 @@ static void anim_set(UIView *v, int key, const double *model_old, const double *
         memcpy(from, t->cur, sizeof from);
         __IsimAnimationGroup *old = t->group;
         t->active = NO;
-        if (old) { old->pending--; group_done(old, NO); }
+        /* Repeated writes inside one animation change its destination.
+           A nested animation that takes a track interrupts the outer one,
+           even while the outer block is still collecting changes. */
+        if (old) { old->pending--; if (old != c->group) group_done(old, NO); }
     } else memcpy(from, model_old, sizeof(double) * (size_t)n);
     t->n = n;
     memcpy(t->from, from, sizeof(double) * (size_t)n);
@@ -1524,10 +1802,10 @@ static double spring(double zeta, double v0, double dur, double t) {
     if (zeta < 1) {
         double w0 = 6.9 / (zeta * dur), wd = w0 * sqrt(1 - zeta * zeta);
         double e = exp(-zeta * w0 * t);
-        return 1 - e * (cos(wd * t) + (zeta * w0 - v0 * w0) / wd * sin(wd * t));
+        return 1 - e * (cos(wd * t) + (zeta * w0 - v0) / wd * sin(wd * t));
     }
     double w0 = 9.2 / dur, e = exp(-w0 * t);
-    return 1 - e * (1 + (w0 - v0 * w0) * t);
+    return 1 - e * (1 + (w0 - v0) * t);
 }
 /* sampled timing curves (SwiftUI's CustomAnimation): progress at 64 evenly spaced times, kept in a ring of tables
    (a track names its table in bz[0]) */
@@ -1565,7 +1843,24 @@ static double curve_at(int curve, const double *bz, double damping, double veloc
 static double timing(const anim_track *t, double x, double elapsed) {
     return t->curve == 4 ? spring(t->damping, t->velocity, t->dur, elapsed) : curve_at(t->curve, t->bz, 0, 0, t->dur, x);
 }
-static void lerp(anim_track *t, const double *a, const double *b, double p) { for (int i = 0; i < t->n; i++) t->cur[i] = a[i] + (b[i] - a[i]) * p; }
+static void lerp(anim_track *t, const double *a, const double *b, double p) {
+    /* The six-component track is an affine transform. Interpolating a rotation entry by entry
+       shrinks a half-turn to zero at halfway. Share the layer animation's decomposition, keeping
+       the cheap linear path for translations, axis-aligned scaling and singular endpoints. */
+    if (t->n == 6 && p != 0 && p != 1 && (a[1] || b[1] || a[0] < 0 || b[0] < 0) &&
+        a[0] * a[3] > a[1] * a[2] && b[0] * b[3] > b[1] * b[2]) {
+        ca_val av = { CAV_T3D, 16 }, bv = { CAV_T3D, 16 }, value;
+        CATransform3D from = CATransform3DMakeAffineTransform((CGAffineTransform){a[0], a[1], a[2], a[3], a[4], a[5]});
+        CATransform3D to = CATransform3DMakeAffineTransform((CGAffineTransform){b[0], b[1], b[2], b[3], b[4], b[5]});
+        memcpy(av.v, &from, sizeof from); memcpy(bv.v, &to, sizeof to);
+        ca_val_lerp(&av, &bv, p, &value);
+        memcpy(&from, value.v, sizeof from);
+        CGAffineTransform result = CATransform3DGetAffineTransform(from);
+        memcpy(t->cur, &result, sizeof result);
+        return;
+    }
+    for (int i = 0; i < t->n; i++) t->cur[i] = a[i] + (b[i] - a[i]) * p;
+}
 
 /* keyframed track at clock time `now` (segments linear, or discrete jumps); YES once past its end */
 static BOOL kf_eval(anim_track *t, double now) {
@@ -1584,6 +1879,12 @@ static BOOL kf_eval(anim_track *t, double now) {
     return done;
 }
 
+/* A scrubbable track follows its timeline's clock, including when it stops between display ticks. */
+static void timeline_eval(anim_track *t, double now) {
+    if (t->keyframed) { kf_eval(t, now); return; }
+    double el = fmin(t->dur, fmax(0, now - t->start));
+    lerp(t, t->from, t->to, el <= 0 ? 0 : el >= t->dur ? 1 : timing(t, el / t->dur, el));
+}
 static BOOL timeline_running(__IsimTimeline *tl) { return tl && !tl->paused && !tl->done; }
 static void timeline_finish(__IsimTimeline *tl, int position);
 
@@ -1607,13 +1908,9 @@ BOOL isim_ui_animations_tick(void) {
             __IsimTimeline *tl = t->group ? ((__IsimAnimationGroup *)t->group)->timeline : nil;
             double now = tl ? tl_now(tl) : real;
             BOOL done = NO;
-            if (t->keyframed) {
-                done = kf_eval(t, now);
-                if (tl) done = NO;
-            } else if (tl) {                                       /* scrubbable: clamp to the track's span, never done by itself */
-                double el = fmin(t->dur, fmax(0, now - t->start));
-                lerp(t, t->from, t->to, el <= 0 ? 0 : el >= t->dur ? 1 : timing(t, el / t->dur, el));
-            } else {
+            if (tl) timeline_eval(t, now);
+            else if (t->keyframed) done = kf_eval(t, now);
+            else {
                 double el = now - t->start;
                 if (el < 0) { viewActive = YES; continue; }          /* delayed: still at its start value */
                 double cycle = t->dur, p, x;
@@ -1675,7 +1972,8 @@ static void animate_ctx(anim_ctx ctx, void (^animations)(void), void (^completio
         if (tl) { if (!tl->groups) tl->groups = [NSMutableArray array]; [tl->groups addObject:g]; return; }   /* completes with the timeline */
         void (^c)(BOOL) = g->completion; g->completion = nil; [live_groups removeObject:g];
         double wait = ctx.keyframe ? ctx.kfBase + ctx.kfTotal - isim_time() : ctx.delay;
-        if (c) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fmax(0, wait) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ c(YES); });
+        BOOL completed = !g->interrupted;
+        if (c) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fmax(0, wait) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ c(completed); });
     }
 }
 void isim_ui_animate(double duration, double delay, UIViewAnimationOptions o, int springy, double damping, double velocity,
@@ -1758,6 +2056,7 @@ static void anim_apply_model(UIView *v, int key, const double *x) {
    removed tracks are remembered for isim_ui_timeline_settle) */
 static void timeline_finish(__IsimTimeline *tl, int position) {
     if (tl->done) return;
+    double now = tl_now(tl);
     tl->done = YES;
     [timelines removeObjectIdenticalTo:tl];
     NSMutableArray *groups = [NSMutableArray array];
@@ -1768,7 +2067,7 @@ static void timeline_finish(__IsimTimeline *tl, int position) {
             if (!t->active) continue;
             __IsimAnimationGroup *g = t->group;
             if (g->timeline != tl) { still = YES; continue; }
-            if (t->keyframed) kf_eval(t, tl_now(tl));
+            if (position == 2) timeline_eval(t, now);
             double from[6], to[6], cur[6]; int n = t->n;
             memcpy(from, t->from, sizeof from); memcpy(cur, t->cur, sizeof cur);
             memcpy(to, t->keyframed && t->nkf ? t->kfTo[t->nkf - 1] : t->to, sizeof to);

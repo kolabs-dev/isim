@@ -21,6 +21,7 @@ struct _TextExtras {
     var kerning: CGFloat? = nil
     var baseline: CGFloat? = nil
     var design: Font.Design? = nil
+    var width: Font.Width? = nil
     var tabularDigits = false
     var link: URL? = nil
     var markdown = true
@@ -48,6 +49,7 @@ struct _TextEnvStyle {
     var kerning: CGFloat? = nil
     var baseline: CGFloat? = nil
     var design: Font.Design? = nil
+    var width: Font.Width? = nil
     var textCase: Text.Case? = nil
     var truncation: Text.TruncationMode = .tail
     var minimumScale: CGFloat = 1
@@ -90,7 +92,7 @@ extension Text {
     var _flatParts: [Text] {
         // a plain sum (no styling of its own) splices its parts; a styled one stays a group
         if let p = _x.parts, font == nil, color == nil, weight == nil, !italicFlag, _x.underline == nil, _x.strike == nil,
-           _x.kerning == nil, _x.baseline == nil, _x.design == nil, !_x.tabularDigits { return p }
+           _x.kerning == nil, _x.baseline == nil, _x.design == nil, _x.width == nil, !_x.tabularDigits { return p }
         return [self]
     }
 
@@ -104,7 +106,7 @@ extension Text {
     public func monospaced(_ isActive: Bool = true) -> Text { var t = self; t._x.design = isActive ? .monospaced : .default; return t }
     public func monospacedDigit() -> Text { var t = self; t._x.tabularDigits = true; return t }
     public func fontDesign(_ design: Font.Design?) -> Text { var t = self; t._x.design = design; return t }
-    public func fontWidth(_ width: Font.Width?) -> Text { self }
+    public func fontWidth(_ width: Font.Width?) -> Text { var t = self; t._x.width = width; return t }
     public func textScale(_ scale: Text.Scale, isEnabled: Bool = true) -> Text { self }
     public struct Scale: Hashable, Sendable { let id: Int; public static let `default` = Scale(id: 0), secondary = Scale(id: 1) }
 }
@@ -311,7 +313,7 @@ struct _TextRun {
 /// Inherited text attributes (outer Text, then the view environment).
 struct _TextInherit {
     var font: Font?, color: Color?, weight: Font.Weight?, italic = false
-    var underline: _TextLine?, strike: _TextLine?, kerning: CGFloat?, baseline: CGFloat?, design: Font.Design?, tabularDigits = false
+    var underline: _TextLine?, strike: _TextLine?, kerning: CGFloat?, baseline: CGFloat?, design: Font.Design?, width: Font.Width?, tabularDigits = false
     var custom: [ObjectIdentifier: AnyHashable] = [:]
     func merged(with t: Text) -> _TextInherit {
         var m = self
@@ -325,6 +327,7 @@ struct _TextInherit {
         if let k = t._x.kerning { m.kerning = k }
         if let b = t._x.baseline { m.baseline = b }
         if let d = t._x.design { m.design = d }
+        if let w = t._x.width { m.width = w }
         if t._x.tabularDigits { m.tabularDigits = true }
         return m
     }
@@ -409,6 +412,7 @@ private let _listSecondary = Color("list-secondary") { UIColor { UIColor(white: 
         if let w = a.weight ?? env._textStyle.weight { f = f.weight(w) }
         if md.bold { f = f.weight(f.weight.value >= Font.Weight.bold.value ? .heavy : .emphasized) }
         if let d = a.design ?? env._textStyle.design { f.design = d }
+        if let width = a.width ?? env._textStyle.width { f = f.width(width) }
         if md.code { f.design = .monospaced }
         if a.tabularDigits || env._textStyle.tabularDigits { f.tabularDigits = true }
         let italic = a.italic || f.isItalic || env._textStyle.italic || md.italic
@@ -494,6 +498,7 @@ final class _PaintedTextNode: _Node {
         let n = _TextNode(path: ctx.path, text: runs.map(\.text).joined(), font: first.font, color: first.color, minLines: lines.0, maxLines: lines.1,
                           alignment: env.multilineTextAlignment)
         n.truncation = style.truncation; n.minimumScale = style.minimumScale; n.tightening = style.tightening
+        n.vibrancy = _secondaryVibrancy(first.color, env)
         n.contentTransition = env._contentTransition
         return n
     }
@@ -502,23 +507,63 @@ final class _PaintedTextNode: _Node {
     return _RichTextNode(path: ctx.path, runs: runs, maxLines: lines.1, minLines: lines.0, alignment: env.multilineTextAlignment, open: { open($0) })
 }
 
+/// In middle truncation the two surviving runs are shaped independently of
+/// the inserted ellipsis. Keep its UTF-16 offset so literal ellipses still kern.
+struct _FittedText {
+    let string: String
+    var middleEllipsis: Int? = nil
+    @MainActor func apply(to label: UILabel) {
+        guard let middleEllipsis else { label.text = string; return }
+        let marked = NSMutableAttributedString(string: string)
+        marked.addAttribute(.kern, value: 0, range: NSRange(location: middleEllipsis, length: 1))
+        label.attributedText = marked
+    }
+}
+
 /// Shortens a one-line string to fit `width` with an ellipsis at the head, middle or tail.
-@MainActor func _truncate(_ s: String, font: UIFont, width: CGFloat, mode: Text.TruncationMode) -> String {
+@MainActor func _truncate(_ s: String, font: UIFont, width: CGFloat, mode: Text.TruncationMode) -> _FittedText {
     let l = _measureLabel
     l.font = font; l.numberOfLines = 1
     func w(_ x: String) -> CGFloat { l.text = x; return l.sizeThatFits(CGSize(width: 0, height: 1e6)).width }
-    if width <= 0 || w(s) <= width + 0.5 { return s }
+    let modern = _isimGlassLook, room = width + (modern ? 0.01 : 0.5)
+    if width <= 0 || w(s) <= room { return _FittedText(string: s) }
+    func fits(_ value: _FittedText) -> Bool {
+        value.apply(to: l)
+        return l.sizeThatFits(CGSize(width: 0, height: 1e6)).width <= room
+    }
     let chars = Array(s)
-    var lo = 0, hi = chars.count, best = "…"
-    while lo <= hi {
-        let keep = (lo + hi) / 2
-        let cand: String
+    func candidate(_ keep: Int) -> _FittedText {
         switch mode {
-        case .head: cand = "…" + String(chars.suffix(keep))
-        case .tail: cand = String(chars.prefix(keep)) + "…"
-        case .middle: cand = String(chars.prefix((keep + 1) / 2)) + "…" + String(chars.suffix(keep / 2))
+        case .head: return _FittedText(string: "…" + String(chars.suffix(keep)))
+        case .tail: return _FittedText(string: String(chars.prefix(keep)) + "…")
+        case .middle:
+            var left = (keep + 1) / 2
+            if modern {
+                // Merge the two ends by cumulative advance, breaking ties in
+                // favour of the prefix. The split depends only on the count, so
+                // fitting again at the measured width keeps the same text.
+                var lo = 0, hi = keep
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if w(String(chars.prefix(mid + 1))) <= w(String(chars.suffix(keep - mid))) { lo = mid + 1 }
+                    else { hi = mid }
+                }
+                left = lo
+            }
+            let prefix = String(chars.prefix(left))
+            return _FittedText(string: prefix + "…" + String(chars.suffix(keep - left)),
+                               middleEllipsis: modern && left > 0 && left < keep ? prefix.utf16.count : nil)
         }
-        if w(cand) <= width + 0.5 { best = cand; lo = keep + 1 } else { hi = keep - 1 }
+    }
+    var lo = 0, hi = chars.count, best = _FittedText(string: "…")
+    if mode == .middle && modern {
+        // Bound the extra measurements by the visible text in a long string.
+        hi = min(1, chars.count)
+        while hi < chars.count && fits(candidate(hi)) { lo = hi; hi = min(2 * hi, chars.count) }
+    }
+    while lo <= hi {
+        let keep = (lo + hi) / 2, cand = candidate(keep)
+        if fits(cand) { best = cand; lo = keep + 1 } else { hi = keep - 1 }
     }
     return best
 }
@@ -534,7 +579,8 @@ final class _RichTextNode: _Node {
     var pieces: [Piece] = []
     var placed: [Placed] = []
     var placedLines: [PlacedLine] = []
-    var truncated = false, shown = 0            // the pieces on the lines there is room for
+    var hidden: ArraySlice<Piece> = []         // pieces after the last visible line, for truncation
+    var truncated: Bool { !hidden.isEmpty }
     var plain: String { runs.map(\.text).joined() }
     init(path: String, runs: [_TextRun], maxLines: Int?, minLines: Int?, alignment: TextAlignment, open: @escaping (URL) -> Void) {
         self.runs = runs; self.maxLines = maxLines; self.minLines = minLines; self.alignment = alignment; self.open = open
@@ -583,8 +629,45 @@ final class _RichTextNode: _Node {
     /// the space between two lines: the text style's leading and lineSpacing
     var leading: CGFloat { _isimGlassLook ? runs.map(\.font.leading).max() ?? 0 : 0 }
     static func up(_ v: CGFloat) -> CGFloat { _isimGlassLook ? (v * _pixels - 0.02).rounded(.up) * (1 / _pixels) : ceil(v) }
+    /// A word wider than a whole line must itself wrap. Keep the source pieces intact:
+    /// a stack can try several widths before placing the text. Split only at Character
+    /// boundaries, measuring each prefix as a unit so it keeps its shaping and tracking.
+    private func pieces(fitting width: CGFloat?) -> [Piece] {
+        guard _isimGlassLook, let width, width > 0,
+              pieces.contains(where: { $0.width > width + 0.5 }) else { return pieces }
+        // Double up to the first prefix that doesn't fit, then bisect. Always advance
+        // by at least one character, even if a single glyph is wider than the line.
+        func prefixLength(_ chars: ArraySlice<Character>, _ run: _TextRun) -> Int {
+            func fits(_ n: Int) -> Bool { Self.width(String(chars.prefix(n)), run) <= width + 0.5 }
+            var lo = 1, hi = min(2, chars.count)
+            while hi < chars.count, fits(hi) { lo = hi; hi = min(2 * hi, chars.count) }
+            while lo < hi {
+                let n = (lo + hi + 1) / 2
+                if fits(n) { lo = n } else { hi = n - 1 }
+            }
+            return lo
+        }
+        var out: [Piece] = []
+        let limit = maxLines ?? 0
+        var breaks = 0
+        for p in pieces {
+            guard p.width > width + 0.5, runs[p.run].image == nil else { out.append(p); continue }
+            var chars = ArraySlice(p.text)
+            while !chars.isEmpty {
+                // Leave a hidden suffix whole for the truncating label.
+                let n = limit > 0 && breaks >= limit ? chars.count : prefixLength(chars, runs[p.run])
+                let text = String(chars.prefix(n)), last = n == chars.count
+                out.append(Piece(run: p.run, text: text, width: Self.width(text, runs[p.run]), hasBreak: !last || p.hasBreak,
+                                 trailingSpace: last ? p.trailingSpace : 0, start: p.start + chars.startIndex))
+                if !last { breaks += 1 }
+                chars = chars.dropFirst(n)
+            }
+        }
+        return out
+    }
     /// Breaks the pieces into lines no wider than `maxWidth`.
-    func layout(_ maxWidth: CGFloat?) -> (lines: [[Int]], widths: [CGFloat], heights: [CGFloat]) {
+    func layout(_ maxWidth: CGFloat?) -> (pieces: [Piece], lines: [[Int]], widths: [CGFloat], heights: [CGFloat]) {
+        let pieces = pieces(fitting: maxWidth)
         var lines: [[Int]] = [[]], widths: [CGFloat] = [0], ends: [CGFloat] = [0]
         for (i, p) in pieces.enumerated() {
             let cur = lines.count - 1
@@ -600,11 +683,11 @@ final class _RichTextNode: _Node {
         if lines.count > 1, lines.last!.isEmpty, !(pieces.last?.hasBreak ?? false) { lines.removeLast(); widths.removeLast() }
         if let m = maxLines, m > 0, lines.count > m { lines = Array(lines.prefix(m)); widths = Array(widths.prefix(m)) }
         let heights = lines.map { l in l.map { lineHeight(runs[pieces[$0].run]) }.max() ?? (runs.first.map { lineHeight($0) } ?? 20) }
-        return (lines, widths, heights)
+        return (pieces, lines, widths, heights)
     }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         let mw = p.width.flatMap { $0 >= 1e6 ? nil : $0 }
-        let (lines, widths, heights) = layout(mw)
+        let (pieces, lines, widths, heights) = layout(mw)
         var h = heights.reduce(0, +)
         if let mn = minLines, heights.count < mn { h += CGFloat(mn - heights.count) * (heights.last ?? 20) }
         h += leading * CGFloat(max(0, max(heights.count, minLines ?? 0) - 1))
@@ -614,7 +697,7 @@ final class _RichTextNode: _Node {
     }
     override func place(_ rect: CGRect) {
         frame = rect
-        var (lines, widths, heights) = layout(rect.width)
+        var (pieces, lines, widths, heights) = layout(rect.width)
         // like a label, only the lines there is room for, at least one
         var fits = 1, bottom = heights[0]
         let gap = leading
@@ -624,8 +707,7 @@ final class _RichTextNode: _Node {
         }
         lines.removeSubrange(fits...); widths.removeSubrange(fits...); heights.removeSubrange(fits...)
         placed = []
-        shown = lines.reduce(0) { $0 + $1.count }
-        truncated = shown < pieces.count
+        hidden = pieces.dropFirst(lines.reduce(0) { $0 + $1.count })
         placedLines = []
         var y: CGFloat = 0
         for (li, line) in lines.enumerated() {
@@ -653,7 +735,8 @@ final class _RichTextNode: _Node {
         v.node = self
         v.isUserInteractionEnabled = runs.contains { $0.link != nil }
         v.rebuild(placed, runs)
-        v.clipsToBounds = frame.width <= 0
+        // Even one indivisible character can be too wide for a squeezed label.
+        v.clipsToBounds = frame.width <= 0 || (_isimGlassLook && placed.contains { $0.frame.width > frame.width + 0.5 })
         return v
     }
 }
@@ -735,8 +818,12 @@ final class _SUIRichLabel: UILabel {
             l.font = runs[s.first.run].font; l.textColor = runs[s.first.run].color
             l.lineBreakMode = .byClipping
             if i == strings.count - 1, !apart, let node, node.truncated {       // the rest of the text, for the ellipsis
-                for p in node.pieces.dropFirst(node.shown) where !p.text.isEmpty && runs[p.run].image == nil {
-                    s.text.append(NSAttributedString(string: " " + p.text, attributes: attributes(runs[p.run])))
+                var end = s.end
+                for p in node.hidden where !p.text.isEmpty && runs[p.run].image == nil {
+                    // A split word continues without a space. Preserve actual gaps between words.
+                    let gap = String(repeating: " ", count: max(0, p.start - end))
+                    s.text.append(NSAttributedString(string: gap + p.text, attributes: attributes(runs[p.run])))
+                    end = p.start + p.text.count
                 }
                 l.frame.size.width = node.frame.width - s.first.frame.minX
                 l.lineBreakMode = _tailMode(l.frame.width, l.font)
@@ -766,7 +853,7 @@ extension View {
     public func italic(_ isActive: Bool = true) -> some View { _env { if isActive { $0._textStyle.italic = true } } }
     public func fontWeight(_ weight: Font.Weight?) -> some View { _env { $0._textStyle.weight = weight } }
     public func fontDesign(_ design: Font.Design?) -> some View { _env { $0._textStyle.design = design } }
-    public func fontWidth(_ width: Font.Width?) -> some View { self }
+    public func fontWidth(_ width: Font.Width?) -> some View { _env { $0._textStyle.width = width } }
     public func monospaced(_ isActive: Bool = true) -> some View { _env { $0._textStyle.design = isActive ? .monospaced : nil } }
     public func underline(_ isActive: Bool = true, pattern: Text.LineStyle.Pattern = .solid, color: Color? = nil) -> some View {
         _env { $0._textStyle.underline = _TextLine(active: isActive, color: color) }
@@ -827,7 +914,13 @@ struct _ImageScaleKey: EnvironmentKey { static var defaultValue: Image.Scale { .
 struct _SymbolVariantsKey: EnvironmentKey { static var defaultValue: SymbolVariants { .none } }
 struct _SymbolRenderingKey: EnvironmentKey { static var defaultValue: SymbolRenderingMode? { nil } }
 extension EnvironmentValues {
-    public var imageScale: Image.Scale { get { self[_ImageScaleKey.self] } set { self[_ImageScaleKey.self] = newValue } }
+    public var imageScale: Image.Scale {
+        get { self[_ImageScaleKey.self] }
+        set {
+            if _inToolbar { self[_ToolbarDefaults.self]?.imageScale = nil }
+            self[_ImageScaleKey.self] = newValue
+        }
+    }
     public var symbolVariants: SymbolVariants { get { self[_SymbolVariantsKey.self] } set { self[_SymbolVariantsKey.self] = newValue } }
     public var symbolRenderingMode: SymbolRenderingMode? { get { self[_SymbolRenderingKey.self] } set { self[_SymbolRenderingKey.self] = newValue } }
 }
@@ -846,28 +939,34 @@ extension View {
     public func foregroundStyle<S1: ShapeStyle, S2: ShapeStyle>(_ primary: S1, _ secondary: S2) -> some View {
         _modify { ctx, c in
             let env = ctx.environment
-            return _resolve(c, ctx.child("e").with { $0._foreground = _color(of: primary, env); $0._palette = [_color(of: primary, env), _color(of: secondary, env)] })
+            let colors = [_color(of: primary, env), _color(of: secondary, env)]
+            return _resolve(c, ctx.child("e").with { $0._foreground = colors[0]; $0._palette = colors })
         }
     }
     public func foregroundStyle<S1: ShapeStyle, S2: ShapeStyle, S3: ShapeStyle>(_ primary: S1, _ secondary: S2, _ tertiary: S3) -> some View {
         _modify { ctx, c in
             let env = ctx.environment
-            return _resolve(c, ctx.child("e").with {
-                $0._foreground = _color(of: primary, env); $0._palette = [_color(of: primary, env), _color(of: secondary, env), _color(of: tertiary, env)]
-            })
+            let colors = [_color(of: primary, env), _color(of: secondary, env), _color(of: tertiary, env)]
+            return _resolve(c, ctx.child("e").with { $0._foreground = colors[0]; $0._palette = colors })
         }
     }
 }
 /// A symbol configuration and whether it supplies all colours without a foreground tint.
 @MainActor func _symbolRendering(_ base: UIImage.SymbolConfiguration, _ mode: SymbolRenderingMode?, _ env: EnvironmentValues) -> (UIImage.SymbolConfiguration, Bool) {
     let fg = (env._ink).uiColor
-    switch mode?.id {
+    // Multiple foreground styles imply palette rendering unless an explicit mode wins.
+    // An inner foreground colour can override a palette inherited from a container.
+    let palette = env._palette.flatMap { !_isimGlassLook || $0.first == env._foreground ? $0 : nil }
+    let effective = mode ?? (_isimGlassLook && palette != nil ? .palette : nil)
+    switch effective?.id {
+    // An explicit monochrome choice suppresses an automatic background layer.
+    case 0: return (base.applying(UIImage.SymbolConfiguration.preferringMonochrome()), false)
     // UIKit uses the foreground tint when the symbol has no multicolor variant.
     case 1: return (base.applying(UIImage.SymbolConfiguration.preferringMulticolor()), false)
     case 2: return (base.applying(UIImage.SymbolConfiguration(hierarchicalColor: fg)), true)
     case 3:
         // palette: the foreground styles' colours (one style: its colour for every layer)
-        let colors = env._palette?.map(\.uiColor) ?? [fg]
+        let colors = palette?.map(\.uiColor) ?? [fg]
         return (base.applying(UIImage.SymbolConfiguration(paletteColors: colors)), true)
     default: return (base, false)
     }
@@ -904,7 +1003,13 @@ struct _CalendarKey: EnvironmentKey { static var defaultValue: Calendar { Calend
 struct _TimeZoneKey: EnvironmentKey { static var defaultValue: TimeZone { TimeZone.current } }
 struct _ContrastKey: EnvironmentKey { static var defaultValue: ColorSchemeContrast { UIAccessibility.isDarkerSystemColorsEnabled ? .increased : .standard } }
 extension EnvironmentValues {
-    public var dynamicTypeSize: DynamicTypeSize { get { self[_DynamicTypeKey.self] } set { self[_DynamicTypeKey.self] = newValue } }
+    public var dynamicTypeSize: DynamicTypeSize {
+        get { self[_DynamicTypeKey.self] }
+        set {
+            if _inToolbar { self[_ToolbarDefaults.self]?.textSize = nil }
+            self[_DynamicTypeKey.self] = newValue
+        }
+    }
     public var calendar: Calendar { get { self[_CalendarKey.self] } set { self[_CalendarKey.self] = newValue } }
     public var timeZone: TimeZone { get { self[_TimeZoneKey.self] } set { self[_TimeZoneKey.self] = newValue } }
     public var colorSchemeContrast: ColorSchemeContrast { get { self[_ContrastKey.self] } set { self[_ContrastKey.self] = newValue } }

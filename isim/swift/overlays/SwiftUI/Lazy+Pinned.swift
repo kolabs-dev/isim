@@ -226,6 +226,10 @@ final class _LazyGridNode: _Node {
             }
         }
         main += spacing * CGFloat(max(0, count - 1))
+        // Adapted: LazyVGrid reports a whole-point content height. Round outward
+        // only once, leaving fractional row heights and gaps intact in place().
+        // Sum roundoff just above an integral point must not add another point.
+        if _isimGlassLook, axis == .vertical { main = _wholePixels(main).rounded(.up) }
         return axis == .vertical ? CGSize(width: max(width, totalTracks(ts)), height: main) : CGSize(width: main, height: max(width, totalTracks(ts)))
     }
     override func place(_ rect: CGRect) {
@@ -264,7 +268,7 @@ final class _LazyGridNode: _Node {
         }
     }
     override func mountChildren(_ g: _Graph, in view: UIView) {
-        for (i, c) in items.enumerated() { g.mount(c, in: view, order: i) }
+        g.mountSiblings(items, in: view)
         if !pinned.isEmpty { _registerPins(_sectionPins(children, pinned, axis: axis, host: view, g), from: view, horizontal: axis == .horizontal, g) }
     }
 }

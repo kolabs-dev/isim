@@ -47,5 +47,5 @@ def test_renderer(renderer, name, tmp_path, device_data):
         (tmp_path / "share").mkdir()
         (tmp_path / "share/fonts").symlink_to(fonts)
         env["EXPECT_UI_FACES"] = "1"
-    for version in (("26.0", "27.0") if name in ("clip", "composite", "glass") else ("26.0",)):
+    for version in (("26.0", "27.0", "27.3.1") if name in ("clip", "composite", "glass") else ("26.0",)):
         subprocess.run([exe], env=dict(env, ISIM_OS_VERSION=version), check=True)

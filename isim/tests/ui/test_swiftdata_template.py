@@ -41,8 +41,7 @@ def test_swiftdata_template(launch):
     # Edit, then delete the first row (onDelete -> modelContext.delete)
     app.wait_for(label="Edit").tap()
     app.wait_for(label="Done")
-    first = rows(app)[0]
-    app.tap(first.x + 18, first.y + first.h / 2)                       # the red delete control
+    app.wait_tap_id("row-delete-0")                                  # the minus button, separate from the date label
     app.wait_view(r"text=Delete\b")
     app.tap_text("Delete")
     app.wait_log(r"^sd items 1$", count=2)                              # back to one item

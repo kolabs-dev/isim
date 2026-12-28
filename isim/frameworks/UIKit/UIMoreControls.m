@@ -4,11 +4,9 @@
 #include <math.h>
 
 static UIColor *tint_of(UIView *v) { return v.tintColor ?: UIColor.systemBlueColor; }
-static BOOL track_fill;         /* fill() draws a shape with smooth edges rather than a layer on whole pixels */
 static void fill(UIColor *c, double x, double y, double w, double h, double r, double alpha) {
-    double rgba[4]; isim_ui_rgba(c, rgba); rgba[3] *= alpha;
-    if (track_fill) { isim_path_begin(); isim_path_rect(x, y, w, h, r); isim_path_fill(rgba); isim_path_begin(); }
-    else isim_gfx_fill_rounded(x, y, w, h, r, rgba);
+    double rgba[4]; isim_ui_paint_rgba(c, rgba); rgba[3] *= alpha;
+    isim_gfx_fill_rounded(x, y, w, h, r, rgba);
 }
 
 /* r with its edges on whole device pixels, where Core Animation puts a plain layer's edges */
@@ -25,6 +23,45 @@ static CGRect on_pixels(UIView *v, CGRect r) {
 }
 
 /* ================= UISlider ================= */
+/* Round caps are paths. Integrate the straight part of the rail in
+   device space so a fractional edge covers the same fraction on either
+   side, including inside a curved parent clip. Use the active CTM, not
+   the window scale: a bitmap, preview or animated layer can differ. */
+static void slider_fill(BOOL smooth, UIColor *color, double x, double y, double w, double h, double r, double alpha) {
+    if (!smooth) { fill(color, x, y, w, h, r, alpha); return; }
+    if (!(w > 0 && h > 0)) return;
+    double rgba[4]; isim_ui_paint_rgba(color, rgba); rgba[3] *= alpha;
+    CGAffineTransform m = CGContextGetCTM(isim_cg_current_context());
+    if (!m.b && !m.c && m.a > 0 && m.d && w > 2 * h) {
+        double left = (ceil((x + h) * m.a + m.tx) - m.tx) / m.a;
+        double right = (floor((x + w - h) * m.a + m.tx) - m.tx) / m.a;
+        double y0 = y * m.d + m.ty, y1 = (y + h) * m.d + m.ty;
+        double top = fmin(y0, y1), bottom = fmax(y0, y1);
+        if (left < right && floor(bottom) >= ceil(top)) {
+            /* The joins with the caps fall on whole pixels. */
+            isim_gfx_save();
+            isim_path_begin();
+            isim_path_rect(x - h, y - h, left - x + h, 3 * h, 0);
+            isim_path_rect(right, y - h, x + w + h - right, 3 * h, 0);
+            isim_gfx_clip_path();
+            isim_path_begin(); isim_path_rect(x, y, w, h, r); isim_path_fill(rgba);
+            isim_gfx_restore();
+            double edges[] = { floor(top), ceil(top), floor(bottom), ceil(bottom) };
+            double opacity = rgba[3];
+            for (int i = 0; i < 3; i++) {
+                double a = edges[i], b = edges[i + 1];
+                if (a >= b) continue;
+                double local = ((m.d > 0 ? a : b) - m.ty) / m.d;
+                rgba[3] = opacity * (fmin(b, bottom) - fmax(a, top)) / (b - a);
+                isim_gfx_fill_rounded(left, local, right - left, (b - a) / fabs(m.d), 0, rgba);
+            }
+            isim_path_begin();
+            return;
+        }
+    }
+    isim_path_begin(); isim_path_rect(x, y, w, h, r); isim_path_fill(rgba); isim_path_begin();
+}
+
 /* iOS 17/18: 4 pt track, 28 pt round white thumb. iOS 26/27 (Liquid Glass): 6 pt track, a 37 x 24 white capsule thumb
    that turns into clear glass and grows while dragged; stepped sliders (trackConfiguration) show tick dots; the
    thumbless style is a thicker track the finger drags anywhere. */
@@ -243,26 +280,36 @@ static CGRect slider_value_rect(UIImage *image, CGRect bounds, BOOL right) {
     CGRect lead = CGRectMake(tr.origin.x, tr.origin.y, fmax(0, tx - tr.origin.x), tr.size.height);
     CGRect trail = CGRectMake(tx, tr.origin.y, fmax(0, CGRectGetMaxX(tr) - tx), tr.size.height);
     CGRect minR = rtl ? trail : lead, maxR = rtl ? lead : trail;
-    /* The track is a rounded shape in a clip of the same shape, so its edge is smoothed twice (Cairo skips a clip that is what it fills, but not for a group). */
-    BOOL twice = [self _glassLook] && !maxI && !minI;
-    if (twice) { isim_gfx_save(); isim_gfx_clip_rounded(tr.origin.x, tr.origin.y, tr.size.width, tr.size.height, rad); isim_gfx_push_group(); track_fill = YES; }
+    /* Resolve the rail and its mask independently. Combining their
+       clips makes the edge too opaque, especially on fractional rows. */
+    BOOL smooth = [self _glassLook] && !maxI && !minI;
+    if (smooth) {
+        isim_gfx_save();
+        isim_gfx_clip_rounded(tr.origin.x - 1, tr.origin.y - 1, tr.size.width + 2, tr.size.height + 2, 0);
+        isim_gfx_push_group();
+    }
     if (maxI) [maxI _isim_drawInRect:maxR tint:nil alpha:alpha];
-    else fill(maxC, tr.origin.x, tr.origin.y, tr.size.width, tr.size.height, rad, alpha);
+    else slider_fill(smooth, maxC, tr.origin.x, tr.origin.y, tr.size.width, tr.size.height, rad, alpha);
     UISliderTrackConfiguration *c = _trackConfiguration;
     if (c && (c.minimumEnabledValue > 0 || c.maximumEnabledValue < 1)) {   /* outside the enabled range: dimmer */
         double x0 = tr.origin.x + tr.size.width * c.minimumEnabledValue, x1 = tr.origin.x + tr.size.width * c.maximumEnabledValue;
         if (rtl) { double a0 = CGRectGetMaxX(tr) - (x1 - tr.origin.x), a1 = CGRectGetMaxX(tr) - (x0 - tr.origin.x); x0 = a0; x1 = a1; }
         UIColor *bg = UIColor.systemBackgroundColor;
-        if (x0 > tr.origin.x) fill(bg, tr.origin.x, tr.origin.y, x0 - tr.origin.x, tr.size.height, rad, 0.55 * alpha);
-        if (x1 < CGRectGetMaxX(tr)) fill(bg, x1, tr.origin.y, CGRectGetMaxX(tr) - x1, tr.size.height, rad, 0.55 * alpha);
+        if (x0 > tr.origin.x) slider_fill(smooth, bg, tr.origin.x, tr.origin.y, x0 - tr.origin.x, tr.size.height, rad, 0.55 * alpha);
+        if (x1 < CGRectGetMaxX(tr)) slider_fill(smooth, bg, x1, tr.origin.y, CGRectGetMaxX(tr) - x1, tr.size.height, rad, 0.55 * alpha);
     }
     if (minI) [minI _isim_drawInRect:minR tint:nil alpha:alpha];
     else if (c && c.neutralValue > 0) {                                  /* the fill runs from the neutral value to the value */
         double nf = c.neutralValue; if (rtl) nf = 1 - nf;
         double nx = tr.origin.x + nf * tr.size.width, x0 = fmin(nx, tx), x1 = fmax(nx, tx);
-        fill(minC, x0, tr.origin.y, x1 - x0, tr.size.height, rad, alpha);
-    } else fill(minC, minR.origin.x, tr.origin.y, minR.size.width + (rtl ? 0 : rad), tr.size.height, rad, alpha);
-    if (twice) { isim_gfx_pop_group(1); isim_gfx_restore(); track_fill = NO; }
+        slider_fill(smooth, minC, x0, tr.origin.y, x1 - x0, tr.size.height, rad, alpha);
+    } else slider_fill(smooth, minC, minR.origin.x, tr.origin.y, minR.size.width + (rtl ? 0 : rad), tr.size.height, rad, alpha);
+    if (smooth) {
+        isim_gfx_push_group();
+        slider_fill(YES, UIColor.whiteColor, tr.origin.x, tr.origin.y, tr.size.width, tr.size.height, rad, 1);
+        isim_gfx_pop_group_masked(1);
+        isim_gfx_restore();
+    }
     if (c.ticks.count && !minI && !maxI) {                             /* stepped slider: tick dots on the track */
         double dot = fmin(4, tr.size.height - 2);
         for (UISliderTick *t in c.ticks) {
@@ -283,7 +330,7 @@ static CGRect slider_value_rect(UIImage *image, CGRect bounds, BOOL right) {
             return;
         }
         double tc[4], shadow[4] = { 0, 0, 0, .14 * alpha };
-        isim_ui_rgba(_thumbTintColor ?: UIColor.whiteColor, tc);
+        isim_ui_paint_rgba(_thumbTintColor ?: UIColor.whiteColor, tc);
         isim_gfx_save();
         isim_gfx_clip_rounded(th.origin.x - 16, th.origin.y - 16, th.size.width + 32, th.size.height + 34, 0);
         isim_gfx_push_group();
@@ -297,7 +344,7 @@ static CGRect slider_value_rect(UIImage *image, CGRect bounds, BOOL right) {
     double shadow[4] = { 0, 0, 0, 0.12 * alpha };
     isim_gfx_fill_ellipse(cx - 14.5, cy - 13.5, 29, 29, shadow);
     double ring[4] = { 0, 0, 0, 0.06 }; isim_gfx_fill_ellipse(cx - 14.5, cy - 14.5, 29, 29, ring);
-    double tc[4]; isim_ui_rgba(_thumbTintColor ?: UIColor.whiteColor, tc);
+    double tc[4]; isim_ui_paint_rgba(_thumbTintColor ?: UIColor.whiteColor, tc);
     isim_gfx_fill_ellipse(cx - 14, cy - 14, 28, 28, tc);
 }
 @end
@@ -307,7 +354,7 @@ static double stepper_width(void) { return isim_ui_glass() ? 93 : 94; }
 /* Draw each sign as a single path. A layer's pixel clip cuts off fractional edges, and painting the two
    bars separately applies a disabled plus's translucent colour twice where they cross. */
 static void stepper_sign(double x, double y, double length, double line, BOOL plus, UIColor *color, double alpha) {
-    double rgba[4]; isim_ui_rgba(color, rgba); rgba[3] *= alpha;
+    double rgba[4]; isim_ui_paint_rgba(color, rgba); rgba[3] *= alpha;
     isim_path_begin();
     isim_path_rect(x - length / 2, y - line / 2, length, line, line / 2);
     if (plus) isim_path_rect(x - line / 2, y - length / 2, line, length, line / 2);
@@ -358,20 +405,27 @@ static void stepper_sign(double x, double y, double length, double line, BOOL pl
 
 /* ================= UISegmentedControl ================= */
 const NSInteger UISegmentedControlNoSegment = -1;
-/* iOS 26's pill behind the segments is stretched from its two ends: they stay where the control is, with smooth edges, while
-   the straight part between them covers whole pixels. */
+/* A resizable, pixel-aligned track is clipped to the continuous outline of
+   its layer. Only its two end caps receive that extra antialiasing. */
 static void fill_pill(UIView *v, UIColor *color) {
     CGRect b = v.bounds, on = on_pixels(v, b);
-    double px = 1 / fmax(1, UIScreen.mainScreen.scale), r = b.size.height / 2, end = fmin(round(1.528665 * r / px) * px, b.size.width / 2);
+    if (CGRectIsEmpty(b) || CGRectIsEmpty(on)) return;
+    double px = 1 / fmax(1, UIScreen.mainScreen.scale), r = b.size.height / 2;
+    double end = fmin(round(1.528665 * r / px) * px, on.size.width / 2);
     double rgba[4]; isim_ui_rgba(color, rgba);
+    isim_gfx_save();
+    isim_gfx_clip_rounded(b.origin.x, b.origin.y, b.size.width, b.size.height, r);
+    int curve = isim_gfx_corner_curve(2);
     for (int side = 0; side < 2; side++) {
         isim_gfx_save();
-        isim_gfx_clip_rounded(on.origin.x + (side ? on.size.width - end : -px), -px, end + px, b.size.height + 2 * px, 0);
-        isim_path_begin(); isim_path_corners(b.origin.x, b.origin.y, b.size.width, b.size.height, (double[4]){ r, r, r, r });
+        isim_gfx_clip_rounded(on.origin.x + (side ? on.size.width - end : -px), on.origin.y - px, end + px, on.size.height + 2 * px, 0);
+        isim_path_begin(); isim_path_rect(on.origin.x, on.origin.y, on.size.width, on.size.height, r);
         isim_path_fill(rgba); isim_path_begin();
         isim_gfx_restore();
     }
-    if (b.size.width > 2 * end) isim_gfx_fill_rounded(on.origin.x + end, on.origin.y, on.size.width - 2 * end, on.size.height, 0, rgba);
+    isim_gfx_corner_curve(curve);
+    isim_gfx_restore();
+    if (on.size.width > 2 * end) isim_gfx_fill_rounded(on.origin.x + end, on.origin.y, on.size.width - 2 * end, on.size.height, 0, rgba);
 }
 @implementation UISegmentedControl { NSMutableArray *_items; NSMutableSet<NSNumber *> *_disabled; UIView *_thumb; NSInteger _pressedIndex; NSMutableDictionary<NSNumber *, NSNumber *> *_widths;
     NSMutableDictionary<NSNumber *, NSDictionary *> *_titleAttrs; }
@@ -584,10 +638,9 @@ static UIColor *bitmap_color(UIColor *color) {
             if (![c isKindOfClass:[UIColor class]]) c = UIColor.labelColor;
             CGSize ts = isim_ui_measure([it description], f, r.size.width - 8, 1);
             CGRect at = CGRectMake(r.origin.x + isim_ui_centered(r.size.width, ts.width), r.origin.y + isim_ui_centered(r.size.height, ts.height), ts.width, ts.height);
-            isim_ui_draw_text([it description], f, c, at, NSTextAlignmentLeft, 1, a);
-            /* iOS 26 draws its own font here a little heavier (as at weights 455 and 540) but as wide as the regular and the
-               medium one: once more over it, for the pixels at the strokes' edges */
-            if (isim_ui_glass() && a == 1 && CGColorGetAlpha(c.CGColor) == 1 && !own) isim_ui_draw_text([it description], f, c, at, NSTextAlignmentLeft, 1, sel ? .5 : .85);
+            /* Modern segments give system titles a heavier stroke at their normal advance. */
+            IsimLabelStyle ink = isim_ui_glass() && !own ? IsimLabelGrade : 0;
+            isim_ui_draw_label([it description], f, c, at, NSTextAlignmentLeft, 1, a, ink);
         }
     }
 }
@@ -620,13 +673,30 @@ static UIColor *bitmap_color(UIColor *color) {
     }
     CGRect t = on_pixels(self, self.bounds), f = on_pixels(self, [self _barOfWidth:round(s.width * _progress)]);   /* the bar ends on a whole point */
     fill(_trackTintColor ?: (_progressViewStyle == UIProgressViewStyleBar ? UIColor.clearColor : (isim_ui_glass() ? UIColor.systemFillColor : UIColor.tertiarySystemFillColor)), t.origin.x, t.origin.y, t.size.width, t.size.height, r, 1);
-    if (f.size.width > 0) fill(_progressTintColor ?: tint_of(self), f.origin.x, f.origin.y, f.size.width, f.size.height, r, 1);
-    if (f.size.width > 0 && isim_ui_glass() && f.size.height > 0) {     /* the bar is a trace darker at its top (measured on a phone, in every colour) */
-        const double shade[8] = { 0, 0, 0, .02, 0, 0, 0, 0 }, at[2] = { 0, 1 };
-        isim_path_begin(); isim_path_rect(f.origin.x, f.origin.y, f.size.width, f.size.height, r);
-        isim_path_gradient(0, 0, (const double[]){ 0, f.origin.y, 0, CGRectGetMaxY(f) }, 2, at, shade, 1, 0, NULL);
-        isim_path_begin();
+    if (!(f.size.width > 0)) return;
+    UIColor *tint = _progressTintColor ?: tint_of(self);
+    if (!isim_ui_glass() || !(f.size.height > 0)) {
+        fill(tint, f.origin.x, f.origin.y, f.size.width, f.size.height, r, 1);
+        return;
     }
+    /* The bar is a trace darker at the top. Sample at device pixel
+       centres, limiting the table when the view is enlarged. */
+    const double depth = .02;
+    CGAffineTransform m = CGContextGetCTM(isim_cg_current_context());
+    enum { maxSamples = 32 };
+    int n = (int)fmin(maxSamples, fmax(2, round(f.size.height * hypot(m.c, m.d))));
+    double base[4], shade[4 * maxSamples], at[maxSamples];
+    if (isim_ui_shaded_ink(tint, base, depth, n, shade)) {
+        for (int i = 0; i < n; ++i) at[i] = (i + .5) / n;
+    } else {
+        isim_gfx_fill_rounded(f.origin.x, f.origin.y, f.size.width, f.size.height, r, base);
+        n = 2; at[0] = 0; at[1] = 1;
+        for (int i = 0; i < 8; ++i) shade[i] = 0;
+        shade[3] = depth;
+    }
+    isim_path_begin(); isim_path_rect(f.origin.x, f.origin.y, f.size.width, f.size.height, r);
+    isim_path_gradient(0, 0, (const double[]){ 0, f.origin.y, 0, CGRectGetMaxY(f) }, n, at, shade, 1, 0, NULL);
+    isim_path_begin();
 }
 @end
 

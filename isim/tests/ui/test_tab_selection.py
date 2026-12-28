@@ -2,6 +2,39 @@
 from isimtest import parse_views, screen_frames, visible
 
 
+def test_uikit_two_tabs(launch):
+    app = launch("HelloNavigation", device="iphone15", os_version="27.3.1")
+    frames = screen_frames(app.wait_view(r"id=tab-Inbox\b"))
+    a, b = frames["tab-Library"], frames["tab-Inbox"]
+    assert a[2:] == b[2:] == (86, 54), (a, b)
+    assert abs(a[0] + a[2] - b[0]) < .01 and abs(b[0] - 196.5) < .2
+    assert abs(b[0] * 3 - round(b[0] * 3)) < .01, "centre the compact bar on pixels"
+    app.tap_id("tab-Inbox")
+    app.wait_log(r"inbox appeared")
+    assert app.quit() == 0
+
+
+def test_swiftui_form_accessibility(launch):
+    app = launch("HelloForms", device="iphone15", os_version="27.3.1")
+    app.wait_view(r"id=notif text=on")
+    nav = app.wait_for(type="navigationBar", id="Settings")
+    assert (nav.x, nav.y, nav.w, nav.h) == (0, 59, 393, 106)
+    tabs = app.wait_for(type="tabBar", id="isim-tabbar")
+    assert (tabs.x, tabs.y, tabs.w, tabs.h) == (0, 769, 393, 83)
+    # The cell is a container. XCUITest, VoiceOver and tapid must reach the same switch.
+    switch = app.wait_for(id="notif")
+    assert switch.type == "switch" and switch.label == "Notifications" and switch.value == "1"
+    assert "h" in switch.flags
+    app.send("voiceover on").send("voiceover focus notif")
+    app.wait_log(r'VoiceOver: "Notifications, Switch button, On"')
+    app.send("voiceover off")
+    app.wait_log("VoiceOver off")
+    app.tap_id("notif")
+    app.wait_view(r"id=notif text=off")
+    assert app.wait_for(id="notif").value == "0"
+    assert app.quit() == 0
+
+
 def test_swiftui_three_tabs(launch):
     app = launch("HelloLists", device="iphone15", os_version="27.3.1")
     frames = screen_frames(app.wait_view(r"id=tab-More\b"))
@@ -71,6 +104,29 @@ def test_page_swipe_direction(launch):
     assert app.quit() == 0
 
 
+def test_rtl_page_release(launch):
+    app = launch("HelloForms", device="iphonese", os_version="26", args=["-AppleTextDirection", "YES"],
+                 env={"ISIM_REDUCE_MOTION": "1"})
+    app.wait_view(visible("tab-Pages"))
+    pages = next(e for e in app.snapshot() if e.id == "tab-Pages")
+    assert "h" in pages.flags
+    pages.tap()
+    app.wait_log(r"^tab pages$")
+
+    def positions():
+        return [(v.x, v.w) for v in parse_views(app.wait_still()) if v.cls.endswith("_PassthroughView")]
+
+    original = positions()
+    assert any(w > 0 and x == -w for x, w in original), "the second page starts to the left in RTL"
+    app.drag(300, 300, 80, 300, 0.4, hold=0.2)                  # before the first page
+    assert positions() == original and not app.has(r"^page [0-9]+$")
+    app.drag(80, 300, 300, 300, 0.4, hold=0.2)                  # advance rightward
+    app.wait_log(r"^page 1$")
+    app.wait_until(lambda: any(e.type == "pageIndicator" and e.value == "page 2 of 3" for e in app.snapshot()),
+                   what="the accessible page number follows the RTL swipe")
+    assert app.quit() == 0
+
+
 def test_page_swipe_rejected_by_binding(launch):
     app = launch("SwiftUILayoutTest", args=["-page", "fixed-page"], device="iphone15", os_version="26")
     app.wait_view(r"UIPageControl")
@@ -92,6 +148,9 @@ def test_swiftui_disabled_tabs(launch):
     frames = screen_frames(app.wait_view('id=tab-Two ax="Two, Button, Dimmed"'))
     x, y, w, h = frames["tab-One"]
     right, _, width, _ = frames["tab-Two"]
+    # Two short titles share a centred compact capsule, as with three.
+    assert abs(w - 86) < 0.5 and abs(width - w) < 0.5
+    assert abs(right - (x + w)) < 0.5 and abs(right - 196.5) < 0.5
     mid, end = y + h / 2, right + width / 2
     app.tap(end, mid)
     app.drag(x + w / 2, mid, end, mid, 0.3)

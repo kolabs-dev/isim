@@ -1,8 +1,7 @@
 // isim SwiftUI: modal presentations — sheet, fullScreenCover, alert, confirmationDialog — on UIKit
 // (page sheets with swipe-to-dismiss, full-screen covers, UIAlertController alerts and action sheets).
 // Sheet content gets the presenter's environment (environment objects, tint, ...) and a `dismiss` that
-// closes it; it updates when the presenter's state changes. Not implemented: detents (sheets are large),
-// popovers (shown as sheets), text fields inside alerts.
+// closes it. It updates when the presenter's state changes.
 import UIKit
 
 /// Hosts presented SwiftUI content; tells the presenter when UIKit dismissed it (swipe down).
@@ -48,6 +47,15 @@ final class _SUIPresentedHostingController: UIHostingController<AnyView> {
     return top
 }
 
+private extension _SheetConfig {
+    // Only the floating card uses the system material. UIKit resolves the detent on
+    // every drag and resize, including custom detents that reach the full width.
+    var usesMaterial: Bool {
+        guard let sheet = phoneSheet, background == nil, !UIAccessibility.isReduceTransparencyEnabled else { return false }
+        return sheet.frameOfPresentedViewInContainerView.minX > 0
+    }
+}
+
 /// Environment carried into presented content.
 struct _PresentedContent<Content: View>: View, _PrimitiveView {
     let environment: EnvironmentValues
@@ -58,7 +66,32 @@ struct _PresentedContent<Content: View>: View, _PrimitiveView {
         var env = environment
         env.dismiss = DismissAction(action: dismiss)
         env.isPresented = true
+        env._inToolbar = false
+        env[_ToolbarDefaults.self]?.restore(in: &env)
         env.colorScheme = ctx.environment.colorScheme
+        let top = ctx.graph.safeArea.top
+        defer { ctx.graph.safeArea.top = top }
+        if let sheet = env._sheetConfig, sheet.phoneSheet != nil {
+            // Bars start below a visible handle. The root's ordinary safe-area layout stays centred.
+            let grabber = sheet.showsGrabber, locked = sheet.dismissDisabled, material = sheet.usesMaterial
+            env.backgroundMaterial = material ? .regular : nil
+            if grabber { ctx.graph.safeArea.top = max(16, top) }
+            if ctx.graph.measuring {
+                env._sheetConfig = nil
+            } else {
+                // A different branch can remove a modifier entirely. Collect this pass's
+                // preferences from defaults, retaining UIKit's unbound detent selection.
+                sheet.detents = nil; sheet.selection = nil; sheet.indicator = .automatic
+                sheet.background = nil; sheet.cornerRadius = nil; sheet.dismissDisabled = false
+                sheet.backgroundInteraction = false; sheet.undimmedUpThrough = nil
+                ctx.graph.postRender.append { [weak sheet, weak graph = ctx.graph] in
+                    guard let sheet else { return }
+                    if locked && !sheet.dismissDisabled { sheet.phoneSheet?.presentedViewController.isModalInPresentation = false }
+                    sheet.updatePhoneSheet()
+                    if grabber != sheet.showsGrabber || material != sheet.usesMaterial { graph?.invalidate() }
+                }
+            }
+        }
         return _resolve(content, _Context(graph: ctx.graph, path: ctx.path, environment: env, nav: nil))
     }
 }
@@ -151,7 +184,7 @@ extension View {
                         hc.modalPresentationStyle = fullScreen ? .fullScreen : .pageSheet
                         if let pop = popover, let source = g?.views[anchorKey] {      // popover: anchored, sized to its content
                             _preparePopover(hc, state, pop, source: source, from: g?.hostView)
-                        } else if !fullScreen {        // detents other than .large: isim's own card (Navigation+More.swift)
+                        } else if !fullScreen {        // page sheet or custom detent card (Navigation+More.swift)
                             if !_prepareDetentSheet(hc, config, from: g?.hostView, content: { wrapped() }, dismiss: close) {
                                 _applySizing(hc, config)          // presentationSizing (iPad)
                             }

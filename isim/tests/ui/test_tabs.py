@@ -6,8 +6,11 @@
   the hard scroll edge.
 - iOS 26 on iPad: .sidebarAdaptable: the sidebar with the sections; choosing a tab there."""
 import re
+from itertools import takewhile
 
-from isimtest import count_px, rgb, screen_frames, visible
+import pytest
+
+from isimtest import count_px, parse_views, rgb, screen_frames, visible
 
 
 def screen_frame(dump, ident):
@@ -59,6 +62,15 @@ def test_ios27_bars(launch):
     y = a[1] + a[3] / 2
     shot = app.screenshot("glass")
     bg = rgb(shot, 395, y)
+
+    # The first pair starts to pull together at 20 pt. With 10 pt left
+    # between the circles, the neck is narrow and the background still
+    # shows through 12 pt above the line between their centres.
+    left, right = (screen_frame(t, f"g-near-{i}") for i in (1, 2))
+    gap_x = (left[0] + left[2] + right[0]) / 2
+    gap_y = left[1] + left[3] / 2 - 12
+    gap = rgb(shot, gap_x, gap_y)
+    assert sum(abs(p - q) for p, q in zip(gap, bg)) < 20, f"narrow glass neck: {gap} over {bg}"
 
     def extent(img):                                                  # the right end of the glass along the row
         xs = [x for x in range(int(a[0]), 400) if sum(abs(p - q) for p, q in zip(rgb(img, x, y), bg)) > 40]
@@ -150,27 +162,53 @@ def test_ipad_sidebar(launch):
     assert app.quit() == 0
 
 
-def test_ios26_search_tab(launch):
+@pytest.mark.parametrize("device, scale", [("iphone15", 3), ("iphonese", 2)])
+def test_floating_tab_badge(launch, device, scale):
+    """A fractional button origin must not leave the circular count badge on half-pixels."""
+    app = launch("HelloForms", os_version="26", device=device)
+    tree = app.wait_view(visible("tab-Inbox"))
+    views = parse_views(tree)
+    tab = next(i for i, v in enumerate(views) if v.id == "tab-Inbox")
+    children = list(takewhile(lambda v: v.depth > views[tab].depth, views[tab + 1:]))
+    badge = next(v for v in children if v.cls == "UILabel" and v.text == "3")
+    icon = next(v for v in children if v.cls == "UIImageView")
+    x, y, w, _ = screen_frames(tree)["tab-Inbox"]
+    assert abs(badge.w - badge.h) < 0.01 and 18 <= badge.h <= 19, badge
+    # Wide images move the badge out, leaving five points of overlap with the icon.
+    left = max(w / 2 + 8 + 1 / 3, icon.x + icon.w - 5)
+    assert abs(badge.x - left) <= 0.51 / scale and badge.y == 2, (icon, badge)
+    for edge in (x + badge.x, y + badge.y, badge.w, badge.h):
+        assert abs(edge * scale - round(edge * scale)) < 0.01, (edge, scale)
+    assert app.quit() == 0
+
+
+@pytest.mark.parametrize("version, device", [("26", "iphone17"), ("27", "iphonese")])
+def test_ios26_search_tab(launch, version, device):
     """iOS 26: selecting the search tab turns the floating tab bar into a circle with the tab to go back to and the search
     tab's .searchable field; typing filters, the field rides above the keyboard; the circle goes back."""
-    app = launch("HelloTabs", os_version="26", device="iphone17")
+    app = launch("HelloTabs", os_version=version, device=device)
     app.wait_tap_id("tab-Search")
-    t = app.wait_view(r"id=tab-search-field")
+    t = app.wait_view(visible("tab-search-field"))
     f = screen_frames(t)
     home, field = f["tab-Home"], f["tab-search-field"]
     assert "id=search-tab" in t and home[0] < field[0], "the back circle (Home) leading, the search field after it"
     assert "UISearchBar" not in t and "id=search-field" not in t, "the field is in the tab bar, not under the title"
-    bar0 = f["isim-tabbar"]
-    app.tap_id("tab-search-field")
+    bx, by, bw, bh = field
+    assert bx == home[0] + home[2] + 12 and by == home[1] and bh == home[3], (home, field)
+    assert bx + bw == f["isim-tabbar"][2] - home[0], "the field reaches the trailing edge of its glass"
+    app.tap(bx + 22, by + bh / 2)                                 # the magnifier belongs to the field
+    app.wait_view(r"id=tab-search-field .*\(editing\)")
     app.type("ap")
     app.wait_log(r"^query ap$")
-    t2 = app.wait_view(lambda d: "id=fruit-Apple" in d and "id=fruit-Apricot" in d and "id=fruit-Banana" not in d, what="filtered")
+    app.wait_view(lambda d: "id=fruit-Apple" in d and "id=fruit-Apricot" in d and "id=fruit-Banana" not in d, what="filtered")
     app.screenshot("search-tab")
-    # the field rides above the keyboard: where the bar was, the keyboard now shows (no white glass)
-    bx, by, bw, bh = field
-    app.wait_shot(lambda im: max(im.getpixel((int(bx + bw / 2), int(by + bh / 2)))[:3]) < 235, what="the bar above the keyboard")
+    # The keyboard now covers the empty part of the field. On a phone without
+    # a home indicator its white space bar can occupy the exact centre.
+    box = (bx + bw / 2 - 40, by + 4, 80, bh - 8)
+    app.wait_shot(lambda im: count_px(im, box, lambda c: max(c) < 235) > 100, what="the bar above the keyboard")
     app.tap_id("tab-Home")
     app.wait_log(r"^tab 0$")
+    app.wait_view(r"id=tab-search-field .*\(editing\)", gone=True)
     assert app.quit() == 0, "exits cleanly"
 
 

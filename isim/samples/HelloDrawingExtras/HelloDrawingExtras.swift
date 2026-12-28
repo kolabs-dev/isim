@@ -68,6 +68,23 @@ final class DrawingViewController: UIViewController {
         let plain = checker(.red, .blue)
         log("insets \(Int(inset.alignmentRectInsets.left)) \(Int(inset.alignmentRectInsets.right)) kept \(Int(kept.alignmentRectInsets.bottom)) plain \(Int(plain.alignmentRectInsets.top))")
         log("baseline symbol \(star.baselineOffsetFromBottom != nil) plain \(plain.baselineOffsetFromBottom == nil) set \(Int(plain.withBaselineOffset(fromBottom: 3).baselineOffsetFromBottom ?? -1)) none \(star.imageWithoutBaseline().baselineOffsetFromBottom == nil)")
+        if #available(iOS 26.0, *) {
+            let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .ultraLight, scale: .small)
+            let cloud = UIImage(systemName: "cloud", withConfiguration: config)!
+            let aligned = cloud.alignmentRectInsets
+            let clear = cloud.withAlignmentRectInsets(.zero).withRenderingMode(.alwaysTemplate)
+            let top = Int((aligned.top * cloud.scale).rounded()), bottom = Int((aligned.bottom * cloud.scale).rounded())
+            log("symbol alignment \(top) \(bottom) baseline zero \(cloud.baselineOffsetFromBottom == 0) override \(clear.alignmentRectInsets == .zero)")
+            // A symbol without a measured box still aligns with its configured font.
+            let wifi = UIImage(systemName: "wifi", withConfiguration: config)!
+            let edges = wifi.alignmentRectInsets, px = wifi.scale, font = UIFont.systemFont(ofSize: 14)
+            let baseline = wifi.baselineOffsetFromBottom ?? .nan
+            let ascent = (wifi.size.height - baseline - edges.top) * px
+            let descent = (baseline - edges.bottom) * px
+            let matches = abs(ascent - (font.ascender * px).rounded()) < 0.01 &&
+                abs(descent + (font.descender * px).rounded()) < 0.01
+            log("symbol font alignment \(matches) negative insets \(edges.top < 0 && edges.bottom < 0)")
+        }
         let wide = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 100)).image { c in UIColor.red.setFill(); c.fill(CGRect(x: 0, y: 0, width: 200, height: 100)) }
         let thumb = wide.preparingThumbnail(of: CGSize(width: 50, height: 50))
         log("thumbnail \(Int(thumb?.size.width ?? 0))x\(Int(thumb?.size.height ?? 0)) prepared \(wide.preparingForDisplay() != nil)")

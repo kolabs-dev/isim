@@ -7,7 +7,7 @@
  * the device orientation (UIDeviceOrientation), which XCUIDevice.orientation reads.
  * The system keyboard's window holds a `keyboard` element with its keys (`key`, labelled like iOS: "q", "shift",
  * "delete", "more", "space"; the return key is a `button` "Return" titled by returnKeyType). */
-#import "UIKitPrivate.h"
+#import "UIKitInputPrivate.h"
 
 static NSString *esc(NSString *s) {
     if (!s) return @"";
@@ -59,6 +59,8 @@ static NSString *ax_type(UIView *v, BOOL *leaf) {
     if ([v isKindOfClass:[UIPickerView class]]) { *leaf = YES; return @"picker"; }
     if ([v isKindOfClass:[UIActivityIndicatorView class]]) { *leaf = YES; return @"activityIndicator"; }
     if ([v isKindOfClass:[UIProgressView class]]) { *leaf = YES; return @"progressIndicator"; }
+    /* SwiftUI list cells handle a whole-row press, but their switches and links are the elements. */
+    if (class_named_like(v, "SUIListRow")) return @"cell";
     if ([v isKindOfClass:[UIButton class]] || (v.accessibilityTraits & UIAccessibilityTraitButton) || class_named_like(v, "SUIControl")) { *leaf = YES; return @"button"; }
     if ([v isKindOfClass:[UIControl class]]) { *leaf = YES; return @"button"; }
     if ([v isKindOfClass:[UILabel class]]) { *leaf = YES; return @"staticText"; }
@@ -66,7 +68,7 @@ static NSString *ax_type(UIView *v, BOOL *leaf) {
     if ([v isKindOfClass:[UINavigationBar class]] || class_named_like(v, "SUINavBar")) return @"navigationBar";
     if ([v isKindOfClass:[UITabBar class]] || class_named_like(v, "SUITabBar")) return @"tabBar";
     if ([v isKindOfClass:[UIToolbar class]]) return @"toolbar";
-    if ([v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]] || class_named_like(v, "SUIListRow")) return @"cell";
+    if ([v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) return @"cell";
     if ([v isKindOfClass:[UITableView class]]) return @"table";
     if ([v isKindOfClass:[UICollectionView class]] || class_named_like(v, "SUIListScroll")) return @"collectionView";
     if ([v isKindOfClass:[UIScrollView class]]) return @"scrollView";
@@ -96,7 +98,7 @@ static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
     else if (w) r = w.frame;                                  /* a window: where it is on the screen (the keyboard's) */
     BOOL leaf = NO;
     NSString *type = ax_type(v, &leaf);
-    NSString *ident = v.accessibilityIdentifier, *label = trimmed_nonempty(v.accessibilityLabel), *value = v.accessibilityValue, *placeholder = nil;
+    NSString *ident = isim_ui_accessibility_identifier(v), *label = trimmed_nonempty(v.accessibilityLabel), *value = v.accessibilityValue, *placeholder = nil;
     BOOL enabled = v.userInteractionEnabled, selected = (v.accessibilityTraits & UIAccessibilityTraitSelected) != 0;
     if ([v isKindOfClass:[UIControl class]]) { enabled = enabled && ((UIControl *)v).enabled; selected = selected || ((UIControl *)v).selected; }
     if ([v isKindOfClass:[UILabel class]]) { label = label ?: ((UILabel *)v).text; }

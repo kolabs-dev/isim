@@ -89,15 +89,49 @@ public struct Color: ShapeStyle, Hashable, CustomStringConvertible, @unchecked S
     }
     public init(white: Double, opacity: Double = 1) { provider = _ColorProvider("w\(white),\(opacity)") { UIColor(white: white, alpha: opacity) } }
     public enum RGBColorSpace: Hashable, Sendable { case sRGB, sRGBLinear, displayP3 }
-    public init(_ space: RGBColorSpace, red: Double, green: Double, blue: Double, opacity: Double = 1) { self.init(red: red, green: green, blue: blue, opacity: opacity) }
-    public init(_ space: RGBColorSpace, white: Double, opacity: Double = 1) { self.init(white: white, opacity: opacity) }
+    // Color and Resolved store extended sRGB. Keep negative channels when
+    // encoding linear values, and share UIKit's P3 conversion without clipping.
+    static func _encodeSRGB(_ v: Double) -> Double {
+        if abs(v) <= 0.0031308 { return v * 12.92 }
+        let x = 1.055 * Foundation.pow(abs(v), 1 / 2.4) - 0.055
+        return v < 0 ? -x : x
+    }
+    static func _extendedSRGB(_ space: RGBColorSpace, _ red: Double, _ green: Double, _ blue: Double) -> (Double, Double, Double) {
+        switch space {
+        case .sRGB: return (red, green, blue)
+        case .sRGBLinear: return (_encodeSRGB(red), _encodeSRGB(green), _encodeSRGB(blue))
+        case .displayP3:
+            let c = UIColor(displayP3Red: red, green: green, blue: blue, alpha: 1)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+            c.getRed(&r, green: &g, blue: &b, alpha: nil)
+            return (Double(r), Double(g), Double(b))
+        }
+    }
+    public init(_ space: RGBColorSpace, red: Double, green: Double, blue: Double, opacity: Double = 1) {
+        let (r, g, b) = Self._extendedSRGB(space, red, green, blue)
+        self.init(red: r, green: g, blue: b, opacity: opacity)
+    }
+    public init(_ space: RGBColorSpace, white: Double, opacity: Double = 1) {
+        self.init(white: space == .sRGBLinear ? Self._encodeSRGB(white) : white, opacity: opacity)
+    }
     public init(hue: Double, saturation: Double, brightness: Double, opacity: Double = 1) {
         provider = _ColorProvider("hsb\(hue),\(saturation),\(brightness),\(opacity)") { UIColor(hue: hue, saturation: saturation, brightness: brightness, alpha: opacity) }
     }
     public init(cgColor: CGColor) { self.init(uiColor: UIColor(cgColor: cgColor)) }
     public var uiColor: UIColor { provider.make() }
     public var description: String { provider.name }
-    public func opacity(_ o: Double) -> Color { let base = self; return Color("\(provider.name)@\(o)") { base.uiColor.withAlphaComponent(o) } }
+    /// SwiftUI scales the existing alpha. A semantic colour can change both its RGB and alpha with the view's traits.
+    public func opacity(_ o: Double) -> Color {
+        Color("\(provider.name)@\(o)") {
+            let base = self.uiColor
+            return UIColor { traits in
+                let resolved = base.resolvedColor(with: traits)
+                var alpha: CGFloat = 1
+                resolved.getRed(nil, green: nil, blue: nil, alpha: &alpha)
+                return resolved.withAlphaComponent(alpha * o)
+            }
+        }
+    }
 
     public static let red = Color("red") { .systemRed }
     public static let orange = Color("orange") { .systemOrange }
@@ -214,7 +248,7 @@ public struct Font: Hashable, Sendable {
     var weightSet = false
     var textStyle: TextStyle?          /* text styles follow Dynamic Type (Settings > Accessibility > Larger Text) */
     var relativeStyle: TextStyle?      /* custom(_:size:relativeTo:): scales with Dynamic Type like that style */
-    var widthValue: Double = 0         /* width(_:): UIFont.Width */
+    var widthValue: CGFloat?          /* nil keeps a platform font's own width */
     var platform: _PlatformFont?       /* Font(UIFont), Font(CTFont) */
     static func style(_ s: TextStyle) -> Font { var f = _style(s); f.textStyle = s; return f }
     static func _style(_ s: TextStyle) -> Font {
@@ -250,7 +284,7 @@ public struct Font: Hashable, Sendable {
     public func monospacedDigit() -> Font { var f = self; f.tabularDigits = true; return f }
     public func leading(_ l: Leading) -> Font { var f = self; f.lineLeading = l; return f }
     public enum Leading: Sendable { case standard, tight, loose }
-    /// The system font's width (UIFont.Width); isim draws every width with the default face, as its UIKit does (adapted).
+    /// The width of the system face, adapted by UIKit on the bundled font.
     public func width(_ w: Width) -> Font { var f = self; f.widthValue = w.value; return f }
     public struct Width: Hashable, Sendable {
         public var value: CGFloat
@@ -280,12 +314,20 @@ public struct Font: Hashable, Sendable {
     }
     private func faceFont(_ dynamicType: DynamicTypeSize?) -> UIFont {
         if let p = platform?.font {
-            var traits = p.fontDescriptor.symbolicTraits
+            var descriptor = p.fontDescriptor
+            var traits = descriptor.symbolicTraits
             if weightSet, weight.value >= Weight.semibold.value { traits.insert(.traitBold) }
             if isItalic { traits.insert(.traitItalic) }
             if design == .monospaced { traits.insert(.traitMonoSpace) }
-            if traits == p.fontDescriptor.symbolicTraits { return p }
-            return p.fontDescriptor.withSymbolicTraits(traits).map { UIFont(descriptor: $0, size: p.pointSize) } ?? p
+            let applyWidth = widthValue != nil && design == .default && p.fontName.hasPrefix(".SFUI-")
+            if traits == descriptor.symbolicTraits && !applyWidth { return p }
+            if traits != descriptor.symbolicTraits { descriptor = descriptor.withSymbolicTraits(traits) ?? descriptor }
+            if let widthValue, applyWidth {
+                var values = descriptor.fontAttributes[.traits] as? [UIFontDescriptor.TraitKey: Any] ?? [:]
+                values[.width] = widthValue
+                descriptor = descriptor.addingAttributes([.traits: values])
+            }
+            return UIFont(descriptor: descriptor, size: p.pointSize)
         }
         let traits = dynamicType.map { UITraitCollection(preferredContentSizeCategory: $0._uiCategory) }
         let preferred = textStyle.map { UIFont.preferredFont(forTextStyle: $0.uikit, compatibleWith: traits) }
@@ -299,12 +341,16 @@ public struct Font: Hashable, Sendable {
             if let f = UIFont(name: name, size: size) { return f }
         }
         if design == .monospaced { return UIFont.monospacedSystemFont(ofSize: size, weight: UIFont.Weight(rawValue: weight.value)) }
-        if widthValue != 0 { return UIFont.systemFont(ofSize: size, weight: UIFont.Weight(rawValue: weight.value), width: UIFont.Width(rawValue: widthValue)) }
+        let width = design == .default ? (widthValue ?? 0) : 0
         if let preferred, let textStyle {
-            if weight == Font._style(textStyle).weight { return preferred }
-            // keep the text style: its leading goes with the size
-            return UIFont(descriptor: preferred.fontDescriptor.addingAttributes([.traits: [UIFontDescriptor.TraitKey.weight: weight.value]]), size: size)
+            // Keep the text style and its leading when changing either trait.
+            var traits: [UIFontDescriptor.TraitKey: CGFloat] = [:]
+            if weight != Font._style(textStyle).weight { traits[.weight] = weight.value }
+            if width != 0 { traits[.width] = width }
+            if traits.isEmpty { return preferred }
+            return UIFont(descriptor: preferred.fontDescriptor.addingAttributes([.traits: traits]), size: size)
         }
+        if width != 0 { return UIFont.systemFont(ofSize: size, weight: UIFont.Weight(rawValue: weight.value), width: UIFont.Width(rawValue: width)) }
         return UIFont.systemFont(ofSize: size, weight: UIFont.Weight(rawValue: weight.value))
     }
 }
@@ -419,7 +465,7 @@ public struct Text: View, Equatable, _PrimitiveView {
     /// A localized string resource: its key in its table and bundle, resolved like String(localized:).
     public init(_ resource: LocalizedStringResource) { storage = .resource(resource) }
     public static func == (a: Text, b: Text) -> Bool {
-        guard a.storage == b.storage, a.font == b.font, a.color == b.color else { return false }
+        guard a.storage == b.storage, a.font == b.font, a.color == b.color, a._x.width == b._x.width else { return false }
         // Inline images have empty verbatim storage, including inside a LocalizedStringKey.
         let x = a._x.image, y = b._x.image
         return x?.source == y?.source && x?.variableValue == y?.variableValue && x?.a11y == y?.a11y
@@ -441,7 +487,12 @@ public struct Text: View, Equatable, _PrimitiveView {
     public func fontWeight(_ w: Font.Weight?) -> Text { var t = self; t.weight = w; return t }
     public func italic(_ active: Bool = true) -> Text { var t = self; t.italicFlag = active; return t }
     public var body: Never { fatalError() }
-    func _makeNode(_ ctx: _Context) -> _Node { _makeTextNode(self, ctx) }
+    func _makeNode(_ ctx: _Context) -> _Node {
+        if let tint = ctx.environment[_ListButtonTitleTint.self], ctx.environment._foreground == nil {
+            return _makeTextNode(self, ctx.with { $0._foreground = tint })
+        }
+        return _makeTextNode(self, ctx)
+    }
 }
 
 /// A label that breaks long words as SwiftUI's text does, with hyphens.
@@ -468,6 +519,7 @@ final class _TextNode: _Node {
         let lines = _linesFitting(height, font.lineHeight, font.leading)
         return _wholePixels(lines * font.lineHeight + (lines - 1) * font.leading)
     }
+    var vibrancy: [Double]?
     let text: String, font: UIFont, color: UIColor, minLines: Int?, maxLines: Int?, alignment: TextAlignment
     var truncation = Text.TruncationMode.tail, minimumScale: CGFloat = 1, tightening = false
     var contentTransition: ContentTransition?
@@ -475,10 +527,66 @@ final class _TextNode: _Node {
         self.text = text; self.font = font; self.color = color; self.minLines = minLines; self.maxLines = maxLines; self.alignment = alignment
         super.init(path: path, children: [])
     }
+    // Measure a single line at its fitted size. A constrained label at the
+    // original size would report the width of an already truncated string.
+    private struct Line {
+        let proposal: CGFloat, font: UIFont, text: _FittedText, size: CGSize
+    }
+    private var lastLine: Line?
+    private func fittedLine(_ width: CGFloat) -> Line? {
+        guard maxLines == 1, minimumScale < 1 || truncation != .tail, _isimGlassLook,
+              width > 0, width < 1e6, !text.isEmpty else { return nil }
+        // Placement and baseline queries use either the proposal or the resulting
+        // width. A different proposal must start with the original font and text.
+        if let line = lastLine, width == line.proposal || abs(width - line.size.width) < 1e-6 { return line }
+        let l = _measureLabel
+        l.text = text; l.numberOfLines = 1
+        func measure(_ f: UIFont) -> CGSize {
+            l.font = f
+            return l.sizeThatFits(CGSize(width: 0, height: 1e6))
+        }
+        let room = width + 0.01      // tolerate roundoff in a stack's proposal
+        var f = font, shown = _FittedText(string: text), size = measure(font)
+        let units = font.pointSize * 4
+        if minimumScale < 1, size.width > room, units.isFinite, units >= 1 {
+            // SwiftUI fits a fraction of the requested size. Search whole
+            // percentages, then measure the actual quarter-point face at each
+            // step. Optical sizing makes the advance non-proportional. Keep
+            // the exact minimum even when it falls between representable steps.
+            let factor = minimumScale > 0 ? minimumScale : 0.5
+            let minimum = max(1, units * factor)
+            var lo = Int(floor(100 * factor)), hi = 100
+            var best = minimum
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                let trial = min(units, max(minimum, (units * (CGFloat(mid) / 100)).rounded()))
+                if measure(font.withSize(trial / 4)).width <= room {
+                    lo = mid
+                    best = trial
+                } else { hi = mid }
+            }
+            f = font.withSize(best / 4)
+            size = measure(f)
+        }
+        if size.width > room {
+            if truncation != .tail, _tailMode(width, f) != .byClipping {
+                shown = _truncate(text, font: f, width: width, mode: truncation)
+                shown.apply(to: l)
+            }
+            size = l.sizeThatFits(CGSize(width: width, height: 1e6))
+        }
+        let line = Line(proposal: width, font: f, text: shown, size: size)
+        lastLine = line
+        return line
+    }
+    func fontForBaseline(_ width: CGFloat) -> UIFont { fittedLine(width)?.font ?? font }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
+        let w = p.width ?? 1e6
+        if let line = fittedLine(w) {
+            return CGSize(width: _wholePixels(line.size.width), height: _wholePixels(line.size.height))
+        }
         let l = _measureLabel
         l.text = text; l.font = font; l.numberOfLines = maxLines ?? 0
-        let w = p.width ?? 1e6
         var s = l.sizeThatFits(CGSize(width: w >= 1e6 ? 0 : max(1, w), height: 1e6))
         if w < 1e6 && !(maxLines == 1 && w >= 1 && _isimGlassLook) {
             let natural = l.sizeThatFits(CGSize(width: 0, height: 1e6))
@@ -497,16 +605,24 @@ final class _TextNode: _Node {
     }
     override func mountView(_ g: _Graph) -> UIView {
         let l = g.view(viewKey) { _textLabel() }
-        let shown = maxLines == 1 && truncation != .tail ? _truncate(text, font: font, width: frame.width, mode: truncation) : text
+        let line = fittedLine(frame.width)
+        let font = line?.font ?? self.font
+        let display: _FittedText
+        if let line { display = line.text }
+        else if maxLines == 1, truncation != .tail { display = _truncate(text, font: font, width: frame.width, mode: truncation) }
+        else { display = _FittedText(string: text) }
+        let shown = display.string
         if let t = contentTransition, let old = l.text, old != shown {        // .contentTransition (Extended.swift)
             let down = t.countsDown || (Double(old.filter { $0.isNumber || $0 == "." || $0 == "-" }).flatMap { o in Double(shown.filter { $0.isNumber || $0 == "." || $0 == "-" }).map { $0 < o } } ?? false)
             _playContentTransition(l, t, down: down)
         }
-        l.text = shown
+        display.apply(to: l)
         l.font = font; l.textColor = color; l.numberOfLines = maxLines ?? 0
-        l.adjustsFontSizeToFitWidth = minimumScale < 1; l.minimumScaleFactor = minimumScale
+        _setVFX(l, vibrancy)
+        if _isimGlassLook { l.accessibilityLabel = shown == text ? nil : text }
+        l.adjustsFontSizeToFitWidth = line == nil && minimumScale < 1; l.minimumScaleFactor = minimumScale
         l.allowsDefaultTighteningForTruncation = tightening          // allowsTightening
-        l.lineBreakMode = maxLines == 1 && truncation == .tail ? _tailMode(frame.width, font) : .byTruncatingTail
+        l.lineBreakMode = maxLines == 1 && (truncation == .tail || line != nil) ? _tailMode(frame.width, font) : .byTruncatingTail
         l.clipsToBounds = frame.width <= 0                           // squeezed out by a higher priority: UILabel would draw it all
         l.textAlignment = alignment == .center ? .center : (alignment == .trailing) != isRTL ? .right : .left
         return l
@@ -589,6 +705,9 @@ public struct Image: View, _PrimitiveView {
         if renderingMode == .template { template = true } else if renderingMode == .original { template = false }
         let color = (ctx.environment._ink).uiColor
         let node = _ImageNode(path: ctx.path, image: img, tint: template ? color : nil, resizable: isResizable)
+        node.inList = ctx.environment._inList
+        node.hasExplicitForeground = _isimGlassLook && template && ctx.environment._hasExplicitForeground
+        node.vibrancy = _secondaryVibrancy(node.tint, ctx.environment)
         node.nearest = interpolationMode == Interpolation.none
         node.contentTransition = ctx.environment._contentTransition
         if case .system(let n) = source { node.symbolName = n; node.symbolFont = font; node.symbolScale = ctx.environment.imageScale }
@@ -604,43 +723,118 @@ public struct Image: View, _PrimitiveView {
 enum _ImageAccessibility: Equatable { case unset, decorative, label(String) }
 /// An image view that remembers its SF Symbol (content transitions, symbol effects).
 final class _SUIImageView: UIImageView {
-    var symbolName: String?, below: CGFloat = 0           // the room a symbol was given below its image
-    @objc func _isimRoomBelow() -> CGFloat { below }
+    var symbolName: String?
+    // UIImageView uses this selector to snap SwiftUI image origins to pixels.
+    @objc func _isimRoomBelow() -> CGFloat { 0 }
 }
+// Use the layout box for hit testing. A passthrough container would also
+// offer gestures the scaled image's transparent font bearings outside it.
+private final class _SUISymbolBox: UIView {}
 final class _ImageNode: _Node {
-    let image: UIImage?, tint: UIColor?, resizable: Bool
-    var nearest = false
+    let image: UIImage?, resizable: Bool
+    var tint: UIColor?
+    var nearest = false, hasExplicitForeground = false
     var contentTransition: ContentTransition?
     var symbolName: String?, symbolFont: UIFont?, symbolScale = Image.Scale.medium
+    var inList = false
+    var labelAscent: CGFloat?
+    var vibrancy: [Double]?
     init(path: String, image: UIImage?, tint: UIColor?, resizable: Bool) {
         self.image = image; self.tint = tint; self.resizable = resizable; super.init(path: path, children: [])
     }
+    // Adapted: resizable symbols scale the artwork. A fixed symbol retains the font bearings.
+    // Use the same whole-pixel margins as host_symbols.inc for measured glyphs. A
+    // square box uses equal margins, other symbols generally have 1/8 em side bearings.
+    private var artworkSize: CGSize? {
+        guard resizable, _isimGlassLook, let image, image.isSymbolImage else { return nil }
+        let s = image.size
+        guard s.width > 0, s.height > 0 else { return nil }
+        guard let font = symbolFont, image._isim_hasSymbolMetrics else { return s }
+        let y = symbolMargin(font) / _pixels
+        let sideRate: CGFloat = symbolScale == .small ? 3.0 / 32 : symbolScale == .large ? 0.16 : 0.125
+        let x = s.width == s.height ? y : (sideRate * font.pointSize * _pixels).rounded(.toNearestOrEven) / _pixels
+        guard s.width > 2 * x, s.height > 2 * y else { return s }
+        return CGSize(width: s.width - 2 * x, height: s.height - 2 * y)
+    }
+    // A fixed symbol aligns on its text advance. UIKit's image includes
+    // the columns beyond that advance for a badge or other overhang.
+    private lazy var symbolAdvance: CGFloat = {
+        guard let image else { return 0 }
+        let edges = image.alignmentRectInsets
+        return max(0, image.size.width - edges.left - edges.right)
+    }()
+    private func symbolMargin(_ font: UIFont) -> CGFloat {
+        let rate: CGFloat = symbolScale == .small ? 0.0684 : symbolScale == .large ? 0.11 : 0.087
+        return (rate * font.pointSize * _pixels).rounded()
+    }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
-        let s = image?.size ?? .zero
+        let s = artworkSize ?? image?.size ?? .zero
         if resizable { return CGSize(width: p.width ?? s.width, height: p.height ?? s.height) }
-        if _isimGlassLook, symbolName != nil, let font = symbolFont { return CGSize(width: _wholePixels(s.width), height: inLabel ? _wholePixels(s.height) : symbolHeight(s.height, font.pointSize)) }
+        if _isimGlassLook, let font = symbolFont {
+            // Fixed symbols generally keep UIKit's rounded box. A list measures
+            // its row content by summing the ink and two bearings in points and
+            // rounding up to the pixel grid. The order matters at fractional scales.
+            var height = _wholePixels(s.height)
+            if inList {
+                let margin = symbolMargin(font), pixel = 1 / _pixels
+                let ink = (s.height * _pixels).rounded() - 2 * margin
+                if ink > 0 { height = ((margin * pixel + ink * pixel + margin * pixel) / pixel).rounded(.up) * pixel }
+            }
+            return CGSize(width: _wholePixels(symbolAdvance), height: height)
+        }
         return s
     }
-    /// the icon of a Label outside lists, which has no such pixel (18, 20, 26 and 38 points)
-    var inLabel = false
-    /// iOS 26 rounds the height of a symbol, its ink and the margins (host_image.c, symbol_margin), up to whole pixels of 1/3 point. They
-    /// are some already, but the last bit of the sum can be over, and there the symbol has a pixel more below it: at 19, 28 and 40 points,
-    /// not at 14 to 17, 21, 23 and 33.
-    private func symbolHeight(_ height: CGFloat, _ size: CGFloat) -> CGFloat {
-        let margin = (0.086 * size * _pixels * (symbolScale == .small ? 0.795 : symbolScale == .large ? 1.28 : 1)).rounded()
-        let ink = (height * _pixels).rounded() - 2 * margin, pixel = 1 / _pixels
-        return ink > 0 ? ((margin * pixel + ink * pixel + margin * pixel) / pixel).rounded(.up) * pixel : height
+    func baseline(in size: CGSize) -> CGFloat? {
+        guard let image else { return nil }
+        if let font = symbolFont, !_isimGlassLook || !image._isim_hasSymbolMetrics {
+            return (size.height + font.capHeight) / 2
+        }
+        guard let offset = image.baselineOffsetFromBottom else { return nil }
+        let height = artworkSize?.height ?? image.size.height
+        let scale = resizable && height > 0 ? size.height / height : 1
+        let guide = size.height / 2 + (image.size.height / 2 - offset) * scale
+        // A Label icon whose first line coincides with the title's uses the actual
+        // ascent of that line until placement. A raised or lowered symbol carries
+        // its own pixel baseline and must keep that offset, including at larger sizes.
+        if !resizable, let ascent = labelAscent, (guide * _pixels).rounded() == (ascent * _pixels).rounded() {
+            return ascent
+        }
+        return guide
     }
     override func mountView(_ g: _Graph) -> UIView {
-        let v = g.view(viewKey) { _SUIImageView() }
-        if let t = contentTransition, v.image != nil, symbolName != nil, symbolName != v.symbolName { _playContentTransition(v, t.id == 3 ? .symbolEffect : t, down: false) }
+        let v: _SUIImageView, outer: UIView
+        if let ink = artworkSize, let image {
+            // UIImageView preserves a symbol's aspect even with scaleToFill.
+            // Scale its natural drawing inside the SwiftUI layout box instead.
+            // The aspect modifier, when present, has already chosen that box.
+            let box = g.view(viewKey) { _SUISymbolBox() }
+            v = g.view(viewKey + "/symbol") { _SUIImageView() }
+            if v.superview !== box { box.addSubview(v) }
+            outer = box
+            // Graph sets the box's direction. The inner image view resolves
+            // directional artwork itself and otherwise uses the app direction.
+            v._setDirection(rtl: isRTL)
+            v.isHidden = frame.width <= 0 || frame.height <= 0
+            if !v.isHidden {
+                v.bounds = CGRect(origin: .zero, size: image.size)
+                v.center = CGPoint(x: frame.width / 2, y: frame.height / 2)
+                v.transform = CGAffineTransform(scaleX: frame.width / ink.width, y: frame.height / ink.height)
+            }
+        } else {
+            v = g.view(viewKey) { _SUIImageView() }
+            outer = v
+        }
+        if let t = contentTransition, v.image != nil, symbolName != nil, symbolName != v.symbolName { _playContentTransition(outer, t.id == 3 ? .symbolEffect : t, down: false) }
         v.symbolName = symbolName
         v.image = tint != nil ? image?.withRenderingMode(.alwaysTemplate) : image?.withRenderingMode(.alwaysOriginal)
+        // The sheet already darkens the whole presenter. Only control tints should
+        // turn gray as well. Reset the mode on reuse when the foreground changes.
+        v.tintAdjustmentMode = hasExplicitForeground ? .normal : .automatic
         if let t = tint { v.tintColor = t }
-        v.contentMode = resizable ? .scaleToFill : .center
-        v.below = !resizable && symbolName != nil ? sizeThatFits(_Proposal(width: nil, height: nil)).height - (image?.size.height ?? 0) : 0
+        _setVFX(v, vibrancy)
+        v.contentMode = resizable && outer === v ? .scaleToFill : .center
         v.layer.magnificationFilter = nearest ? .nearest : .linear
-        return v
+        return outer
     }
 }
 
@@ -681,7 +875,11 @@ public struct Spacer: View, _PrimitiveView {
 public struct Divider: View, _PrimitiveView {
     public init() {}
     public var body: Never { fatalError() }
-    func _makeNode(_ ctx: _Context) -> _Node { _DividerNode(path: ctx.path, children: []) }
+    func _makeNode(_ ctx: _Context) -> _Node {
+        let node = _DividerNode(path: ctx.path, children: [])
+        node.vibrancy = _materialVibrancy(ctx.environment, divider: true)
+        return node
+    }
 }
 
 // MARK: - Label
@@ -714,7 +912,12 @@ public struct Label<Title: View, Icon: View>: View, _PrimitiveView {
             // iOS 26: a symbol stands in a line of text; it may be taller, but does not stretch the row
             if _isimGlassLook, let s = iconNode as? _ImageNode, s.symbolName != nil, let font = s.symbolFont { f.height = font.lineHeight; f.symbolColumn = true }
             column = f
-        } else { column = iconNode; (iconNode as? _ImageNode)?.inLabel = true }
+        } else {
+            if _isimGlassLook, let text = titleNode as? _TextNode, text.minimumScale == 1 {
+                (iconNode as? _ImageNode)?.labelAscent = text.font.ascender
+            }
+            column = iconNode
+        }
         let spacing = ctx.environment._labelIconSpacing ?? (inList ? (_isimGlassLook ? 16 : 14) : 8)            // labelIconToTitleSpacing (iOS 26)
         // iOS 26: outside lists, the icon's baseline is the title's
         let line = _isimGlassLook && !inList ? Alignment(horizontal: .center, vertical: .firstTextBaseline) : .center
@@ -735,6 +938,11 @@ public struct ButtonRole: Equatable, Sendable {
     public static let destructive = ButtonRole(id: 1), cancel = ButtonRole(id: 2)
 }
 
+// In a modern list the automatic action tints its title, not every view
+// in its label. A standalone template inherits the row foreground, while
+// Label supplies its own icon tint and .foregroundStyle(.tint) still works.
+private struct _ListButtonTitleTint: EnvironmentKey { static var defaultValue: Color? { nil } }
+
 public struct Button<Label: View>: View, _PrimitiveView {
     let label: Label, action: () -> Void, role: ButtonRole?
     public init(action: @escaping () -> Void, @ViewBuilder label: () -> Label) { self.action = action; self.label = label(); self.role = nil }
@@ -748,7 +956,9 @@ public struct Button<Label: View>: View, _PrimitiveView {
         }
         let env = ctx.environment
         let tint: Color = role == .destructive ? .red : (env._tint ?? env._plainAccent)
-        if let style = env._buttonStyle, !env._inList {
+        // In a List only the automatic style promotes the button to a row action.
+        // An explicit style still draws its own label and handles its own presses.
+        if let style = env._buttonStyle {
             // custom ButtonStyle: the style draws the label; the pressed state lives in the graph
             let key = ctx.path + "#pressed"
             let g = ctx.graph
@@ -757,17 +967,39 @@ public struct Button<Label: View>: View, _PrimitiveView {
             // the label resolves where the style places it (so the style's foreground/font apply to it)
             let lbl = label
             let body = style.make(ButtonStyleConfiguration(role: role, label: .init(make: { c in _resolve(lbl, c.with { $0._buttonStyle = nil }) }), isPressed: st.value))
-            let bnode = _ButtonNode(path: ctx.path, child: _resolve(body, ctx.child("style").with { $0._buttonStyle = nil; $0._buttonText = style.centers }), action: action, inList: false, enabled: env.isEnabled)
+            let styleCtx = ctx.child("style").with {
+                $0._buttonStyle = nil
+                $0._buttonText = style.centers
+                if style.tintsLabel && $0._foreground == nil { $0._foreground = tint }
+            }
+            let bnode = _ButtonNode(path: ctx.path, child: _resolve(body, styleCtx), action: action, inList: false, enabled: env.isEnabled)
             bnode.role = role
+            if env._inList { bnode.rowAction = nil }
             bnode.contentOnly = style.contentOnly
             bnode.repeats = env._buttonRepeat == 1
             bnode.onPressed = { [weak g] p in if st.value != p { st.value = p; g?.invalidate() } }
             return bnode
         }
-        let labelCtx = ctx.child("label").with { $0._foreground = $0._foreground ?? tint; $0._buttonText = !$0._inList }
+        let labelCtx = ctx.child("label").with {
+            $0._buttonText = !$0._inList
+            if _isimGlassLook && $0._inList && !$0._inToolbar && role != .destructive {
+                $0[_ListButtonTitleTint.self] = tint
+            } else {
+                $0._foreground = $0._foreground ?? tint
+            }
+        }
         let node = _resolve(label, labelCtx)
         let b = _ButtonNode(path: ctx.path, child: node, action: action, inList: env._inList, enabled: env.isEnabled)
         b.role = role
+        b.inToolbar = env._inToolbar
+        // A disabled automatic template button uses a semantic neutral tint.
+        // Let the tint supply its own alpha, including at increased contrast.
+        // Preserve custom label paint, original images and toolbar styles.
+        if _isimGlassLook && !env.isEnabled && !env._inToolbar && env._foreground == nil,
+           let icon = node as? _ImageNode, icon.tint != nil, !icon.hasExplicitForeground {
+            icon.tint = .tertiaryLabel
+            b.usesDisabledTint = true
+        }
         b.repeats = env._buttonRepeat == 1
         return b
     }
@@ -797,6 +1029,9 @@ final class _ButtonNode: _WrapperNode {
     var repeats = false
     var onPressed: ((Bool) -> Void)?
     var accessibilityButton = true
+    var inToolbar = false
+    var toolbarButton = false
+    var usesDisabledTint = false
     var contentOnly = false
     init(path: String, child: _Node, action: @escaping () -> Void, inList: Bool, enabled: Bool) {
         self.action = action; self.inList = inList; self.enabled = enabled
@@ -806,6 +1041,14 @@ final class _ButtonNode: _WrapperNode {
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
     override func place(_ rect: CGRect) { frame = rect; child.place(CGRect(origin: .zero, size: rect.size)) }
     override func mountView(_ g: _Graph) -> UIView {
+        if toolbarButton, accessibilityButton, !repeats, !contentOnly, onPressed == nil {
+            let button = g.view(viewKey) { _SUIToolbarButton(frame: .zero) }
+            button.action = action
+            button.isEnabled = enabled
+            button.alpha = enabled ? 1 : 0.4
+            button.accessibilityLabel = accessibilityLabel ?? _accessibilityTexts(child).joined(separator: ", ")
+            return button
+        }
         // a button that is a whole list row is handled by the row (full-width highlight); nested ones are controls
         let c = g.view(viewKey) { _SUIControl(frame: .zero) }
         c.action = action
@@ -813,7 +1056,11 @@ final class _ButtonNode: _WrapperNode {
         c.contentOnly = contentOnly
         c.isEnabled = enabled
         c.onPressed = onPressed
-        c.alpha = enabled || onPressed != nil ? 1 : 0.4
+        // Wrapped toolbar labels use this control, not the standalone symbol button.
+        if inToolbar && onPressed == nil {
+            c.onPressed = { [weak c] pressed in c?.layer.opacity = pressed ? 0.25 : 1 }
+        }
+        c.alpha = enabled || onPressed != nil || usesDisabledTint ? 1 : 0.4
         // VoiceOver reads the button's text, as SwiftUI's buttons do (accessibilityLabel replaces it)
         if accessibilityLabel == nil {
             let text = _accessibilityTexts(child).joined(separator: ", ")
@@ -914,9 +1161,16 @@ public struct TextField<Label: View>: View, _PrimitiveView {
     public var body: Never { fatalError() }
     func _makeNode(_ ctx: _Context) -> _Node {
         let env = ctx.environment
+        let style = env.font ?? .body
         let n = _TextFieldNode(path: ctx.path, placeholder: placeholder, text: text, axis: axis, secure: secure,
-                              font: (env.font ?? .body).uiFont(env.dynamicTypeSize), traits: env._textTraits, lines: env._lineRange,
+                              font: style.uiFont(env.dynamicTypeSize), traits: env._textTraits, lines: env._lineRange,
                               focus: ctx.graph.focusLink(for: ctx.path), inList: env._inList, graph: ctx.graph)
+        if _isimGlassLook, axis == .horizontal, !secure, !n.traits.roundedBorder, style.customName == nil, style.platform == nil {
+            // Adapted: a plain field keeps one point above and below the editable line.
+            // SwiftUI reserves equal pixel halves around the centre. The hosted field can be one pixel shorter.
+            let scale = _pixels, linePixels = (n.font.lineHeight * scale).rounded(.down)
+            n.plainHeight = (layout: 2 * (linePixels / 2).rounded(.up) / scale + 2, field: linePixels / scale + 2)
+        }
         n.commit = _commit
         n.selection = _selection
         return n
@@ -980,6 +1234,7 @@ final class _FocusLink {
 final class _TextFieldNode: _Node {
     let placeholder: String, text: Binding<String>, axis: Axis, secure: Bool, font: UIFont, traits: _TextTraits
     let lines: (Int?, Int?), focus: _FocusLink?, inList: Bool
+    var plainHeight: (layout: CGFloat, field: CGFloat)?
     var commit: _ValueText?
     var selection: _AnySelection?
     weak var graph: _Graph?
@@ -993,6 +1248,7 @@ final class _TextFieldNode: _Node {
     var maxLines: Int { axis == .vertical ? (lines.1 ?? 0) : 1 }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         let w = min(p.width ?? 200, 1e6)
+        if let plainHeight { return CGSize(width: w, height: plainHeight.layout) }
         let line = ceil(font.lineHeight)
         var h = line * CGFloat(minLines)
         if traits.roundedBorder && axis != .vertical { h += 14 }           // .textFieldStyle(.roundedBorder)
@@ -1002,6 +1258,11 @@ final class _TextFieldNode: _Node {
             h = max(h, ceil(l.sizeThatFits(CGSize(width: w, height: 1e6)).height))
         }
         return CGSize(width: w, height: h)
+    }
+    override func place(_ rect: CGRect) {
+        super.place(rect)
+        // Adding and removing padding can change a fractional line box by an ulp.
+        if let plainHeight, abs(rect.height - plainHeight.layout) < 1e-6 { frame.size.height = plainHeight.field }
     }
     override func mountView(_ g: _Graph) -> UIView {
         let f = g.view(viewKey) { _SUITextField(frame: .zero) }

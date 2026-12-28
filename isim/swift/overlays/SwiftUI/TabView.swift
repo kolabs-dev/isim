@@ -170,6 +170,7 @@ public struct TabView<SelectionValue: Hashable, Content: View>: View, _Primitive
         if index < items.count, items[index].role != 1 { host.lastRegular = index }
         node.searchHost = host
         node.enabled = ctx.environment.isEnabled
+        node.reduceMotion = ctx.environment.accessibilityReduceMotion
         if #available(iOS 18.0, *), let b = custom as? Binding<TabViewCustomization> {
             node.setHidden = { id, hidden in
                 var c = b.wrappedValue
@@ -194,8 +195,13 @@ extension TabView where SelectionValue == Int {
     public init(@ViewBuilder content: () -> Content) { selection = nil; self.content = content() }
 }
 
-/// The colour of titles and symbols on a bar's glass, which let a little of it through.
-nonisolated var _barInk: UIColor { UIColor { UIColor(white: $0.userInterfaceStyle == .dark ? 1 : 0, alpha: $0.userInterfaceStyle == .dark ? 0.973 : 0.935) } }
+/// Match UIKit's isim_ui_glass_ink. Extended white marks bar ink for the glass compositor.
+nonisolated var _barInk: UIColor {
+    UIColor { traits in
+        let dark = traits.userInterfaceStyle == .dark
+        return UIColor(white: dark ? 2 : -1, alpha: dark ? 0.973 : 0.935)
+    }
+}
 /// The iPhone tab bar shows the filled variants of symbols (from iOS 26's look on here).
 @MainActor func _tabItemContext(_ c: _Context) -> _Context { _tabBarMode() == 1 ? c.with { $0.symbolVariants = .fill } : c }
 struct _TabItemInfo {
@@ -215,7 +221,9 @@ struct _TabItemInfo {
 final class _TabViewNode: _Node {
     let tabs: [_Node], items: [_TabItemInfo], selected: Int, select: (Int) -> Void, style: _TabStyle, tint: UIColor
     var safeTop: CGFloat = 0, safeBottom: CGFloat = 0
-    var barHidden = false, enabled = true
+    var barHidden = false, enabled = true, reduceMotion = false
+    // Page order follows the layout direction. Finger translation stays in screen coordinates.
+    var pageStep: Int { isRTL ? -1 : 1 }
     // TabView+More.swift: iOS 26 bottom accessory and minimizing, iPad sidebar (sidebarAdaptable)
     var accessory: _Node?
     var minimized = false, minimizeBehavior = 0
@@ -269,7 +277,7 @@ final class _TabViewNode: _Node {
             let container = g.view(path + "|tab\(i)") { _PassthroughView() }
             if container.superview !== view { view.addSubview(container) }
             // The swipe moves the page containers. Lay out their contents in local coordinates.
-            let x = isPage ? CGFloat(i - selected) * view.bounds.width : 0
+            let x = isPage ? CGFloat((i - selected) * pageStep) * view.bounds.width : 0
             container.frame = view.bounds.offsetBy(dx: x, dy: 0)
             container.isHidden = !isPage && i != selected
             g.mount(t, in: container, order: 0)
@@ -278,6 +286,7 @@ final class _TabViewNode: _Node {
         if case .page(let dots) = style {
             let pc = g.view(path + "|dots") { UIPageControl() }
             if pc.superview !== view { view.addSubview(pc) } else { view.bringSubviewToFront(pc) }
+            pc._setDirection(rtl: isRTL)
             pc.numberOfPages = tabs.count; pc.currentPage = selected
             pc.isHidden = !dots || tabs.count < 2
             pc.currentPageIndicatorTintColor = .label; pc.pageIndicatorTintColor = .tertiaryLabel
@@ -302,10 +311,19 @@ final class _TabViewNode: _Node {
             let shown = items.indices.filter { !items[$0].hiddenBar || $0 == selected }
             let sel = select
             bar.update(items: shown.map { items[$0] }, selected: shown.firstIndex(of: selected) ?? 0, tint: tint, select: { sel(shown[$0]) })
+            // Tab fields have queued their @FocusState requests. Give them a direct
+            // keyboard handoff before dismissing an otherwise orphaned search field.
+            if !bar.searchShown, bar.searchField.isFirstResponder {
+                g.postRender.append { [weak bar] in
+                    guard let bar, !bar.searchShown, bar.searchField.isFirstResponder else { return }
+                    _ = bar.searchField.resignFirstResponder()
+                }
+            }
             for button in bar.buttons where button.isEnabled != enabled {
                 if !enabled && button.isTracking { button.touchesCancelled([], with: nil) }
                 button.isEnabled = enabled
             }
+            for item in bar.items ?? [] where item.isEnabled != enabled { item.isEnabled = enabled }
             bar.isHidden = barHidden || sidebarWidth > 0
             _mountTabExtras(self, g, view, bar)
         }
@@ -355,34 +373,38 @@ final class _SUIPager: UIView {
     @objc func panned(_ g: UIPanGestureRecognizer) {
         guard let n = node, case .page = n.style else { return }
         let dx = g.translation(in: self).x
+        let step = n.pageStep
         let pages = subviews.filter { !($0 is UIPageControl) }
         switch g.state {
         case .changed:
             UIView.performWithoutAnimation {
-                for (i, p) in pages.enumerated() { p.frame.origin.x = CGFloat(i - n.selected) * bounds.width + dx }
+                for (i, p) in pages.enumerated() { p.frame.origin.x = CGFloat((i - n.selected) * step) * bounds.width + dx }
             }
         case .ended, .cancelled:
             var target = n.selected
             if g.state == .ended, n.enabled, !isHidden, window != nil {
                 // A flick uses the release direction, even when the drag reversed.
                 let vx = g.velocity(in: self).x
-                if abs(vx) > 500 { target += vx < 0 ? 1 : -1 }
-                else if abs(dx) > bounds.width / 4 { target += dx < 0 ? 1 : -1 }
+                if abs(vx) > 500 { target += vx < 0 ? step : -step }
+                else if abs(dx) > bounds.width / 4 { target += dx < 0 ? step : -step }
             }
             if target != n.selected, n.tabs.indices.contains(target) {
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) { n.select(target) }
+                withAnimation(n.reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.9)) { n.select(target) }
             } else {
                 // No state change. Settle the views without leaving an animation for the next render.
-                UIView.animate(withDuration: 0.3) {
-                    for (i, p) in pages.enumerated() { p.frame.origin.x = CGFloat(i - n.selected) * self.bounds.width }
+                let restore = {
+                    for (i, p) in pages.enumerated() { p.frame.origin.x = CGFloat((i - n.selected) * step) * self.bounds.width }
                 }
+                if n.reduceMotion { UIView.performWithoutAnimation(restore) }
+                else { UIView.animate(withDuration: 0.3, animations: restore) }
             }
         default: break
         }
     }
 }
 /// The iOS tab bar: material background, hairline, icon + title items, badges.
-final class _SUITabBar: UIView {
+final class _SUITabBar: UITabBar {
+    @objc var _isim_hostsBarContent: Bool { true }
     let backdrop = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     let hairline = UIView()
     let glass = _SUIGlassView(frame: .zero), roleGlass = _SUIGlassView(frame: .zero)
@@ -391,7 +413,6 @@ final class _SUITabBar: UIView {
     var minimized = false, hasAccessory = false
     /// iOS 26 search tab selected: its search field (and the tab to go back to)
     var search: _TabSearchHost?
-    let searchGlass = _SUIGlassView(frame: .zero)
     let searchField = _SUITabSearchField(frame: .zero)
     /// the search field showed at the last layout (to focus it when the search tab becomes selected)
     var searchShown = false
@@ -412,7 +433,7 @@ final class _SUITabBar: UIView {
         addSubview(backdrop)
         hairline.backgroundColor = .separator
         addSubview(hairline)
-        addSubview(glass); addSubview(roleGlass); addSubview(searchGlass); addSubview(searchField)
+        addSubview(glass); addSubview(roleGlass); addSubview(searchField)
         lens.isHidden = true
         for v in [lensPill, lensGlass] { v.lens = lens; addSubview(v) }
         if _tabBarMode() == 1 {
@@ -429,7 +450,7 @@ final class _SUITabBar: UIView {
                 let screen = UIScreen.main.bounds.height
                 let height = end.isEmpty || end.minY >= screen ? 0 : screen - end.minY
                 let bottomInset = w.safeAreaInsets.bottom
-                self.keyboardLift = height > 0 && self.searchField.field.isFirstResponder ? height - bottomInset + 8 : 0
+                self.keyboardLift = height > 0 && self.searchField.isFirstResponder ? height - bottomInset + 8 : 0
                 self.transform = self.placement(lift: self.lens.isHidden ? 0 : self.lens.alpha)
             }
         }
@@ -451,17 +472,37 @@ final class _SUITabBar: UIView {
             button.pill.removeFromSuperview()      // The floating bar hosts this below the buttons.
             button.removeFromSuperview()
         }
+        // Keep UIKit's item model current as SwiftUI reuses, hides and reorders the buttons.
+        // Use the real item for selection. A tab's appearance can change without a new identity.
+        let old = self.items ?? []
+        let model = items.enumerated().map { i, tab -> UITabBarItem in
+            let item: UITabBarItem
+            if i < old.count && buttons[i].tabID == (tab.tag ?? AnyHashable(tab.path)) {
+                item = old[i]
+                if item.title != tab.title { item.title = tab.title }
+                if item.image != tab.image { item.image = tab.image }
+            } else {
+                item = UITabBarItem(title: tab.title, image: tab.image, tag: (tab.tag?.base as? Int) ?? i)
+            }
+            if item.badgeValue != tab.badge { item.badgeValue = tab.badge }
+            return item
+        }
+        if old != model { self.items = model }
+        let current = model.indices.contains(selected) ? model[selected] : nil
+        if selectedItem !== current { selectedItem = current }
         // iOS 26+: search / prominent role tabs sit apart at the trailing end on their own glass circle
         let roleIndex = mode == 1 ? items.lastIndex(where: { $0.role != 0 }) : nil
         var area = bounds
         if mode == 1 { let inset: CGFloat = bounds.width > 600 ? (bounds.width - 560) / 2 : 21; area = CGRect(x: inset, y: 0, width: bounds.width - 2 * inset, height: 62) }
-        let compact = mode == 1 && !minimized && !hasAccessory && roleIndex == nil && (items.count == 1 || items.count == 3)
+        let compact = mode == 1 && !minimized && !hasAccessory && roleIndex == nil && (1...3).contains(items.count)
         if compact {
-            // Measured with one and three tabs: a 94 pt pill, 86 pt between centres and 4 pt of glass
+            // With up to three tabs: a 94 pt pill, 86 pt between centres and 4 pt of glass
             // at each end. Wider titles keep 24 pt to the outer edge. Accessories use the full width.
             let ideal = items.reduce(CGFloat(16)) { $0 + max(86, Self.width($1.title) + 32) }
             let width = min(area.width, ideal)
-            area = CGRect(x: bounds.midX - width / 2, y: area.minY, width: width, height: area.height)
+            let scale = max(1, traitCollection.displayScale)
+            let left = ((bounds.midX - width / 2) * scale).rounded() / scale
+            area = CGRect(x: left, y: area.minY, width: width, height: area.height)
         }
         if let _ = roleIndex { area.size.width -= 62 + 8 }
         let full = area
@@ -472,14 +513,15 @@ final class _SUITabBar: UIView {
         // TabRole.prominent: its glass circle is tinted (the icon white), like a prominent glass button
         let prominent = roleIndex.map { items[$0].role == 2 } ?? false
         roleGlass.glassTint = prominent ? tint : nil
-        searchGlass.isHidden = true; searchField.isHidden = true
         let wasShown = searchShown
         searchShown = false
         if let host = search, let ri = roleIndex, items[ri].role == 1 {
             searchShown = true
             if host.activateOnSelection, !wasShown {
-                let f = searchField.field
-                DispatchQueue.main.async { _ = f.becomeFirstResponder() }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.searchShown else { return }
+                    _ = self.searchField.becomeFirstResponder()
+                }
             }
             // search tab selected: the tab to go back to on a glass circle, then the search field across the bar
             let back = host.lastRegular < items.count && host.lastRegular != ri ? host.lastRegular : (items.indices.first { $0 != ri } ?? 0)
@@ -487,10 +529,9 @@ final class _SUITabBar: UIView {
             let circle = CGRect(x: side, y: area.minY + 7, width: high, height: high)
             glass.frame = circle; glass.radius = high / 2
             roleGlass.isHidden = true
-            searchGlass.isHidden = false; searchField.isHidden = false
-            searchGlass.frame = CGRect(x: circle.maxX + 12, y: circle.minY, width: bounds.width - (circle.maxX + 12) - side, height: high)
-            searchGlass.radius = high / 2
-            searchField.frame = searchGlass.frame
+            searchField.isHidden = false
+            let start = circle.maxX + 12
+            searchField.frame = CGRect(x: start, y: circle.minY, width: max(0, bounds.maxX - side - start), height: high)
             searchField.configure(host.config, tint: tint)
             for (i, it) in items.enumerated() {
                 let b = buttons[i]
@@ -505,6 +546,12 @@ final class _SUITabBar: UIView {
             }
             bringSubviewToFront(searchField)
             return
+        }
+        searchField.isHidden = true
+        // A handoff between inputs of equal height sends no keyboard frame change.
+        if keyboardLift != 0 {
+            keyboardLift = 0
+            transform = placement(lift: 0)
         }
         // the selected tab's pill reaches past its button, so the outer ones start further in
         let regular = items.indices.filter { $0 != roleIndex }
@@ -790,10 +837,20 @@ final class _SUITabButton: UIControl {
         badge.isHidden = it.badge == nil
         if let b = it.badge {
             badge.text = b
-            badge.font = .systemFont(ofSize: _isimGlassLook ? 12 : 13, weight: mode == 1 ? .medium : .regular)
-            let bh: CGFloat = mode == 1 ? 18 + 1.0 / 3 : 18, bw = max(bh, badge.sizeThatFits(CGSize(width: 100, height: 18)).width + 10)
-            badge.frame = CGRect(x: mode == 1 && !icon.isHidden && icon.image != nil ? icon.frame.midX + 8 + 1.0 / 3 : w / 2 + (mode == 1 ? 8 + 1.0 / 3 : 6), y: mode == 1 ? 2 : 3, width: bw, height: bh)
-            badge.layer.cornerRadius = bh / 2
+            let font = UIFont.systemFont(ofSize: _isimGlassLook ? 12 : 13, weight: mode == 1 ? .medium : .regular)
+            badge.font = font
+            let width = badge.sizeThatFits(CGSize(width: 100, height: 18)).width + 10
+            if mode == 1 {
+                // Place the badge on the bar's pixel grid, overlapping a wide icon by at
+                // most five points. Narrow icons keep the minimum offset from the tab centre.
+                let left = max(w / 2 + 8 + 1.0 / 3, icon.frame.maxX - 5)
+                let x = ((frame.minX + left) * px).rounded() / px - frame.minX
+                let h = (font.lineHeight * px).rounded(.up) / px + 4
+                badge.frame = CGRect(x: x, y: 2, width: max(h, (width * px).rounded() / px), height: h)
+            } else {
+                badge.frame = CGRect(x: w / 2 + 6, y: 3, width: max(18, width), height: 18)
+            }
+            badge.layer.cornerRadius = badge.bounds.height / 2
         }
     }
     override var isHighlighted: Bool {
@@ -816,33 +873,33 @@ extension EnvironmentValues {
     var _inSearchTab: Bool { get { self[_InSearchTabKey.self] } set { self[_InSearchTabKey.self] = newValue } }
     var _tabSearchHost: _TabSearchHost? { get { self[_TabSearchHostKey.self] } set { self[_TabSearchHostKey.self] = newValue } }
 }
-/// The search field on the tab bar's glass: a magnifier, the text (the searchable's binding) and its prompt.
-final class _SUITabSearchField: UIView, UITextFieldDelegate {
-    let icon = UIImageView(image: UIImage(systemName: "magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium))), field = UITextField()
+/// The whole search capsule is the field, including its magnifier and trailing padding.
+/// Use the same glass layout, text insets and clear button as SwiftUI's bottom search bar.
+final class _SUITabSearchField: UISearchTextField, UITextFieldDelegate {
     weak var config: _SearchConfig?
     override init(frame: CGRect) {
         super.init(frame: frame)
-        icon.tintColor = .label; icon.contentMode = .scaleAspectFit
-        field.font = .systemFont(ofSize: 17, weight: .medium); field.clearButtonMode = .whileEditing; field.returnKeyType = .search
-        field.delegate = self
-        field.accessibilityIdentifier = "tab-search-field"
-        field.addTarget(self, action: #selector(changed), for: .editingChanged)
-        addSubview(icon); addSubview(field)
+        _ = perform(NSSelectorFromString("_isim_setOnGlass:"), with: NSNumber(value: true))
+        clearButtonMode = .whileEditing
+        delegate = self
+        accessibilityIdentifier = "tab-search-field"
+        addTarget(self, action: #selector(changed), for: .editingChanged)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     func configure(_ c: _SearchConfig?, tint: UIColor) {
         config = c
-        let faint = UIColor { t in                       // as in a UISearchBar on glass
-            UIColor.secondaryLabel.resolvedColor(with: t).withAlphaComponent(UIAccessibility.isDarkerSystemColorsEnabled ? 0.6 : t.userInterfaceStyle == .dark ? 0.38 : 0.53)
+        // The light tab bar retains the hue of secondaryLabel. Otherwise use the glass field's ink.
+        let prompt = c?.prompt ?? "Search"
+        if traitCollection.userInterfaceStyle == .light && !UIAccessibility.isDarkerSystemColorsEnabled {
+            attributedPlaceholder = NSAttributedString(string: prompt, attributes: [.foregroundColor: UIColor.secondaryLabel.withAlphaComponent(0.53)])
+        } else {
+            attributedPlaceholder = nil
+            placeholder = prompt
         }
-        field.attributedPlaceholder = NSAttributedString(string: c?.prompt ?? "Search", attributes: [.foregroundColor: faint, .font: UIFont.systemFont(ofSize: 17, weight: .medium)])
-        if let t = c?.text.wrappedValue, field.text != t, !field.isFirstResponder { field.text = t }
-        field.tintColor = tint
-        let s = icon.image?.size ?? .zero
-        icon.frame = CGRect(x: 12 + (62.0 / 3 - s.width) / 2, y: (bounds.height - s.height) / 2 - 1.0 / 3, width: s.width, height: s.height)
-        field.frame = CGRect(x: 40 + 2.0 / 3, y: 0, width: bounds.width - 40 - 2.0 / 3 - 14, height: bounds.height)
+        if let t = c?.text.wrappedValue, text != t, !isFirstResponder { text = t }
+        tintColor = tint
     }
-    @objc func changed() { config?.text.wrappedValue = field.text ?? "" }
+    @objc func changed() { config?.text.wrappedValue = text ?? "" }
     func textFieldDidBeginEditing(_ textField: UITextField) { config?.searching.wrappedValue = true }
     func textFieldShouldReturn(_ textField: UITextField) -> Bool { config?.submit(); textField.resignFirstResponder(); return false }
     func textFieldDidEndEditing(_ textField: UITextField) { if (textField.text ?? "").isEmpty { config?.searching.wrappedValue = false } }

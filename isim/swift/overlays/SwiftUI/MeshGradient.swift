@@ -12,16 +12,17 @@ extension Color {
     public struct Resolved: Hashable, Sendable {
         public var red: Float, green: Float, blue: Float, opacity: Float
         public init(colorSpace: RGBColorSpace = .sRGB, red: Float, green: Float, blue: Float, opacity: Float = 1) {
-            if colorSpace == .sRGBLinear {
-                func enc(_ v: Float) -> Float { v <= 0.0031308 ? v * 12.92 : Float(1.055 * Foundation.pow(Double(v), 1 / 2.4) - 0.055) }
-                self.red = enc(red); self.green = enc(green); self.blue = enc(blue)
-            } else { self.red = red; self.green = green; self.blue = blue }
-            self.opacity = opacity
+            let (r, g, b) = Color._extendedSRGB(colorSpace, Double(red), Double(green), Double(blue))
+            self.red = Float(r); self.green = Float(g); self.blue = Float(b); self.opacity = opacity
         }
-        func lin(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : Float(Foundation.pow(Double((v + 0.055) / 1.055), 2.4)) }
-        public var linearRed: Float { get { lin(red) } set { red = Resolved(colorSpace: .sRGBLinear, red: newValue, green: 0, blue: 0).red } }
-        public var linearGreen: Float { get { lin(green) } set { green = Resolved(colorSpace: .sRGBLinear, red: newValue, green: 0, blue: 0).red } }
-        public var linearBlue: Float { get { lin(blue) } set { blue = Resolved(colorSpace: .sRGBLinear, red: newValue, green: 0, blue: 0).red } }
+        func lin(_ v: Float) -> Float {
+            if abs(v) <= 0.04045 { return v / 12.92 }
+            let x = Float(Foundation.pow((abs(Double(v)) + 0.055) / 1.055, 2.4))
+            return v < 0 ? -x : x
+        }
+        public var linearRed: Float { get { lin(red) } set { red = Float(Color._encodeSRGB(Double(newValue))) } }
+        public var linearGreen: Float { get { lin(green) } set { green = Float(Color._encodeSRGB(Double(newValue))) } }
+        public var linearBlue: Float { get { lin(blue) } set { blue = Float(Color._encodeSRGB(Double(newValue))) } }
         public var cgColor: CGColor { UIColor(red: CGFloat(red), green: CGFloat(green), blue: CGFloat(blue), alpha: CGFloat(opacity)).cgColor }
     }
     public init(_ resolved: Resolved) { self.init(red: Double(resolved.red), green: Double(resolved.green), blue: Double(resolved.blue), opacity: Double(resolved.opacity)) }
@@ -45,15 +46,16 @@ extension Color {
     }
 }
 
+// Extended sRGB mirrors the transfer curve below zero, just as _fromOklab does.
+func _gradientLinear(_ v: Double) -> Double {
+    if abs(v) <= 0.04045 { return v / 12.92 }
+    let x = pow((abs(v) + 0.055) / 1.055, 2.4)
+    return v < 0 ? -x : x
+}
+
 /// sRGB <-> Oklab (Björn Ottosson's), for perceptual mixing.
 func _oklab(_ c: [Double]) -> [Double] {
-    // Extended sRGB mirrors the transfer curve below zero, just as _fromOklab does for wide gradients.
-    func lin(_ v: Double) -> Double {
-        if abs(v) <= 0.04045 { return v / 12.92 }
-        let x = pow((abs(v) + 0.055) / 1.055, 2.4)
-        return v < 0 ? -x : x
-    }
-    let r = lin(c[0]), g = lin(c[1]), b = lin(c[2])
+    let r = _gradientLinear(c[0]), g = _gradientLinear(c[1]), b = _gradientLinear(c[2])
     let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
     let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
     let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
@@ -214,7 +216,10 @@ extension MeshGradient: _PaintStyle, _ColorFallback {
     }
     let bg = _rgbaOf(m.background.uiColor)
     if bg[3] > 0 {
-        let px = [UInt8(bg[0] * bg[3] * 255), UInt8(bg[1] * bg[3] * 255), UInt8(bg[2] * bg[3] * 255), UInt8(bg[3] * 255)]
+        // A Display P3 background can resolve outside sRGB. Clamp before premultiplying into RGBA8.
+        let alpha = min(1, bg[3])
+        func channel(_ v: Double) -> UInt8 { UInt8(max(0, min(1, v)) * alpha * 255) }
+        let px = [channel(bg[0]), channel(bg[1]), channel(bg[2]), UInt8(alpha * 255)]
         for i in 0..<(W * H) { buf[i * 4] = px[0]; buf[i * 4 + 1] = px[1]; buf[i * 4 + 2] = px[2]; buf[i * 4 + 3] = px[3] }
     }
     // each patch: a grid of small triangles with interpolated colours

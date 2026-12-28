@@ -122,9 +122,9 @@ def test_liquid_glass_settings(launch, device_data, os_version):
     if os_version.startswith("27"):
         dev.wait_tap_id("settings-appearance")
         dev.wait_tap_id("settings-liquid-glass")
-        slider = dev.wait_for(label=r"^Clear, Tinted$")                # the list row: Clear, the slider, Tinted
+        slider = dev.wait_for(id="settings-glass-slider", type="slider")
         y = slider.y + slider.h / 2
-        dev.drag(slider.x + slider.w / 2, y, slider.x + slider.w - 60, y)
+        dev.drag(slider.x + slider.w / 2, y, slider.x + slider.w - 5, y)
     else:
         dev.wait_tap_id("settings-display")
         dev.wait_tap_id("settings-liquid-glass")

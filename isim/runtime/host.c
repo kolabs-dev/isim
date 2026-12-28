@@ -52,6 +52,7 @@
 
 #include "runtime.h"
 #include "glass_color.h"
+#include "host_paint.h"
 #include "platform.h"
 #include "host_crypto.h"
 /* host_pki.c */
@@ -474,12 +475,15 @@ static void send_orient_to_shell(int o) {
     struct shell_msg m = { .type = SM_ORIENT }; snprintf(m.a, sizeof m.a, "%d", o);
     send(client_sock, &m, sizeof m, MSG_NOSIGNAL);
 }
+static void system_width_matrix(FcPattern *pattern, gpointer data);
 /* the Pango context the isim_text_* functions lay text out with (the shell, which has no app surface, makes it for
    the status bar it draws over its overlays) */
 static void text_context(cairo_t *c) {
     if (!pctx) {
         pctx = pango_cairo_create_context(c);
         pango_cairo_context_set_resolution(pctx, 72);
+        PangoFontMap *map = pango_context_get_font_map(pctx);
+        if (PANGO_IS_FC_FONT_MAP(map)) pango_fc_font_map_set_default_substitute(PANGO_FC_FONT_MAP(map), system_width_matrix, NULL, NULL);
         /* Keep custom, monospaced and legacy layouts on the normal
            context. TextKit can retain a layout across other text draws. */
         optical_ctx = pango_cairo_create_context(c);
@@ -630,10 +634,24 @@ static int wide_area(int whole, double *x0, double *y0, double *x1, double *y1) 
 }
 static int solid_cover(const double *rgba);
 static void glass_ground_hide(int whole);
+static void wide_append(cairo_surface_t *tgt, struct wide_gradient w) {
+    struct wide_list *l = cairo_surface_get_user_data(tgt, &wide_key);
+    if (!l) {
+        l = calloc(1, sizeof *l);
+        if (!l) { cairo_region_destroy(w.covered); return; }
+        if (cairo_surface_set_user_data(tgt, &wide_key, l, wide_free) != CAIRO_STATUS_SUCCESS) { free(l); cairo_region_destroy(w.covered); return; }
+    }
+    if (l->n == (int)(sizeof l->at / sizeof *l->at)) wide_drop(l, 0);
+    cairo_pattern_reference(w.shown);
+    if (w.beyond) cairo_pattern_reference(w.beyond);
+    l->at[l->n++] = w;
+}
 void isim_host_wide_gradient(cairo_pattern_t *shown, cairo_pattern_t *beyond, int whole) {
     if (!solid_cover((const double[]){ 0, 0, 0, 1 })) return;                 /* blended with what is there, it hides nothing */
     /* Only solid fills (shown == NULL) and padded linear gradients certainly cover their whole area. */
-    int full = !shown || (cairo_pattern_get_type(shown) == CAIRO_PATTERN_TYPE_LINEAR && cairo_pattern_get_extend(shown) != CAIRO_EXTEND_NONE);
+    int full = !shown || ((cairo_pattern_get_type(shown) == CAIRO_PATTERN_TYPE_LINEAR ||
+                           cairo_pattern_get_type(shown) == CAIRO_PATTERN_TYPE_SURFACE) &&
+                          cairo_pattern_get_extend(shown) != CAIRO_EXTEND_NONE);
     if (shown && full) glass_ground_hide(whole);
     cairo_surface_t *tgt = cairo_get_group_target(cr);
     struct wide_list *l = cairo_surface_get_user_data(tgt, &wide_key);
@@ -659,15 +677,7 @@ void isim_host_wide_gradient(cairo_pattern_t *shown, cairo_pattern_t *beyond, in
         if (cairo_region_union_rectangle(o->covered, &r) != CAIRO_STATUS_SUCCESS) wide_drop(l, i);
     }
     if (!beyond && (full || !l->n)) return;
-    if (!l) {
-        l = calloc(1, sizeof *l);
-        if (!l) return;
-        if (cairo_surface_set_user_data(tgt, &wide_key, l, wide_free) != CAIRO_STATUS_SUCCESS) { free(l); return; }
-    }
-    if (l->n == (int)(sizeof l->at / sizeof *l->at)) wide_drop(l, 0);
-    cairo_pattern_reference(shown);
-    if (beyond) cairo_pattern_reference(beyond);
-    l->at[l->n++] = w;
+    wide_append(tgt, w);
 }
 static uint32_t *surface_argb(cairo_surface_t *s, int *w, int *h, int *stride);
 static const cairo_user_data_key_t under_key;
@@ -676,10 +686,47 @@ static const cairo_user_data_key_t under_key;
    them, a little less than fully, and then mixed: where a channel is 0, or below in colours beyond sRGB, as on a blue
    button, it stays short of white. These are the panes drawn so far in this frame, in device pixels, for ink inside of them. */
 struct glass_past { float *at; double x, y, step; int w, h; };                /* at (x, y) and every `step` pixels from there */
-struct glass_pane { double box[4]; int dark, batch; struct glass_past past; struct { double box[4], light; } held; };             /* batch: panes drawn together, the last of which has the map of all; held: a selected tab's pill on it (glass_selection) */
+struct glass_pane {
+    double box[4], radius;
+    int dark, clear;
+    int batch;                       /* panes drawn together share the last pane's map */
+    int layer;                       /* owner group, 0 on the base surface */
+    int opacity;                     /* original pane alpha after group opacity, or 0 when unknown */
+    double shown;                    /* the same for nested glass, also of a pane with fills on it */
+    cairo_region_t *lost;            /* those fills, once the group they share with the pane is faint */
+    struct glass_past past;
+    struct { double box[4], light; } held;  /* selected tab's pill (glass_selection) */
+};
 /* The pixels that opaque fills have hidden of the panes up to `batch`. What was filled in a group is known by the group. */
 struct glass_cover { cairo_region_t *px; cairo_surface_t *group; int batch; };
-static _Thread_local struct glass_ground { cairo_t *on; int n, batch, covers; struct glass_pane pane[48]; struct glass_cover cover[48]; } glass_ground;
+/* Pane maps and occlusion regions belong to a drawing context. A bitmap can
+   be rebound after another context has drawn glass, and a temporary shadow
+   context can be destroyed and its address reused between draws. */
+struct pane_history { cairo_t *on; int n, batch, covers; struct glass_pane pane[48]; struct glass_cover cover[48]; };
+static cairo_user_data_key_t pane_key;
+static void pane_history_free(void *data) {
+    struct pane_history *p = data;
+    for (int i = 0; i < p->n; i++) { free(p->pane[i].past.at); cairo_region_destroy(p->pane[i].lost); }
+    for (int i = 0; i < p->covers; i++) cairo_region_destroy(p->cover[i].px);
+    free(p);
+}
+static struct pane_history *pane_history_current(void) {
+    static _Thread_local struct pane_history empty;
+    struct pane_history *p = cr ? cairo_get_user_data(cr, &pane_key) : NULL;
+    return p ? p : &empty;
+}
+#define glass_ground (*pane_history_current())
+static int glass_begin_batch(void) {
+    if (!cr) return 0;
+    struct pane_history *p = cairo_get_user_data(cr, &pane_key);
+    if (!p) {
+        p = calloc(1, sizeof *p);
+        if (!p || cairo_set_user_data(cr, &pane_key, p, pane_history_free)) { free(p); return 0; }
+        p->on = cr;
+    }
+    p->batch++;
+    return 1;
+}
 static _Thread_local struct glass_past glass_past;                            /* of the shapes just drawn */
 static const double GlassWhite = .965, GlassWhiteBeyond = .953;                /* the second where the colour beyond sRGB is known (measured) */
 /* What bars and buttons write on their own glass by default is not quite white or black, and keeps a third of the glass:
@@ -700,6 +747,7 @@ static void glass_cover_drop(int i) {
 static void glass_ground_drop(int i) {
     struct glass_pane *p = &glass_ground.pane[i];
     if (p->past.at && i && p[-1].batch == p->batch) p[-1].past = p->past; else free(p->past.at);
+    cairo_region_destroy(p->lost);
     memmove(&glass_ground.pane[i], &glass_ground.pane[i + 1], sizeof *glass_ground.pane * (size_t)(--glass_ground.n - i));
     while (!glass_ground.n && glass_ground.covers) glass_cover_drop(glass_ground.covers - 1);
 }
@@ -712,23 +760,46 @@ static void device_box(double x, double y, double w, double h, double b[4]) {
         b[0] = fmin(b[0], px); b[1] = fmin(b[1], py); b[2] = fmax(b[2], px); b[3] = fmax(b[3], py);
     }
 }
-/* panes that new glass replaces are no longer there */
-static void glass_ground_cover(double x, double y, double w, double h) {
-    if (glass_ground.on != cr || !glass_ground.n) return;
-    double b[4]; device_box(x, y, w, h, b);
-    for (int i = glass_ground.n - 1; i >= 0; i--) {
-        const double *g = glass_ground.pane[i].box;
-        if (g[0] >= b[0] - .5 && g[1] >= b[1] - .5 && g[2] <= b[2] + .5 && g[3] <= b[3] + .5) glass_ground_drop(i);
+/* A temporary pane may disappear or supply only a mask. Supersede
+   older glass in its own layer first, then in the parent when promoted. */
+static int glass_ground_cover(const double b[4], int layer, int before) {
+    for (int i = before - 1; i >= 0; i--) {
+        const struct glass_pane *p = &glass_ground.pane[i];
+        const double *g = p->box;
+        if (p->layer == layer && g[0] >= b[0] - .5 && g[1] >= b[1] - .5 && g[2] <= b[2] + .5 && g[3] <= b[3] + .5) {
+            glass_ground_drop(i);
+            before--;
+        }
     }
+    return before;
 }
-static void glass_ground_add(double x, double y, double w, double h, int dark) {
+/* Identify a transparency group by the first glass batch drawn in
+   it. The surface itself can be destroyed and its address reused. */
+static const cairo_user_data_key_t glass_layer_key;
+static int glass_layer(cairo_surface_t *group, int create) {
+    int *id = cairo_surface_get_user_data(group, &glass_layer_key);
+    if (!id && create && group != cairo_get_target(cr)) {
+        if (!(id = malloc(sizeof *id))) return 0;
+        *id = create;
+        if (cairo_surface_set_user_data(group, &glass_layer_key, id, free)) { free(id); return 0; }
+    }
+    return id ? *id : 0;
+}
+static void glass_ground_add(double x, double y, double w, double h, double radius, int dark, int clear) {
     if (!(w > 0 && h > 0)) return;
-    if (glass_ground.on != cr) { glass_ground_clear(); glass_ground.on = cr; }
-    glass_ground_cover(x, y, w, h);
+    int layer = glass_layer(cairo_get_group_target(cr), glass_ground.batch);
+    double box[4]; device_box(x, y, w, h, box);
+    glass_ground_cover(box, layer, glass_ground.n);
     if (glass_ground.n == sizeof glass_ground.pane / sizeof *glass_ground.pane) glass_ground_drop(0);
     struct glass_pane *p = &glass_ground.pane[glass_ground.n++];
-    *p = (struct glass_pane){ .dark = dark, .batch = glass_ground.batch };
-    device_box(x, y, w, h, p->box);
+    *p = (struct glass_pane){ .dark = dark, .clear = clear, .batch = glass_ground.batch };
+    p->layer = layer; p->opacity = 255; p->shown = 1;
+    memcpy(p->box, box, sizeof box);
+    if (radius > 0) {
+        double dx = radius, dy = 0;
+        cairo_user_to_device_distance(cr, &dx, &dy);
+        p->radius = fmin(hypot(dx, dy), .5 * fmin(p->box[2] - p->box[0], p->box[3] - p->box[1]));
+    }
 }
 /* Forgets the fills of groups that are gone. push_group links each group to what is under it; any other one is short-lived,
    inside of those there are. */
@@ -740,26 +811,74 @@ static void glass_covers_sync(void) {
         glass_cover_drop(glass_ground.covers - 1);
     }
 }
+/* Cull distant panes before narrowing device coordinates to int. */
+static int glass_contains(const cairo_region_t *px, const double *q) {
+    cairo_rectangle_int_t bounds;
+    cairo_region_get_extents(px, &bounds);
+    double l = ceil(q[0] - 1e-3), t = ceil(q[1] - 1e-3), r = floor(q[2] + 1e-3), b = floor(q[3] + 1e-3);
+    if (!(r > l && b > t && l >= bounds.x && t >= bounds.y &&
+          r <= (double)bounds.x + bounds.width && b <= (double)bounds.y + bounds.height)) return 0;
+    cairo_rectangle_int_t all = { (int)l, (int)t, (int)(r - l), (int)(b - t) };
+    return cairo_region_contains_rectangle(px, &all) == CAIRO_REGION_OVERLAP_IN;
+}
 /* Forgets the panes that a cover hides all of; with the last pane go the covers. */
 static void glass_ground_prune(const struct glass_cover *c) {
     if (c->group != cairo_get_target(cr)) return;                             /* the group may turn out to be faint */
     for (int i = glass_ground.n - 1; i >= 0; i--) {
-        const double *q = glass_ground.pane[i].box;
-        if (glass_ground.pane[i].batch > c->batch) continue;                  /* newer glass, over it */
-        cairo_rectangle_int_t all = { (int)ceil(q[0] - 1e-3), (int)ceil(q[1] - 1e-3), 0, 0 };
-        all.width = (int)floor(q[2] + 1e-3) - all.x; all.height = (int)floor(q[3] + 1e-3) - all.y;
-        if (all.width > 0 && all.height > 0 && cairo_region_contains_rectangle(c->px, &all) == CAIRO_REGION_OVERLAP_IN) glass_ground_drop(i);
+        const struct glass_pane *p = &glass_ground.pane[i];
+        if (p->batch <= c->batch && glass_contains(c->px, p->box)) glass_ground_drop(i);
         if (!glass_ground.n) return;
     }
 }
 /* A group was popped: painted at full strength (`whole`), its fills hide as much as if they were drawn directly. */
-static void glass_covers_popped(cairo_surface_t *group, int whole) {
+static void glass_covers_popped(cairo_surface_t *group, int whole, int layer, int discard, const cairo_region_t *opaque, double alpha) {
     if (glass_ground.on != cr) return;
     cairo_surface_t *under = cairo_get_group_target(cr);
+    if (layer) {
+        /* Only a full-strength group leaves the original glass colour
+           intact for a containing group or a subsequent lens. */
+        int owner = discard ? 0 : glass_layer(under, glass_ground.batch);
+        for (int i = glass_ground.n - 1; i >= 0; i--) {
+            struct glass_pane *p = &glass_ground.pane[i];
+            if (p->layer != layer) continue;
+            if (discard || (opaque && !glass_contains(opaque, p->box))) {
+                glass_ground_drop(i);
+                continue;
+            }
+            p->layer = owner;
+            if (!whole) {
+                /* A later wide composite can still receive the signed
+                   channels of a pane faded into an empty parent. Reject
+                   replacement fills before their covers are retired. */
+                int a = alpha > 0 && alpha < 1 && cairo_get_operator(cr) == CAIRO_OPERATOR_OVER ? (int)lround(255 * alpha) : 0;
+                p->opacity = a < 255 ? (p->opacity * a + 127) / 255 : 0;
+                for (int j = 0; p->opacity && j < glass_ground.covers; j++) {
+                    const struct glass_cover *c = &glass_ground.cover[j];
+                    if (c->group == group && c->batch >= p->batch) p->opacity = 0;
+                }
+                /* The amount of nested glass must not jump at the end of a fade.
+                   Remember what those fills hide, wherever a control is drawn. */
+                p->shown *= alpha > 0 && alpha < 1 && cairo_get_operator(cr) == CAIRO_OPERATOR_OVER ? alpha : 0;
+                for (int j = 0; p->shown > 0 && j < glass_ground.covers; j++) {
+                    const struct glass_cover *c = &glass_ground.cover[j];
+                    if (c->group != group || c->batch < p->batch) continue;
+                    if (!p->lost) p->lost = cairo_region_create();
+                    if (cairo_region_union(p->lost, c->px)) p->shown = 0;
+                }
+            }
+            if (p->opacity == 255) {
+                double box[4]; memcpy(box, p->box, sizeof box);
+                i = glass_ground_cover(box, owner, i);
+            }
+        }
+    }
     for (int i = glass_ground.covers - 1; i >= 0 && glass_ground.n; i--) {
         struct glass_cover *c = &glass_ground.cover[i];
         if (c->group != group) continue;
-        if (!whole) { glass_cover_drop(i); continue; }
+        if (!whole || (opaque && (cairo_region_intersect(c->px, opaque) || cairo_region_is_empty(c->px)))) {
+            glass_cover_drop(i);
+            continue;
+        }
         int j = i - 1;
         while (j >= 0 && (glass_ground.cover[j].group != under || glass_ground.cover[j].batch != c->batch)) j--;
         if (j >= 0) {                                                         /* one for all that is there */
@@ -820,6 +939,7 @@ static cairo_region_t *covered_pixels(int whole, const cairo_rectangle_int_t *in
     cairo_pattern_destroy(p);
     return px;
 }
+static void glass_ground_hide_pixels(cairo_region_t *px);
 /* An opaque fill of the path (or, `whole`, of the clip) hides the glass under it: what is drawn there next is not on glass. */
 static void glass_ground_hide(int whole) {
     if (glass_ground.on != cr || !glass_ground.n) return;
@@ -841,6 +961,9 @@ static void glass_ground_hide(int whole) {
         px = covered_pixels(whole, &(cairo_rectangle_int_t){ l, t, (int)ceil(g[2]) - l, (int)ceil(g[3]) - t });
     }
     cairo_set_matrix(cr, &m);
+    glass_ground_hide_pixels(px);
+}
+static void glass_ground_hide_pixels(cairo_region_t *px) {
     if (!px) return;
     glass_covers_sync();
     cairo_surface_t *group = cairo_get_group_target(cr);
@@ -919,6 +1042,41 @@ static int glass_past_at(const struct glass_past *p, double x, double y, double 
     }
     return any;
 }
+static uint32_t glass_black_ink(uint32_t pixel, const double beyond[3], double alpha);
+
+/* The subtractive ink of a label can be darker than black. A translucent
+   parent can bring it back into range. Keep the local colour and coverage
+   until that group is painted, in tiles allocated only over such ink. */
+struct glass_subtraction { int batch; uint32_t shown, source; };
+struct glass_subtractions { size_t columns, count; struct glass_subtraction *tile[]; };
+static cairo_user_data_key_t subtraction_key;
+static void glass_free_subtractions(void *data) {
+    struct glass_subtractions *map = data;
+    for (size_t i = 0; i < map->count; i++) free(map->tile[i]);
+    free(map);
+}
+static struct glass_subtractions *glass_subtractions(cairo_surface_t *group, int w, int h) {
+    cairo_surface_t *under = cairo_surface_get_user_data(group, &under_key);
+    const struct wide_list *l = under ? cairo_surface_get_user_data(under, &wide_key) : NULL;
+    if (!l || l->n != 1 || !l->at[0].beyond) return NULL;
+    struct glass_subtractions *map = cairo_surface_get_user_data(group, &subtraction_key);
+    if (!map) {
+        size_t columns = ((size_t)w + 15) / 16, count = columns * (((size_t)h + 15) / 16);
+        if (count > (SIZE_MAX - sizeof *map) / sizeof *map->tile) return NULL;
+        map = calloc(1, sizeof *map + count * sizeof *map->tile);
+        if (!map) return NULL;
+        map->columns = columns;
+        map->count = count;
+        if (cairo_surface_set_user_data(group, &subtraction_key, map, glass_free_subtractions)) { free(map); return NULL; }
+    }
+    return map;
+}
+static struct glass_subtraction *glass_subtraction_at(struct glass_subtractions *map, int x, int y, int create) {
+    struct glass_subtraction **tile = &map->tile[(y >> 4) * map->columns + (x >> 4)];
+    if (!*tile && create) *tile = calloc(256, sizeof **tile);
+    return *tile ? *tile + 16 * (y & 15) + (x & 15) : NULL;
+}
+
 /* Takes the group pushed last and puts it on the glass, `on` as from isim_host_on_glass. Ink of another colour than black
    on light glass and white is mixed as usual, and so is all ink on an opaque fill that hides the glass. `on` may have
    isim_host_bar_ink of the colour added. */
@@ -942,6 +1100,8 @@ void isim_host_pop_ink(int on) {
         int dx = (int)lround(ox - ix), dy = (int)lround(oy - iy), os;
         uint32_t *res = surface_argb(out, &iw, &ih, &os);
         cairo_region_t *hidden = glass_hidden(on, -ix, -iy, iw - ix, ih - iy);
+        int retain = pane->layer && !pane->dark && !pane->clear;
+        struct glass_subtractions *sub = NULL;
         for (int j = 0; j < ih; j++) for (int i = 0; i < iw; i++) {
             uint32_t s = from[(size_t)j * is + i], *r = &res[(size_t)j * os + i];
             int x = i + dx, y = j + dy;
@@ -954,9 +1114,18 @@ void isim_host_pop_ink(int on) {
                    takes on light from what is behind the bar, less of the red. */
                 double more = a && pane->dark ? pane->held.light * a : 0;
                 int tinted = (s & 0xffffff) != a * 0x010101u && s & 0xffffff;
+                /* A bright selection leaves less shadow to subtract from
+                   coloured ink. Measure the local light before adding ink,
+                   with the ordinary attenuation as the limit. */
+                double loss = 0;
+                if (tinted && !pane->dark) {
+                    double light = .21 * (d >> 16 & 255) + .72 * (d >> 8 & 255) + .07 * (d & 255);
+                    loss = .30 * (1 - light / 255) * a;
+                }
                 for (int k = 0; k < 32; k += 8) {
                     double c = s >> k & 255;
-                    if (tinted && k < 24) c = fmin(a, pane->dark ? c + more * (k == 16 ? .4 : .45) : c * .955);
+                    if (tinted && k < 24) c = fmin(a, pane->dark ? c + more * (k == 16 ? .4 : .45)
+                                                                : fmax(c * .955, c - loss));
                     v |= (uint32_t)lround(fmin(255, c + (d >> k & 255) * (255 - a) / 255.)) << k;
                 }
                 *r = v;
@@ -981,7 +1150,15 @@ void isim_host_pop_ink(int on) {
                 *r = v | 0xff000000u;
                 continue;
             }
-            if (beyond && (pane->dark || s & 0xffffff)) {             /* (black is taken from the colours as shown) */
+            /* Clear glass shows the display-space mix even at a glyph's
+               partially covered edges. Regular glass needs it where a
+               highlight exceeds white, with about two levels more ink. */
+            if (!pane->dark && !(s & 0xffffff) && !bare && a && d >> 24 == 255 &&
+                (beyond || (pane->clear && a < 255))) {
+                *r = glass_black_ink(d, beyond ? off : NULL, a / 255. * (pane->clear ? 1 : 1.008));
+                goto black;
+            }
+            if (beyond) {
                 for (int k = 0; k < 3; k++) {
                     double under = (d >> 8 * k & 255) + 255 * off[k], c = (s >> 8 * k & 255) + under * (255 - a) / 255.;
                     v |= (uint32_t)lround(fmin(255, fmax(0, c))) << 8 * k;
@@ -995,6 +1172,13 @@ void isim_host_pop_ink(int on) {
                 v |= (c > 255 ? 255 : c) << k;
             }
             *r = v;
+            if (!a || bare || (s & 0xffffff) || d >> 24 != 255) continue;
+        black:
+            if (retain && !((*r & 255) && (*r >> 8 & 255) && (*r >> 16 & 255))) {
+                if (!sub && !(sub = glass_subtractions(tgt, tw, th))) { retain = 0; continue; }
+                struct glass_subtraction *saved = glass_subtraction_at(sub, x, y, 1);
+                if (saved) *saved = (struct glass_subtraction){ pane->batch, *r, (d & 0xffffff) | (a << 24) };
+            }
         }
         cairo_region_destroy(hidden);
         cairo_surface_mark_dirty(out);
@@ -1028,7 +1212,7 @@ ISIM_GUEST_ABI void isim_gfx_translate(double x, double y) { cairo_translate(cr,
 ISIM_GUEST_ABI void isim_gfx_scale(double sx, double sy) { cairo_scale(cr, sx, sy); }
 
 /* corner shape of rounded rects: 1 continuous (Apple's "squircle" corners, the default for system drawing),
-   0 circular arcs (CALayer's default cornerCurve), 2 the continuous corner of iOS 26's glass panels, sheets and popovers,
+   0 circular arcs (CALayer's default cornerCurve), 2 the continuous corner of iOS 26's glass panels and popovers,
    which come into their edges a little sooner than filled shapes do */
 static int corner_continuous = 1;
 ISIM_GUEST_ABI int isim_gfx_corner_curve(int continuous) {
@@ -1119,6 +1303,7 @@ static void rounded_panel(double x, double y, double w, double h, double r) {
     rounded(x, y, w, h, r);
     corner_continuous = was;
 }
+static int layer_rounded(double x, double y, double w, double h, double r, const double *rgba);
 /* each starts a new path: isim_path_fill / isim_path_stroke keep theirs (preserve) */
 static int pixel_quad(double x, double y, double w, double h, double p[4]);
 /* A square clip takes whole pixels, as a layer that is filled does. */
@@ -1130,7 +1315,7 @@ ISIM_GUEST_ABI void isim_gfx_clip_rounded(double x, double y, double w, double h
         cairo_identity_matrix(cr);
         cairo_rectangle(cr, p[0], p[1], fmax(0, p[2] - p[0]), fmax(0, p[3] - p[1]));
         cairo_set_matrix(cr, &m);
-    } else rounded(x, y, w, h, r);
+    } else layer_rounded(x, y, w, h, r, NULL);
     cairo_clip(cr);
 }
 static int solid_cover(const double *rgba) {
@@ -1148,7 +1333,7 @@ static double half_float(double v) {
     return ldexp(rint(ldexp(v, 11 - e)), e - 11);
 }
 /* Fills the path. Cairo mixes a translucent colour in with 8 bits for the colour, its alpha and their product, which can be
-   more than a level off over a whole view; here every channel of an opaque backdrop is mixed exactly and rounded once.
+   more than a level off over a whole view; here the premultiplied channels, including alpha, are mixed and rounded once.
    So is an opaque colour that is added to the backdrop, or taken away from it (never past black, unlike a difference). */
 #define TAKES_AWAY CAIRO_OPERATOR_DEST          /* isim_gfx_set_blend(6): Cairo has no such operator, and nothing else uses this one */
 ISIM_GUEST_ABI void isim_gfx_pop_group(double alpha);
@@ -1175,22 +1360,22 @@ static int whole_pixels(double x0, double y0, double x1, double y1) {
     cairo_path_destroy(path);
     return ok;
 }
-/* Every channel of opaque pixels times `rest`, plus `ink`, rounded once and cut off at 0 and 255. Half precision numbers
+/* Every channel of premultiplied pixels times `rest`, plus `ink`, rounded once and cut off at 0 and 255. Half precision numbers
    are whole in 16.16 bits unless they are tiny, and a product fits 16 bits for each half of them. For tiny ones, or where a
    channel can be cut off, `level` has all 256 results. */
 typedef uint16_t mix_wide __attribute__((vector_size(32)));
 typedef uint8_t mix_bytes __attribute__((vector_size(16)));
-struct mix { mix_wide high, low, ink, ink_low; int plain; uint8_t level[3][256]; };
-static void mix_set(struct mix *m, double rest, const double ink[3]) {
+struct mix { mix_wide high, low, ink, ink_low; int plain; uint8_t level[4][256]; };
+static void mix_set(struct mix *m, double rest, const double ink[4]) {
     double part = rest * 65536;
     m->plain = part < 65536 && part == floor(part);
-    for (int k = 0; k < 3; k++) m->plain &= ink[k] >= 0 && 255 * (rest + ink[k]) + .5 < 256;
+    for (int k = 0; k < 4; k++) m->plain &= ink[k] >= 0 && 255 * (rest + ink[k]) + .5 < 256;
     for (int i = 0; m->plain && i < 16; i++) {
-        uint32_t of = i % 4 < 3 ? (uint32_t)part : 0, add = i % 4 < 3 ? (uint32_t)((255 * ink[i % 4] + .5) * 65536) : 255u << 16;
+        uint32_t of = (uint32_t)part, add = (uint32_t)((255 * ink[i % 4] + .5) * 65536);
         m->high[i] = (uint16_t)(of >> 8); m->low[i] = of & 255;
         m->ink[i] = (uint16_t)(add >> 8); m->ink_low[i] = add & 255;
     }
-    for (int k = 0; !m->plain && k < 3; k++)
+    for (int k = 0; !m->plain && k < 4; k++)
         for (int i = 0; i < 256; i++) m->level[k][i] = (uint8_t)fmin(255, fmax(0, floor(i * rest + 255 * ink[k] + .5)));
 }
 static inline mix_bytes mix_four(mix_bytes v, const struct mix *m) {
@@ -1214,12 +1399,17 @@ static void mix_pixels(uint32_t *to, const uint32_t *from, int n, const struct m
         }
     } else for (int i = 0; i < n; i++) {
         uint32_t v = from[i];
-        to[i] = 0xff000000u | (uint32_t)m->level[2][v >> 16 & 255] << 16 | (uint32_t)m->level[1][v >> 8 & 255] << 8 | m->level[0][v & 255];
+        to[i] = (uint32_t)m->level[3][v >> 24] << 24 | (uint32_t)m->level[2][v >> 16 & 255] << 16
+              | (uint32_t)m->level[1][v >> 8 & 255] << 8 | m->level[0][v & 255];
     }
 }
-/* Check opacity before writing any part of the target. Comparing with an opaque first pixel also
-   tells us when one mix suffices for the whole row. */
-static int opaque_row(const uint32_t *px, int n, uint8_t *uniform) {
+/* Check opacity before writing any part of the target when a blend needs it. In either
+   case comparing with the first pixel tells us when one mix suffices for the whole row. */
+static int mixable_row(const uint32_t *px, int n, int any_alpha, uint8_t *uniform) {
+    if (any_alpha) {
+        if (uniform) *uniform = n <= 1 || (px[0] == px[n - 1] && !memcmp(px, px + 1, (size_t)(n - 1) * sizeof *px));
+        return 1;
+    }
     uint32_t first = px[0] | 0xff000000u, diff = 0;
     for (int i = 0; i < n; i++) diff |= px[i] ^ first;
     if (uniform) *uniform = diff == 0;
@@ -1232,6 +1422,36 @@ static void mix_row(uint32_t *to, const uint32_t *from, int n, const struct mix 
         for (int i = 0; i < n; i++) to[i] = colour;
     } else mix_pixels(to, from, n, m);
 }
+static void mix_rgba(struct mix *mix, const double *rgba, int adds) {
+    double ink[4], part = half_float(rgba[3]);
+    ink[3] = adds ? 0 : part;
+    for (int k = 0; k < 3; k++) ink[k] = adds ? adds * half_float(rgba[2 - k]) : half_float(half_float(rgba[2 - k]) * part);
+    mix_set(mix, adds ? 1 : half_float(1 - part), ink);
+}
+/* Cairo's device coordinates exclude the backing surface's own scale.
+   Direct pixels and one-pixel corner spans need a one-to-one grid. */
+static int surface_pixel_grid(cairo_surface_t *s) {
+    double sx, sy;
+    cairo_surface_get_device_scale(s, &sx, &sy);
+    return sx == 1 && sy == 1;
+}
+/* A pane keeps the unclipped part of each channel in BGR order. Read
+   between grid nodes, then update the nodes from the original pixels. */
+static uint32_t glass_past_mix(const struct glass_past *past, double x, double y, uint32_t d,
+                               const double ink[3], double rest) {
+    double off[3];
+    if (!glass_past_at(past, x, y, off)) return 0;
+    uint32_t v = 0xff000000u;
+    for (int k = 0; k < 3; k++) v |= (uint32_t)lround(255 * fmin(1, fmax(0, ((d >> 8 * k & 255) / 255. + off[k]) * rest + ink[k]))) << 8 * k;
+    return v;
+}
+static void glass_past_update(float *f, int bare, uint32_t d, const double ink[3], double rest) {
+    for (int k = 0; k < 3; k++) {
+        if (bare && f[k] == 0) continue;
+        double w = ((bare ? f[k] > 0 : (d >> 8 * k & 255) / 255.) + f[k]) * rest + ink[k];
+        f[k] = (float)(w - fmin(1, fmax(0, w)));
+    }
+}
 static void fill_exact(const double *rgba, int preserve) {
     cairo_surface_t *tgt = cairo_get_group_target(cr), *mixed = NULL;
     int tw, th, ts;
@@ -1239,7 +1459,7 @@ static void fill_exact(const double *rgba, int preserve) {
     int adds = op == CAIRO_OPERATOR_ADD ? 1 : op == TAKES_AWAY ? -1 : 0;        /* isim_gfx_set_blend */
     int mixes = adds ? rgba[3] >= 1 : rgba[3] > 0 && rgba[3] < 1 && op == CAIRO_OPERATOR_OVER;
     uint32_t *to = mixes ? surface_argb(tgt, &tw, &th, &ts) : NULL;
-    if (to) {
+    if (to && surface_pixel_grid(tgt)) {
         double x0, y0, x1, y1, cx0, cy0, cx1, cy1, ox, oy;
         cairo_save(cr);
         cairo_identity_matrix(cr);
@@ -1247,62 +1467,66 @@ static void fill_exact(const double *rgba, int preserve) {
         cairo_clip_extents(cr, &cx0, &cy0, &cx1, &cy1);
         cairo_surface_get_device_offset(tgt, &ox, &oy);
         int l = (int)fmax(0, floor(fmax(x0, cx0) + ox)), t = (int)fmax(0, floor(fmax(y0, cy0) + oy));
-        int r = (int)fmin(tw, ceil(fmin(x1, cx1) + ox)), b = (int)fmin(th, ceil(fmin(y1, cy1) + oy)), opaque = 1;
-        int mw, mh, ms, on = 0, direct = 0;
+        int r = (int)fmin(tw, ceil(fmin(x1, cx1) + ox)), b = (int)fmin(th, ceil(fmin(y1, cy1) + oy)), usable = 1;
+        int mw, mh, ms, on = 0, direct = 0, any_alpha = 0;
+        int in_gamut = !adds && rgba[0] >= 0 && rgba[0] <= 1 && rgba[1] >= 0 && rgba[1] <= 1 && rgba[2] >= 0 && rgba[2] <= 1;
         struct mix mix;
         struct glass_past *past = NULL;
         cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         if (r > l && b > t) {
-            double ink[3], part = half_float(rgba[3]);
-            for (int k = 0; k < 3; k++) ink[k] = adds ? adds * half_float(rgba[2 - k]) : half_float(half_float(rgba[2 - k]) * part);
-            mix_set(&mix, adds ? 1 : half_float(1 - part), ink);
+            mix_rgba(&mix, rgba, adds);
             past = glass_past_of(on = glass_pane_at(x0, y0, x1 - x0, y1 - y0));
             /* Whole pixels with nothing brighter than white or darker than black under them are mixed in place. */
             const struct wide_list *beyond = cairo_surface_get_user_data(tgt, &wide_key);
-            direct = !past && !(beyond && beyond->n) && whole_pixels(l - ox, t - oy, r - ox, b - oy);
+            int ordinary = !past && !(beyond && beyond->n);
+            /* An in-gamut OVER keeps each channel at or below the new alpha. Extended colours
+               and other blend modes still need an opaque target or Cairo's fallback. */
+            any_alpha = ordinary && in_gamut;
+            direct = ordinary && whole_pixels(l - ox, t - oy, r - ox, b - oy);
             if (direct) {
-                uint8_t *uniform = g_try_malloc(b - t);
-                for (int y = t; y < b && opaque; y++)
-                    opaque = opaque_row(to + (size_t)y * ts + l, r - l, uniform ? &uniform[y - t] : NULL);
-                for (int y = t; y < b && opaque; y++) {
+                /* In-gamut OVER accepts any destination alpha. Mix each row while it
+                   is hot. Only blends that might fall back need a full preflight. */
+                uint8_t *uniform = any_alpha ? NULL : g_try_malloc(b - t);
+                if (!any_alpha) for (int y = t; y < b && usable; y++)
+                    usable = mixable_row(to + (size_t)y * ts + l, r - l, 0, uniform ? &uniform[y - t] : NULL);
+                for (int y = t; y < b && usable; y++) {
                     uint32_t *row = to + (size_t)y * ts + l;
-                    mix_row(row, row, r - l, &mix, uniform && uniform[y - t]);
+                    uint8_t flat = uniform && uniform[y - t];
+                    if (any_alpha) mixable_row(row, r - l, 1, &flat);
+                    mix_row(row, row, r - l, &mix, flat);
                 }
                 g_free(uniform);
-                if (opaque) cairo_surface_mark_dirty_rectangle(tgt, l, t, r - l, b - t);
+                if (usable) cairo_surface_mark_dirty_rectangle(tgt, l, t, r - l, b - t);
             } else mixed = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, r - l, b - t);
         }
         uint32_t *px = mixed ? surface_argb(mixed, &mw, &mh, &ms) : NULL;
         if (px) {
-            for (int j = 0; j < mh && opaque; j++) {
+            for (int j = 0; j < mh && usable; j++) {
                 const uint32_t *d = to + (size_t)(t + j) * ts + l;
                 uint8_t uniform;
-                opaque = opaque_row(d, mw, &uniform);
-                if (opaque) mix_row(px + (size_t)j * ms, d, mw, &mix, uniform);
+                usable = mixable_row(d, mw, any_alpha, &uniform);
+                if (usable) mix_row(px + (size_t)j * ms, d, mw, &mix, uniform);
             }
             /* Glass can be brighter than white in a channel, or darker than black. What a thin fill leaves of that shows
                again, and is there for what comes after. */
-            if (!opaque) past = NULL;
+            if (!usable) past = NULL;
             if (past) {
-                /* Skip empty cells when an in-range
-                   OVER fill cannot push them outside [0, 1] (avoids thousands of cairo_in_fill calls). */
-                int in_gamut = !adds && rgba[0] >= 0 && rgba[0] <= 1 && rgba[1] >= 0 && rgba[1] <= 1
-                               && rgba[2] >= 0 && rgba[2] <= 1 && rgba[3] >= 0 && rgba[3] <= 1;
-                /* For a tiny fill, sampling its pixels is cheaper than scanning the entire pane. */
+                /* In-gamut OVER cannot push empty cells outside [0, 1]. For a tiny fill,
+                   sampling its pixels is cheaper than scanning the entire pane. */
                 size_t cells = (size_t)past->w * past->h;
                 int any_past = cells > (size_t)mw * mh;
                 for (size_t k = 0; !any_past && k < 3 * cells; k++)
                     if (past->at[k] != 0) { any_past = 1; break; }
                 if (any_past || !in_gamut) {
                     cairo_region_t *hidden = glass_hidden(on, l - ox, t - oy, r - ox, b - oy);
-                    double ink[3], rest = adds ? 1 : 1 - rgba[3], off[3];
+                    double ink[3], rest = adds ? 1 : 1 - rgba[3];
                     for (int k = 0; k < 3; k++) ink[k] = (adds ? adds : rgba[3]) * rgba[2 - k];
                     if (any_past) {
                         for (int j = 0; j < mh; j++) for (int i = 0; i < mw; i++) {
-                            if (hidden_at(hidden, l + i - ox, t + j - oy) || !glass_past_at(past, l + i - ox, t + j - oy, off)) continue;
-                            uint32_t d = to[(size_t)(t + j) * ts + l + i], v = 0xff000000u;
-                            for (int k = 0; k < 3; k++) v |= (uint32_t)lround(255 * fmin(1, fmax(0, ((d >> 8 * k & 255) / 255. + off[k]) * rest + ink[k]))) << 8 * k;
-                            px[(size_t)j * ms + i] = v;
+                            if (hidden_at(hidden, l + i - ox, t + j - oy)) continue;
+                            uint32_t d = to[(size_t)(t + j) * ts + l + i];
+                            uint32_t v = glass_past_mix(past, l + i - ox, t + j - oy, d, ink, rest);
+                            if (v) px[(size_t)j * ms + i] = v;
                         }
                     }
                     for (int j = 0; j < past->h; j++) {
@@ -1315,18 +1539,14 @@ static void fill_exact(const double *rgba, int preserve) {
                             if (x < l || x >= r || !cairo_in_fill(cr, x - ox + .5, y - oy + .5)) continue;
                             int bare = hidden_at(hidden, x - ox, y - oy);     /* the glass beside it still needs this; what shows of it was white or black */
                             uint32_t d = to[(size_t)y * ts + x];
-                            for (int k = 0; k < 3; k++) {
-                                if (bare && f[k] == 0) continue;
-                                double w = ((bare ? f[k] > 0 : (d >> 8 * k & 255) / 255.) + f[k]) * rest + ink[k];
-                                f[k] = (float)(w - fmin(1, fmax(0, w)));
-                            }
+                            glass_past_update(f, bare, d, ink, rest);
                         }
                     }
                     cairo_region_destroy(hidden);
                 }
             }
             /* So does a gradient beyond sRGB. */
-            struct glass_wide *wide = opaque && !past && !adds ? wide_under(tgt, l, t, mw, mh) : NULL;
+            struct glass_wide *wide = usable && !past && !adds ? wide_under(tgt, l, t, mw, mh) : NULL;
             if (wide) {
                 double ink[3];
                 for (int k = 0; k < 3; k++) ink[k] = rgba[3] * rgba[2 - k];
@@ -1337,7 +1557,7 @@ static void fill_exact(const double *rgba, int preserve) {
                 wide_done(wide);
             }
             cairo_surface_mark_dirty(mixed);
-            if (opaque) {
+            if (usable) {
                 cairo_set_source_surface(cr, mixed, l - ox, t - oy);
                 cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
                 cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
@@ -1347,7 +1567,7 @@ static void fill_exact(const double *rgba, int preserve) {
         }
         cairo_restore(cr);
         if (mixed) cairo_surface_destroy(mixed);
-        if (r <= l || b <= t || ((px || direct) && opaque)) { if (!preserve) cairo_new_path(cr); return; }
+        if (r <= l || b <= t || ((px || direct) && usable)) { if (!preserve) cairo_new_path(cr); return; }
     }
     if (adds < 0) {                                /* the clip applies when the group is popped */
         cairo_push_group(cr);
@@ -1362,6 +1582,10 @@ static void fill_exact(const double *rgba, int preserve) {
 static int pixel_quad(double x, double y, double w, double h, double p[4]) {
     cairo_matrix_t m; cairo_get_matrix(cr, &m);
     if (m.xy || m.yx || !(m.xx > 0 && m.yy > 0) || !(w > 0 && h > 0)) return 0;
+    /* A transform can shrink a one-pixel divider below a device pixel.
+       Snapping both ends would either lose it or make it fully opaque.
+       Let the path cover the two neighbouring pixels proportionally. */
+    if (m.xx == m.yy && fabs(m.xx - round(m.xx)) > 1e-6 && fmin(w, h) * m.xx < 1 - 1e-6) return 0;
     double e[4] = { x * m.xx + m.x0, y * m.yy + m.y0, (x + w) * m.xx + m.x0, (y + h) * m.yy + m.y0 };
     int whole = 1;
     for (int i = 0; i < 4; i++) {
@@ -1385,18 +1609,230 @@ static int clip_quad(double x, double y, double w, double h) {
     cairo_set_matrix(cr, &m);
     return 1;
 }
+/* A layer corner in diagonal coordinates, in units of its radius. For a pixel (x,y) measured
+   inward from the corner, x-y is constant on its inward diagonal. The boundary crosses that
+   diagonal where min(x,y) = inset(abs(x-y)). The part of that diagonal inside the layer is
+   a linear coverage ramp, with a width of one projected pixel for a straight edge.
+   Interpolate per edge between a circle and a cubic Hermite approximation to the continuous profile
+   according to the room available. The latter shares the circle's midpoint and tangent and levels off at its
+   reach. Heights and slopes between them are measured on plain rounded layers. */
+static double corner_hermite(double t, double length, double a, double b, double da, double db) {
+    double s = 1 - t;
+    return a * s * s * (1 + 2 * t) + b * t * t * (1 + 2 * s) + length * s * t * (s * da - t * db);
+}
+static double continuous_inset(double d) {
+    if (d >= CORNER_REACH) return 0;
+    if (d < .5) return corner_hermite(2 * d, .5, 1 - M_SQRT1_2, .0925, -.5, -.285);
+    if (d < 1) return corner_hermite(2 * d - 1, .5, .0925, .01295, -.285, -.053);
+    if (d < 1.25) return corner_hermite(4 * (d - 1), .25, .01295, .0046, -.053, -.020);
+    return corner_hermite((d - 1.25) / (CORNER_REACH - 1.25), CORNER_REACH - 1.25, .0046, 0, -.020, 0);
+}
+static double layer_inset(double delta, double r, double ex, double ey) {
+    double d = fabs(delta) / r, ease = delta > 0 ? ex : ey;
+    double arc = ease < 1 && d < 1 ? 1 - .5 * (d + sqrt(2 - d * d)) : 0;
+    return r * ((1 - ease) * arc + ease * continuous_inset(d));
+}
+
+/* Work in whole device pixels, inward from one corner. Clips and general fills
+   collect disjoint rectangles in a single Cairo path. For a plain image fill,
+   write those same spans directly instead of tessellating hundreds of boxes. */
+struct layer_target {
+    uint32_t *px, color;
+    int stride, x, y, sx, sy, l, t, r, b;
+    const struct mix *mix;
+};
+/* As in Cairo's image spans, multiply each byte by coverage with a bias of
+   127 before adding the high byte. Source and destination round separately. */
+static uint32_t layer_scale(uint32_t v, uint32_t a) {
+    uint32_t rb = (v & 0xff00ff) * a + 0x7f007f, ag = (v >> 8 & 0xff00ff) * a + 0x7f007f;
+    return ((rb + (rb >> 8 & 0xff00ff)) >> 8 & 0xff00ff) + ((ag + (ag >> 8 & 0xff00ff)) & 0xff00ff00);
+}
+static void layer_blend(const struct layer_target *d, uint32_t *p, uint32_t a) {
+    uint32_t ink = d->color;
+    if (d->mix) mix_pixels(&ink, p, 1, d->mix);
+    *p = layer_scale(ink, a) + layer_scale(*p, 255 - a);
+}
+/* Cairo rounds both the start in device coordinates and the relative length
+   to 24.8 fixed point. A one-pixel box can be limited by either. */
+static uint32_t layer_alpha(int origin, int step, double start, int first, int end) {
+    if (first >= start) return 255;
+    double edge = origin + step * start;
+    double part = (origin + step * (first + 1) - edge) * step;
+    return (uint32_t)fmin(255, rint(fmin(part, end - start) * 256));
+}
+/* Only one edge of each box can be fractional. */
+static void layer_box(const struct layer_target *d, double x, double y, int r, int b) {
+    if (!d->px) {
+        cairo_rectangle(cr, d->x + d->sx * x, d->y + d->sy * y, d->sx * (r - x), d->sy * (b - y));
+        return;
+    }
+    int l = MAX((int)x, d->l), t = MAX((int)y, d->t);
+    if (l >= r || t >= b || l >= d->r || t >= d->b) return;
+    uint32_t a = layer_alpha(d->x, d->sx, x, l, r), u = layer_alpha(d->y, d->sy, y, t, b);
+    r = MIN(r, d->r); b = MIN(b, d->b);
+    int start = d->sx > 0 ? d->x + l : d->x - r, width = r - l;
+    uint32_t color = d->color;
+    for (int j = t; j < b; j++) {
+        int line = d->sy > 0 ? d->y + j : d->y - 1 - j;
+        uint32_t *row = d->px + (size_t)line * d->stride + start;
+        if (j == t && u < 255) {
+            for (int i = 0; i < width; i++) layer_blend(d, row + i, u);
+            continue;
+        }
+        int n = width;
+        if (a < 255) {
+            layer_blend(d, row + (d->sx > 0 ? 0 : width - 1), a);
+            if (d->sx > 0) row++;
+            if (!--n) continue;
+        }
+        if (d->mix) mix_pixels(row, row, n, d->mix);
+        else for (int i = 0; i < n; i++) row[i] = color;
+    }
+}
+static void layer_quarter(const struct layer_target *d, double x, double y, int w, int h, double r, double ex, double ey) {
+    int right = (int)fmin(w, ceil(x + r * (ex ? CORNER_REACH : 1)));
+    int bottom = (int)fmin(h, ceil(y + r * (ey ? CORNER_REACH : 1)));
+    if (bottom < h) layer_box(d, x, bottom, w, h);
+    if (right < w) layer_box(d, right, y, w, bottom);
+    /* Only the corner remains. The clip may expose just the straight
+       strips already drawn. Path construction still needs the entire outline. */
+    if (d->px && (d->l >= right || d->t >= bottom)) return;
+    /* Each diagonal i - j = k meets the boundary in one pixel. Walk them
+       from top to left. In each new row, extend the first box to the solid
+       interior, then stop each subsequent box at its neighbour. */
+    int prev = -1, end = right;
+    for (int k = right - 1; k > -bottom; k--) {
+        double edge = fmax(x, k + y) + layer_inset(k - x + y, r, ex, ey);
+        int i = (int)edge, j = i - k;
+        if (i >= right || j >= bottom) continue;
+        if (j != prev) end = right;
+        layer_box(d, edge, j, end, j + 1);
+        prev = j;
+        end = i;
+    }
+}
+/* Match fill_exact's opaque-backdrop mix. Glass coverage, wide colours,
+   nonrectangular clips, other operators and other image formats need the path. */
+static void layer_pixels(struct layer_target *d, struct mix *mix, const double *rgba,
+                         double l, double t, double r, double b) {
+    if (!rgba || !(rgba[3] > 0) || cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return;
+    if (glass_ground.on == cr) for (int i = 0; i < glass_ground.n; i++) {
+        const double *q = glass_ground.pane[i].box;
+        if (q[0] < ceil(r) && q[1] < ceil(b) && q[2] > floor(l) && q[3] > floor(t)) return;
+    }
+    cairo_surface_t *s = cairo_get_group_target(cr);
+    double dx, dy;
+    cairo_surface_get_device_offset(s, &dx, &dy);
+    if (!(dx == floor(dx) && dy == floor(dy) && fabs(dx) < 1e6 && fabs(dy) < 1e6)) return;
+    int tw, th;
+    uint32_t *px = surface_argb(s, &tw, &th, &d->stride);
+    if (!px || d->stride < tw || (uintptr_t)px % _Alignof(uint32_t)) return;
+    double x0, y0, x1, y1;
+    cairo_clip_extents(cr, &x0, &y0, &x1, &y1);
+    int left = (int)fmax(0, floor(fmax(l, x0) + dx)), top = (int)fmax(0, floor(fmax(t, y0) + dy));
+    int right = (int)fmin(tw, ceil(fmin(r, x1) + dx)), bottom = (int)fmin(th, ceil(fmin(b, y1) + dy));
+    if (rgba[3] < 1) {
+        const struct wide_list *wide = cairo_surface_get_user_data(s, &wide_key);
+        if ((wide && wide->n) || right <= left || bottom <= top) return;
+        for (int j = top; j < bottom; j++)
+            if (!mixable_row(px + (size_t)j * d->stride + left, right - left, 0, NULL)) return;
+        mix_rgba(mix, rgba, 0);
+        d->mix = mix;
+    } else {
+        d->color = 255;
+        for (int i = 0; i < 3; i++) d->color = d->color << 8 | ((uint32_t)(65535 * fmin(1, fmax(0, rgba[i])) + .5) >> 8);
+        cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
+    }
+    d->px = px; d->l = left; d->t = top; d->r = right; d->b = bottom;
+    d->x = (int)dx; d->y = (int)dy;
+}
+/* Returns 1 for a completed fill, 0 for a path to fill or clip. */
+static int layer_rounded(double x, double y, double w, double h, double r, const double *rgba) {
+    if (!(r > 0 && w > 0 && h > 0) || corner_continuous != 1 || corner_side[0] || corner_side[1]) {
+        rounded(x, y, w, h, r);
+        return 0;
+    }
+    cairo_matrix_t m;
+    cairo_get_matrix(cr, &m);
+    double radius = fmin(r, fmin(w, h) / 2), size = radius * m.xx;
+    double l = x * m.xx + m.x0, t = y * m.yy + m.y0, right = l + w * m.xx, bottom = t + h * m.yy;
+    /* Keep vector paths for turns, nonuniform scales, non-image targets and oversized shapes. */
+    if (m.xy || m.yx || m.xx != m.yy ||
+        !(size >= 1 && size <= 2048 && l > -1e6 && t > -1e6 && right < 1e6 && bottom < 1e6) ||
+        cairo_get_antialias(cr) == CAIRO_ANTIALIAS_NONE || cairo_surface_get_type(cairo_get_group_target(cr)) != CAIRO_SURFACE_TYPE_IMAGE ||
+        !surface_pixel_grid(cairo_get_group_target(cr))) {
+        rounded(x, y, w, h, r);
+        return 0;
+    }
+    /* Split on whole pixels and draw each quarter inward from its outermost pixel.
+       Cairo groups move the surface by an integer offset, leaving this grid intact. */
+    double ex = corner_ease(radius, w / 2), ey = corner_ease(radius, h / 2);
+    int cx = (int)round((l + right) / 2), cy = (int)round((t + bottom) / 2);
+    /* Cairo can join a single column between fractional corner spans to its neighbours. */
+    double reach = size * (ex ? CORNER_REACH : 1);
+    if ((t != floor(t) || bottom != ceil(bottom)) &&
+        (cx - ceil(l + reach) == 1 || floor(right - reach) - cx == 1)) rgba = NULL;
+    cairo_identity_matrix(cr);
+    struct layer_target clip = { 0 };
+    struct mix mix;
+    layer_pixels(&clip, &mix, rgba, l, t, right, bottom);
+    for (int i = 0; i < 4; i++) {
+        int sx = i & 1 ? -1 : 1, sy = i & 2 ? -1 : 1;
+        int x0 = (int)(sx > 0 ? floor(l) : ceil(right)), y0 = (int)(sy > 0 ? floor(t) : ceil(bottom));
+        int qw = sx * (cx - x0), qh = sy * (cy - y0);
+        struct layer_target d = clip;
+        d.x += x0; d.y += y0; d.sx = sx; d.sy = sy;
+        if (d.px) {
+            d.l = sx > 0 ? clip.l - d.x : d.x - clip.r;
+            d.r = sx > 0 ? clip.r - d.x : d.x - clip.l;
+            d.t = sy > 0 ? clip.t - d.y : d.y - clip.b;
+            d.b = sy > 0 ? clip.b - d.y : d.y - clip.t;
+            if (d.l >= qw || d.t >= qh || d.r <= 0 || d.b <= 0) continue;
+        }
+        layer_quarter(&d, sx > 0 ? l - x0 : x0 - right, sy > 0 ? t - y0 : y0 - bottom, qw, qh, size, ex, ey);
+    }
+    cairo_set_matrix(cr, &m);
+    if (clip.px && clip.r > clip.l && clip.b > clip.t)
+        cairo_surface_mark_dirty_rectangle(cairo_get_group_target(cr), clip.l, clip.t, clip.r - clip.l, clip.b - clip.t);
+    return clip.px != NULL;
+}
+#include "host_shapes.inc"
 ISIM_GUEST_ABI void isim_gfx_fill_rounded(double x, double y, double w, double h, double r, const double *rgba) {
+    /* Check the original clip, before the quad can hide a curved boundary. */
+    double l, t, right, bottom;
+    int simple = r > 0 && corner_continuous == 1 && wide_area(1, &l, &t, &right, &bottom);
     int quad = clip_quad(x, y, w, h);
     if (!quad || r > 0) {
         cairo_new_path(cr);
-        rounded(x, y, w, h, r);
+        if (layer_rounded(x, y, w, h, r, simple ? rgba : NULL)) {
+            if (quad) cairo_restore(cr);
+            return;
+        }
     }
     if (r <= 0 && solid_cover(rgba)) isim_host_wide_gradient(NULL, NULL, 0);
     if (solid_cover(rgba)) glass_ground_hide(0);
-    fill_exact(rgba, 0);
+    if (!quad && r <= 0 && layer_shape_mask(x, y, w, h, 0, 0, rgba)) cairo_new_path(cr);
+    else fill_exact(rgba, 0);
     if (quad) cairo_restore(cr);
 }
 ISIM_GUEST_ABI void isim_gfx_stroke_rounded(double x, double y, double w, double h, double r, double lw, const double *rgba) {
+    /* On this private bridge a positive width is an inside CALayer border.
+       A negative width requests a SwiftUI stroke centred on the given path,
+       with no hard clip at the outside edge. Keep the SDK entry point. */
+    if (lw < 0) {
+        lw = -lw;
+        cairo_new_path(cr);
+        cairo_set_line_width(cr, lw);
+        if (corner_continuous != 2 && !corner_side[0] && !corner_side[1] &&
+            !cairo_get_dash_count(cr) && cairo_get_line_join(cr) == CAIRO_LINE_JOIN_MITER &&
+            (r > 0 || cairo_get_miter_limit(cr) >= M_SQRT2) &&
+            layer_shape_mask(x - lw / 2, y - lw / 2, w + lw, h + lw, r > 0 ? r + lw / 2 : 0, lw, rgba))
+            return;
+        rounded(x, y, w, h, r);
+        cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
+        cairo_stroke(cr);
+        return;
+    }
     int quad = clip_quad(x, y, w, h);
     if (quad && r <= 0 && w > 2 * lw && h > 2 * lw) {             /* the outer edge is the layer's, on whole pixels; only the inner one is smoothed */
         cairo_fill_rule_t rule = cairo_get_fill_rule(cr);
@@ -1614,15 +2050,118 @@ static void push_group(void) {
     if (group != under && cairo_surface_set_user_data(group, &under_key, cairo_surface_reference(under), unref_surface) != CAIRO_STATUS_SUCCESS)
         cairo_surface_destroy(under);
 }
+/* Scope this to the drawing of a vibrant label, including its temporary
+   text bitmap. Intrinsic colours take precedence over a coincident tint.
+   Only a layer that actually draws colour glyphs needs a coverage mask. */
+static _Thread_local int vibrant_text;
+ISIM_GUEST_ABI int isim_gfx_vibrant_text(int enabled) {
+    int prior = vibrant_text;
+    vibrant_text = enabled;
+    return prior;
+}
+static const cairo_user_data_key_t intrinsic_key;
+cairo_surface_t *isim_host_intrinsic_mask(cairo_surface_t *s) {
+    return cairo_surface_get_user_data(s, &intrinsic_key);
+}
+static void mark_intrinsic_alpha(double opacity) {
+    if (!vibrant_text) return;
+    cairo_surface_t *s = cairo_get_group_target(cr);
+    if (cairo_surface_get_type(s) != CAIRO_SURFACE_TYPE_IMAGE) return;
+    cairo_surface_t *mask = isim_host_intrinsic_mask(s);
+    if (!mask) {
+        mask = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cairo_image_surface_get_width(s), cairo_image_surface_get_height(s));
+        if (cairo_surface_status(mask) || cairo_surface_set_user_data(s, &intrinsic_key, mask, unref_surface)) {
+            cairo_surface_destroy(mask);
+            return;
+        }
+        double x, y;
+        cairo_surface_get_device_offset(s, &x, &y); cairo_surface_set_device_offset(mask, x, y);
+        cairo_surface_get_device_scale(s, &x, &y); cairo_surface_set_device_scale(mask, x, y);
+    }
+    /* Paint through the actual clip, which may be curved or rotated.
+       Keep premultiplied colour as well as alpha so the material filter
+       can separate a glyph edge from any tint underneath it. */
+    cairo_push_group(cr);
+    cairo_paint_with_alpha(cr, opacity);
+    cairo_pattern_t *piece = cairo_pop_group(cr);
+    cairo_t *out = cairo_create(mask);
+    cairo_matrix_t m; cairo_get_matrix(cr, &m);
+    cairo_set_matrix(out, &m);
+    cairo_set_source(out, piece);
+    cairo_paint(out);
+    cairo_destroy(out);
+    cairo_pattern_destroy(piece);
+}
+static void mark_intrinsic(void) { mark_intrinsic_alpha(1); }
 static uint32_t *surface_argb(cairo_surface_t *s, int *w, int *h, int *stride) {
     if (cairo_surface_get_type(s) != CAIRO_SURFACE_TYPE_IMAGE || cairo_image_surface_get_format(s) != CAIRO_FORMAT_ARGB32) return NULL;
     cairo_surface_flush(s);
     *w = cairo_image_surface_get_width(s); *h = cairo_image_surface_get_height(s); *stride = cairo_image_surface_get_stride(s) / 4;
     return (uint32_t *)cairo_image_surface_get_data(s);
 }
-struct seen { cairo_surface_t *group; uint32_t *own, *shown; int x, y, w, h; cairo_pattern_t *cover; };
+struct seen { cairo_surface_t *group, *backdrop; uint32_t *own, *shown; int x, y, w, h, blank; cairo_pattern_t *cover; };
 static _Thread_local struct seen *glass_seen;                                  /* for glass_shapes */
-static struct seen see_through(double x, double y, double w, double h, double reach) {
+
+/* Composite one parent behind the group. Keep the same rounded division by
+   255 and the same packed addition, including at non-opaque group edges. */
+static void backdrop_under(uint32_t *row, const uint32_t *under, int n) {
+    typedef uint32_t pixels4 __attribute__((vector_size(16)));
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        pixels4 front;
+        mix_bytes back;
+        memcpy(&front, row + i, sizeof front);
+        memcpy(&back, under + i, sizeof back);
+        mix_bytes alpha = (mix_bytes)((front >> 24) * 0x01010101u);
+        mix_wide scaled = __builtin_convertvector(back, mix_wide) * __builtin_convertvector(~alpha, mix_wide) + 128;
+        mix_bytes add = __builtin_convertvector((scaled + (scaled >> 8)) >> 8, mix_bytes);
+        pixels4 result = front + (pixels4)add;
+        memcpy(row + i, &result, sizeof result);
+    }
+    for (; i < n; i++) {
+        uint32_t a = 255 - (row[i] >> 24), b = under[i];
+        uint32_t rb = (b & 0xff00ff) * a + 0x800080, ag = (b >> 8 & 0xff00ff) * a + 0x800080;
+        row[i] += ((rb + (rb >> 8 & 0xff00ff)) >> 8 & 0xff00ff) + ((ag + (ag >> 8 & 0xff00ff)) & 0xff00ff00);
+    }
+}
+/* Borrow one aligned view of each parent while filtering the foreground.
+   Its group chain holds the surfaces alive. No backdrop is ever painted
+   into an intermediate group, which still has its own opacity and clip. */
+struct backdrop_layer { const uint32_t *pixels; int stride; };
+struct backdrop_layer *isim_host_backdrop_layers(cairo_surface_t *group, int x, int y, int w, int h) {
+    cairo_surface_t *s = group;
+    size_t count = 0;
+    while ((s = cairo_surface_get_user_data(s, &under_key))) count++;
+    if (!count) return NULL;
+    struct backdrop_layer *layers = calloc(count + 1, sizeof *layers);
+    if (!layers) return NULL;
+    double gx, gy;
+    cairo_surface_get_device_offset(group, &gx, &gy);
+    s = group;
+    for (size_t i = 0; i < count; i++) {
+        s = cairo_surface_get_user_data(s, &under_key);
+        int sw, sh, stride;
+        const uint32_t *px = surface_argb(s, &sw, &sh, &stride);
+        if (!px) break;
+        double ox, oy;
+        cairo_surface_get_device_offset(s, &ox, &oy);
+        double dx = ox - gx + x, dy = oy - gy + y;
+        if (!(dx >= 0 && dx <= sw - w && dy >= 0 && dy <= sh - h &&
+              dx == floor(dx) && dy == floor(dy))) break;
+        layers[i] = (struct backdrop_layer){ px + (size_t)(int)dy * stride + (int)dx, stride };
+    }
+    return layers;
+}
+uint32_t isim_host_backdrop_pixel(const struct backdrop_layer *layer, int x, int y, uint32_t p) {
+    for (; layer->pixels; layer++) {
+        const uint32_t *below = layer->pixels + (size_t)y * layer->stride + x;
+        if (!p) p = *below;
+        else backdrop_under(&p, below, 1);
+        if ((p >> 24) == 255) break;
+    }
+    return p;
+}
+static struct seen sample_backdrop(double x, double y, double w, double h, double reach, int keep_shown) {
     struct seen v = { 0 };
     cairo_surface_t *group = cairo_get_group_target(cr), *s = group;
     if (!cairo_surface_get_user_data(group, &under_key)) return v;
@@ -1641,11 +2180,24 @@ static struct seen see_through(double x, double y, double w, double h, double re
     v.x = (int)floor(fmax(0, fmin(sw, left + gx - reach))); v.w = (int)ceil(fmin(sw, fmax(0, right + gx + reach))) - v.x;
     v.y = (int)floor(fmax(0, fmin(sh, top + gy - reach))); v.h = (int)ceil(fmin(sh, fmax(0, bottom + gy + reach))) - v.y;
     if (!(right >= left) || v.w <= 0 || v.h <= 0) return v;
-    size_t count = (size_t)v.w * v.h;
-    if (!(v.own = malloc(2 * count * sizeof *v.own))) return v;
-    v.shown = v.own + count;
-    for (int j = 0; j < v.h; j++) memcpy(v.own + (size_t)j * v.w, px + (size_t)(v.y + j) * stride + v.x, sizeof *px * (size_t)v.w);
-    memcpy(v.shown, v.own, count * sizeof *v.own);
+    /* A material restores the entire group before filling. Only glass that
+       draws directly into the group needs the composite for comparison. */
+    uint32_t *top_row = px + (size_t)v.y * stride + v.x;
+    uint32_t any = 0, all = 0xff000000u;
+    for (int j = 0; j < v.h; j++) {
+        const uint32_t *row = top_row + (size_t)j * stride;
+        for (int i = 0; i < v.w; i++) { any |= row[i]; all &= row[i]; }
+    }
+    if (!keep_shown && all == 0xff000000u) return v;
+    v.blank = !any;
+    /* A blank group can be restored with zeroes. If we need the composite,
+       it occupies the only allocation in this case. */
+    size_t count = (size_t)v.w * v.h, copies = (v.blank ? 0 : 1) + keep_shown;
+    if (copies && !(v.own = malloc(copies * count * sizeof *v.own))) return v;
+    if (keep_shown) v.shown = v.own + (v.blank ? 0 : count);
+    if (!v.blank) for (int j = 0; j < v.h; j++)
+        memcpy(v.own + (size_t)j * v.w, top_row + (size_t)j * stride, sizeof *px * (size_t)v.w);
+    int empty = v.blank;
     while ((s = cairo_surface_get_user_data(s, &under_key))) {
         int uw, uh, us;
         double ox, oy;
@@ -1653,19 +2205,38 @@ static struct seen see_through(double x, double y, double w, double h, double re
         if (!at) break;
         cairo_surface_get_device_offset(s, &ox, &oy);
         int dx = (int)lround(ox - gx) + v.x, dy = (int)lround(oy - gy) + v.y;
-        for (int j = MAX(0, -dy); j < v.h && j + dy < uh; j++)
-            for (int i = MAX(0, -dx); i < v.w && i + dx < uw; i++) {
-                uint32_t *q = &v.shown[(size_t)j * v.w + i], a = 255 - (*q >> 24), b;
-                if (!a) continue;
-                b = at[(size_t)(j + dy) * us + i + dx];
-                uint32_t rb = (b & 0xff00ff) * a + 0x800080, ag = (b >> 8 & 0xff00ff) * a + 0x800080;
-                *q += ((rb + (rb >> 8 & 0xff00ff)) >> 8 & 0xff00ff) + ((ag + (ag >> 8 & 0xff00ff)) & 0xff00ff00);
+        if (dx >= uw || dx <= -v.w || dy >= uh || dy <= -v.h) continue;
+        int start = MAX(0, -dx), stop = MIN(v.w, uw - dx);
+        if (keep_shown && empty) {
+            /* A gradient can be several transparent groups below the lens.
+               Record the first surface that actually contributes. Even an
+               opaque fill matching the clipped RGB blocks a deeper gradient. */
+            if (cairo_surface_get_user_data(s, &under_key)) {
+                uint32_t filled = 0;
+                for (int j = MAX(0, -dy); !filled && j < v.h && j + dy < uh; j++) {
+                    const uint32_t *row = at + (size_t)(j + dy) * us + (start + dx);
+                    for (int i = 0; i < stop - start; i++) filled |= row[i];
+                }
+                if (!filled) continue;
             }
+            v.backdrop = s;
+        }
+        for (int j = MAX(0, -dy); j < v.h && j + dy < uh; j++) {
+            uint32_t *row = top_row + (size_t)j * stride + start;
+            const uint32_t *under = at + (size_t)(j + dy) * us + (start + dx);
+            if (empty) memcpy(row, under, (size_t)(stop - start) * sizeof *row);
+            else backdrop_under(row, under, stop - start);
+        }
+        empty = 0;
     }
-    for (int j = 0; j < v.h; j++) memcpy(px + (size_t)(v.y + j) * stride + v.x, v.shown + (size_t)j * v.w, sizeof *px * (size_t)v.w);
+    if (keep_shown) for (int j = 0; j < v.h; j++)
+        memcpy(v.shown + (size_t)j * v.w, top_row + (size_t)j * stride, sizeof *px * (size_t)v.w);
     cairo_surface_mark_dirty(group);
     v.group = group;
     return v;
+}
+static struct seen see_through(double x, double y, double w, double h, double reach) {
+    return sample_backdrop(x, y, w, h, reach, 1);
 }
 /* Notes what is covered, within the clip: the inside of the path, or of a mask at (x, y) of the target. */
 static void see_cover(struct seen *v, cairo_surface_t *mask, double x, double y) {
@@ -1682,12 +2253,16 @@ static void restore_before_fill(struct seen *v) {
     if (!v->group) return;
     int w, h, stride;
     uint32_t *px = surface_argb(v->group, &w, &h, &stride);
-    for (int j = 0; j < v->h; j++)
-        memcpy(px + (size_t)(v->y + j) * stride + v->x, v->own + (size_t)j * v->w, (size_t)v->w * sizeof *px);
+    for (int j = 0; j < v->h; j++) {
+        uint32_t *row = px + (size_t)(v->y + j) * stride + v->x;
+        if (v->blank) memset(row, 0, (size_t)v->w * sizeof *px);
+        else memcpy(row, v->own + (size_t)j * v->w, (size_t)v->w * sizeof *px);
+    }
     cairo_surface_mark_dirty(v->group);
     v->group = NULL;                /* see_own still frees the saved pixels */
 }
 static void see_own(struct seen *v) {
+    if (!v->shown) restore_before_fill(v);           /* also on early exits from material sampling */
     if (v->group) {
         cairo_surface_t *cover = NULL;
         const unsigned char *in = NULL;
@@ -1708,13 +2283,14 @@ static void see_own(struct seen *v) {
             const uint32_t *own = v->own + (size_t)j * v->w, *shown = v->shown + (size_t)j * v->w;
             const unsigned char *covered = in && j + dy >= 0 && j + dy < ih ? in + (size_t)(j + dy) * is : NULL;
             for (int i = 0; i < v->w; i++)
-                if (row[i] == shown[i] && !(covered && i + dx >= 0 && i + dx < iw && covered[i + dx])) row[i] = own[i];
+                if (row[i] == shown[i] && !(covered && i + dx >= 0 && i + dx < iw && covered[i + dx])) row[i] = v->blank ? 0 : own[i];
         }
         cairo_surface_mark_dirty(v->group);
     }
     if (v->cover) cairo_pattern_destroy(v->cover);
     free(v->own);
 }
+int isim_host_blur_backdrop(uint32_t *px, int w, int h, int stride, int r);     /* host_ca.c */
 static void backdrop_blur(struct seen *seen, double x, double y, double w, double h, double r, double radius, const double *filter) {
     if (!(w > 0 && h > 0) || !isfinite(radius)) return;
     cairo_surface_t *tgt = cairo_get_group_target(cr);
@@ -1749,7 +2325,8 @@ static void backdrop_blur(struct seen *seen, double x, double y, double w, doubl
     cairo_surface_flush(small);
     uint32_t *data = (uint32_t *)cairo_image_surface_get_data(small);
     int stride = cairo_image_surface_get_stride(small) / 4, br = (int)lround(rad / f / 2);
-    for (int pass = 0; pass < 3; pass++) { box_blur_pass(data, W, H, stride, br, 1); box_blur_pass(data, W, H, stride, br, 0); }
+    if (!isim_host_blur_backdrop(data, W, H, stride, br))
+        for (int pass = 0; pass < 3; pass++) { box_blur_pass(data, W, H, stride, br, 1); box_blur_pass(data, W, H, stride, br, 0); }
     if (filter) material_filter(data, W, H, stride, filter);
     cairo_surface_mark_dirty(small);
     cairo_save(cr);
@@ -1770,7 +2347,7 @@ static void backdrop_blur(struct seen *seen, double x, double y, double w, doubl
     cairo_surface_destroy(small);
 }
 static void backdrop_seen(double x, double y, double w, double h, double r, double radius, const double *filter) {
-    struct seen seen = see_through(x, y, w, h, isfinite(radius) ? 2 * fmax(0, radius) : 0);
+    struct seen seen = sample_backdrop(x, y, w, h, isfinite(radius) ? 2 * fmax(0, radius) : 0, 0);
     backdrop_blur(&seen, x, y, w, h, r, radius, filter);
     see_own(&seen);
 }
@@ -1783,43 +2360,528 @@ ISIM_GUEST_ABI void isim_gfx_backdrop_material(double x, double y, double w, dou
 
 #include "host_glass.inc"
 
+/* Only save nodes close enough to round into the clipped bounds. */
+static int glass_node(double edge, double start, double step, int n) {
+    return (int)fmin(n, fmax(0, ceil((edge - start) / step)));
+}
+
+/* The ramp uses premultiplied RGB bytes, the retained maps use BGR in units of white. */
+static void gradient_ink(const struct gradient_sample *p, double ink[3]) {
+    for (int c = 0; c < 3; c++) ink[c] = p->src[2 - c] / 255.;
+}
+
+/* The coarse grid interpolates through a boundary where the clipped
+   colour is identical on either side. Never apply that interpolation
+   outside the retained geometry or through an opaque cover. */
+static int gradient_wide_visible(const struct wide_list *list, int x, int y) {
+    for (int i = list->n - 1; i >= 0; i--) {
+        const struct wide_gradient *w = &list->at[i];
+        double px = x + .5, py = y + .5;
+        if (!w->beyond || px < w->x0 || py < w->y0 || px >= w->x1 || py >= w->y1) continue;
+        if (!w->covered) return 1;
+        cairo_matrix_transform_point(&w->cover, &px, &py);
+        if (!(px >= INT32_MIN && px <= INT32_MAX && py >= INT32_MIN && py <= INT32_MAX)) continue;
+        if (!cairo_region_contains_point(w->covered, (int)floor(px), (int)floor(py))) return 1;
+    }
+    return 0;
+}
+
+/* A translucent ramp can have opaque stops and padded ends. A later
+   draw must not recover the old colour there, even when the new RGB
+   matches it exactly. Defer coverage until all tiles have read the grid. */
+static int gradient_hides(const struct gradient_sample *p, int keep_signed) {
+    if (p->rest != 0) return 0;
+    /* A selected pane has already stored the new out-of-gamut colour. */
+    if (keep_signed) for (int i = 0; i < 3; i++) if (p->src[i] < 0 || p->src[i] > 255) return 0;
+    return 1;
+}
+static cairo_region_t *gradient_opaque(const cairo_rectangle_list_t *list, int vertical, int low,
+                                       const struct gradient_sample *ramp, double ox, double oy, int keep_signed) {
+    cairo_region_t *px = NULL;
+    int runs = 0;
+    for (int k = 0; k < list->num_rectangles; k++) {
+        cairo_rectangle_t box = list->rectangles[k];
+        int x = (int)(box.x + ox), y = (int)(box.y + oy), w = (int)box.width, h = (int)box.height;
+        int start = vertical ? y : x, end = start + (vertical ? h : w);
+        for (int i = start; i < end;) {
+            if (!gradient_hides(&ramp[i - low], keep_signed)) { i++; continue; }
+            int first = i++;
+            while (i < end && gradient_hides(&ramp[i - low], keep_signed)) i++;
+            cairo_rectangle_int_t r = vertical ? (cairo_rectangle_int_t){ x, first, w, i - first }
+                                               : (cairo_rectangle_int_t){ first, y, i - first, h };
+            if (!px) px = cairo_region_create();
+            /* Bound the product of disjoint clip boxes and opaque runs. */
+            if (++runs > GradientSampleLimit || cairo_region_union_rectangle(px, &r) != CAIRO_STATUS_SUCCESS) {
+                cairo_region_destroy(px);
+                return NULL;
+            }
+        }
+    }
+    return px;
+}
+
+/* Opaque stops and padded ends of a sampled ramp hide previous colour
+   even where the displayed RGB stays identical. Visit only drawn phases.
+   In a temporary group the box was larger than the actual path. Replay
+   its clip once into alpha so holes and soft edges remain visible. */
+void isim_host_gradient_cover(const cairo_rectangle_list_t *list, int masked, int vertical, int low,
+                              const struct gradient_sample *ramp, int steps, double ax, double ay,
+                              double origin, double ox, double oy) {
+    cairo_surface_t *s = cairo_get_group_target(cr);
+    struct wide_list *wide = cairo_surface_get_user_data(s, &wide_key);
+    int panes = glass_ground.on == cr && glass_ground.n && s == cairo_get_target(cr);
+    if (!panes && !(wide && wide->n)) return;
+    double bx, by;
+    cairo_surface_get_device_offset(s, &bx, &by);
+    if (!(fabs(ox) < 1e6 && fabs(oy) < 1e6 && fabs(bx) < 1e6 && fabs(by) < 1e6)) return;
+    cairo_rectangle_int_t *run = malloc(GradientSampleLimit * sizeof *run);
+    if (!run) return;
+    int n = 0, stride = 0;
+    cairo_pattern_t *mask = NULL;
+    const unsigned char *alpha = NULL;
+    if (masked) {
+        cairo_push_group_with_content(cr, CAIRO_CONTENT_ALPHA);
+        cairo_set_source_rgba(cr, 0, 0, 0, 1);
+        cairo_paint(cr);
+        mask = cairo_pop_group(cr);
+        cairo_surface_t *a = NULL;
+        if (cairo_pattern_get_surface(mask, &a) || cairo_image_surface_get_format(a) != CAIRO_FORMAT_A8) goto done;
+        double mx, my;
+        cairo_surface_get_device_offset(a, &mx, &my);
+        if (mx != ox || my != oy) goto done;
+        cairo_surface_flush(a);
+        stride = cairo_image_surface_get_stride(a);
+        alpha = cairo_image_surface_get_data(a);
+        if (!alpha || list->num_rectangles != 1 || list->rectangles[0].x != -ox || list->rectangles[0].y != -oy ||
+            list->rectangles[0].width != cairo_image_surface_get_width(a) ||
+            list->rectangles[0].height != cairo_image_surface_get_height(a)) goto done;
+    }
+    for (int k = 0; k < list->num_rectangles; k++) {
+        cairo_rectangle_t box = list->rectangles[k];
+        int l = (int)(box.x + ox), t = (int)(box.y + oy), r = l + (int)box.width, b = t + (int)box.height;
+        for (int y = t; y < b; y++) {
+            double line = origin + y * ay;
+            int first = -1;
+            for (int x = l; x <= r; x++) {
+                if (x < r && (!alpha || alpha[(size_t)y * stride + x] == 255)) {
+                    int j = steps ? (int)fmin(steps, fmax(0, line + x * ax + .5)) : (vertical ? y : x) - low;
+                    if (!ramp[j].rest) {
+                        if (first < 0) first = x;
+                        continue;
+                    }
+                }
+                if (first < 0) continue;
+                if (n == GradientSampleLimit) goto done;
+                run[n++] = (cairo_rectangle_int_t){first - (int)ox, y - (int)oy, x - first, 1};
+                first = -1;
+            }
+        }
+    }
+    if (n) {
+        cairo_region_t *px = cairo_region_create_rectangles(run, n);
+        cairo_region_translate(px, (int)bx, (int)by);
+        for (int i = wide ? wide->n - 1 : -1; i >= 0; i--) {
+            struct wide_gradient *w = &wide->at[i];
+            if (!w->beyond) continue;
+            if (!w->covered) w->covered = cairo_region_create();
+            if (cairo_region_union(w->covered, px)) wide_drop(wide, i);
+        }
+        cairo_region_translate(px, -(int)bx, -(int)by);
+        if (panes) glass_ground_hide_pixels(px); else cairo_region_destroy(px);
+    }
+done:
+    cairo_pattern_destroy(mask);
+    free(run);
+}
+
+/* Only history underneath the fill is relevant. Use the original path
+   rather than the damage clip so every repaint makes the same choice. */
+int isim_host_has_gradient_history(int whole) {
+    cairo_surface_t *s = cairo_get_group_target(cr);
+    const struct wide_list *wide = cairo_surface_get_user_data(s, &wide_key);
+    int panes = glass_ground.on == cr && s == cairo_get_target(cr) ? glass_ground.n : 0;
+    if (!panes && !(wide && wide->n)) return 0;
+    if (whole) return 1;
+    double l, t, r, b, ox, oy;
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_fill_extents(cr, &l, &t, &r, &b);
+    cairo_restore(cr);
+    l = floor(l); t = floor(t); r = ceil(r); b = ceil(b);
+    for (int i = 0; i < panes; i++) {
+        const double *box = glass_ground.pane[i].box;
+        if (box[0] < r && box[1] < b && box[2] > l && box[3] > t) return 1;
+    }
+    cairo_surface_get_device_offset(s, &ox, &oy);
+    for (int i = 0; wide && i < wide->n; i++) {
+        const struct wide_gradient *w = &wide->at[i];
+        if (w->x0 < r + ox && w->y0 < b + oy && w->x1 > l + ox && w->y1 > t + oy) return 1;
+    }
+    return 0;
+}
+
+/* Signed ramps have the same source-over history as a translucent fill.
+   The clip is already the exact, whole-pixel draw in device coordinates.
+   Wide patterns belong to the group surface. Pane history belongs to the
+   context, so never mix the parent's glass into an isolated group. */
+int isim_host_gradient_history(const cairo_rectangle_list_t *list, int whole, int vertical, int low, int count,
+                               const struct gradient_sample *ramp) {
+    cairo_surface_t *s = cairo_get_group_target(cr);
+    struct wide_list *wide = cairo_surface_get_user_data(s, &wide_key);
+    int panes = glass_ground.on == cr && glass_ground.n && s == cairo_get_target(cr);
+    if (!panes && !(wide && wide->n)) return 0;
+    double x0, y0, x1, y1;
+    cairo_clip_extents(cr, &x0, &y0, &x1, &y1);
+    double ox, oy;
+    cairo_surface_get_device_offset(s, &ox, &oy);
+    int wide_hits = 0;
+    for (int i = 0; wide && i < wide->n; i++) {
+        const struct wide_gradient *p = &wide->at[i];
+        wide_hits |= p->beyond && p->x0 < x1 + ox && p->x1 > x0 + ox && p->y0 < y1 + oy && p->y1 > y0 + oy;
+    }
+    /* When there is a choice of panes use the fill's path, independent
+       of the damage clip. A paint has no path to disambiguate panes. */
+    int on = panes && glass_ground.n == 1;
+    if (panes && !on && !whole) {
+        double l, t, r, b;
+        cairo_path_extents(cr, &l, &t, &r, &b);
+        on = glass_pane_at(l, t, r - l, b - t);
+    }
+    struct glass_past *past = glass_past_of(on);
+    if (past) {
+        const double *p = glass_ground.pane[on - 1].box;
+        x0 = fmax(x0, ceil(p[0] - .5)); x1 = fmin(x1, ceil(p[2] - .5));
+        y0 = fmax(y0, ceil(p[1] - .5)); y1 = fmin(y1, ceil(p[3] - .5));
+        if (x0 >= x1 || y0 >= y1) past = NULL;
+    }
+    int mixed = 0;
+    if (!past && !wide_hits) goto cover;
+    int width, height, stride;
+    uint32_t *pixels = surface_argb(s, &width, &height, &stride);
+    if (!pixels) goto cover;
+    cairo_region_t *hidden = NULL;
+    uint32_t *before = NULL;
+    int i0 = 0, i1 = 0, j0 = 0, j1 = 0;
+    if (past) {
+        /* Every pixel must read the old grid, even across neighbouring
+           damage rectangles. Save only the destination at each grid node,
+           and postpone the grid update until the entire draw is complete. */
+        if (!(past->step > 0 && isfinite(past->step) && fabs(ox) < 1e6 && fabs(oy) < 1e6)) goto cover;
+        i0 = glass_node(x0 - 1, past->x, past->step, past->w);
+        i1 = glass_node(x1, past->x, past->step, past->w);
+        j0 = glass_node(y0 - 1, past->y, past->step, past->h);
+        j1 = glass_node(y1, past->y, past->step, past->h);
+        size_t cells = (size_t)(i1 - i0) * (j1 - j0);
+        if (cells > (GradientSampleLimit - count) * sizeof *ramp / sizeof *before) goto cover;
+        if (cells && !(before = calloc(cells, sizeof *before))) goto cover;
+        hidden = glass_hidden(on, x0, y0, x1, y1);
+        if (hidden && cairo_region_status(hidden)) { cairo_region_destroy(hidden); free(before); goto cover; }
+        x0 = fmax(0, x0 + ox); y0 = fmax(0, y0 + oy);
+        x1 = fmin(width, x1 + ox); y1 = fmin(height, y1 + oy);
+        for (int j = j0; j < j1; j++) for (int i = i0; i < i1; i++) {
+            double x = round(past->x + i * past->step + ox), y = round(past->y + j * past->step + oy);
+            if (!(x >= x0 && y >= y0 && x < x1 && y < y1) ||
+                !cairo_in_clip(cr, x - ox + .5, y - oy + .5)) continue;
+            int axis = (int)(vertical ? y : x);
+            if (axis >= low && axis < low + count)
+                before[(size_t)(j - j0) * (i1 - i0) + (i - i0)] = pixels[(size_t)y * stride + (int)x];
+        }
+    }
+    for (int k = 0; k < list->num_rectangles; k++) {
+        cairo_rectangle_t box = list->rectangles[k];
+        int left = (int)(box.x + ox), top = (int)(box.y + oy);
+        int right = left + (int)box.width, bottom = top + (int)box.height;
+        /* Keep the coarse wide grid on the same four-pixel lattice across
+           repaints. Include the neighbouring node at the edge of a tile. */
+        for (int t = top; t < bottom; t += 512) for (int l = left; l < right; l += 512) {
+            int gx = l & ~3, gy = t & ~3, r = MIN(right, l + 512), b = MIN(bottom, t + 512);
+            struct glass_wide grid = {0};
+            if (wide_hits) grid = glass_wide_grid(s, gx, gy, MIN(width, r + 4) - gx, MIN(height, b + 4) - gy, 1);
+            for (int y = t; y < b; y++) for (int x = l; x < r; x++) {
+                uint32_t *d = pixels + (size_t)y * stride + x;
+                const struct gradient_sample *p = ramp + ((vertical ? y : x) - low);
+                if (p->rest == 1) continue;
+                uint32_t v = 0;
+                if (*d >> 24 == 255 && p->rest > 0) {
+                    double ink[3];
+                    gradient_ink(p, ink);
+                    if (past && x >= x0 && y >= y0 && x < x1 && y < y1 && !hidden_at(hidden, x - ox, y - oy))
+                        v = glass_past_mix(past, x - ox, y - oy, *d, ink, p->rest);
+                    else if (grid.at) {
+                        v = wide_mix(&grid, x - gx, y - gy, *d, ink, p->rest);
+                        if (v && !gradient_wide_visible(wide, x, y)) v = 0;
+                    }
+                }
+                *d = v ? v : gradient_over(*d, p);
+            }
+            free(grid.at);
+        }
+        cairo_surface_mark_dirty_rectangle(s, left, top, right - left, bottom - top);
+    }
+    if (past) {
+        for (int j = j0; j < j1; j++) for (int i = i0; i < i1; i++) {
+            size_t at = (size_t)(j - j0) * (i1 - i0) + (i - i0);
+            if (before[at] >> 24 != 255) continue;
+            int x = (int)lround(past->x + i * past->step + ox), y = (int)lround(past->y + j * past->step + oy);
+            const struct gradient_sample *p = ramp + ((vertical ? y : x) - low);
+            /* A covered node still supplies neighbouring, uncovered pixels. */
+            if (p->rest == 1 || gradient_hides(p, 1)) continue;
+            double ink[3];
+            gradient_ink(p, ink);
+            float *f = past->at + 3 * ((size_t)j * past->w + i);
+            glass_past_update(f, hidden_at(hidden, x - ox, y - oy), before[at], ink, p->rest);
+        }
+        cairo_region_destroy(hidden);
+        free(before);
+    }
+    mixed = 1;
+cover:
+    if (wide_hits) {
+        cairo_region_t *px = gradient_opaque(list, vertical, low, ramp, ox, oy, 0);
+        for (int i = px ? wide->n - 1 : -1; i >= 0; i--) {
+            struct wide_gradient *w = &wide->at[i];
+            if (!w->beyond) continue;
+            if (!w->covered) w->covered = cairo_region_create();
+            if (cairo_region_union(w->covered, px) != CAIRO_STATUS_SUCCESS) wide_drop(wide, i);
+        }
+        cairo_region_destroy(px);
+    }
+    if (panes && fabs(ox) < 1e6 && fabs(oy) < 1e6) {
+        cairo_region_t *px = gradient_opaque(list, vertical, low, ramp, ox, oy, mixed && past);
+        if (px) {
+            cairo_region_translate(px, -(int)ox, -(int)oy);
+            glass_ground_hide_pixels(px);
+        }
+    }
+    return mixed;
+}
+
 /* Blurs lines of `count` points of four numbers with a Gaussian; `across` is the step from one point of a line to the next and
- * `along` from one line to the next. Near the ends a point is the weighted mean of what there is of the line. */
+ * `along` from one line to the next. Near the ends a point is the weighted mean of what there is of the line.
+ * The final sample may cover only a fraction `last` of a block. Count that fraction in both the sum and its weight. */
 typedef float glass_f4 __attribute__((vector_size(16)));
-static int gaussian_pass(float *px, int count, int lines, size_t across, size_t along, double sigma) {
+/* Identical neighbouring rows (or columns on the second pass) have identical
+   normalized sums, including the clipped end taps. Test before writing either. */
+static int gaussian_equal(const float *a, const float *b, int n, size_t step) {
+    if (step == 4) return !memcmp(a, b, (size_t)n * sizeof(glass_f4));
+    for (int i = 0; i < n; i++)
+        if (memcmp(a + (size_t)i * step, b + (size_t)i * step, sizeof(glass_f4))) return 0;
+    return 1;
+}
+static int gaussian_pass(float *px, int count, int lines, size_t across, size_t along, double sigma, float last) {
     int reach = (int)fmin(count - 1, ceil(3.5 * sigma));
-    float *weight = malloc(((size_t)reach + 1) * sizeof *weight), *whole = malloc((size_t)count * sizeof *whole);
-    glass_f4 *line = malloc((size_t)count * sizeof *line);
+    double *weight = malloc(((size_t)reach + 1) * sizeof *weight), *whole = malloc((size_t)count * sizeof *whole);
+    /* Round only after normalizing. Float sums can move even a flat channel to opposite
+       sides of a byte rounding threshold. Only the current line needs the extra precision. */
+    typedef glass_four sample __attribute__((aligned(16)));
+    sample *line = malloc((size_t)count * sizeof *line);
     int ok = weight && line && whole;
-    for (int k = 0; ok && k <= reach; k++) weight[k] = (float)exp(-.5 * k * k / (sigma * sigma));
+    double total = 0;
+    for (int k = 0; ok && k <= reach; k++) {
+        weight[k] = exp(-.5 * k * k / (sigma * sigma));
+        total += weight[k];
+    }
+    /* Slide the kernel along the line. Update the full-block total only at its two edges. */
     for (int i = 0; ok && i < count; i++) {
-        double total = 0;
-        for (int k = -MIN(i, reach); k <= MIN(count - 1 - i, reach); k++) total += weight[abs(k)];
-        whole[i] = (float)(1 / total);
+        int right = count - 1 - i;
+        whole[i] = 1 / (total - (right <= reach ? (1 - last) * weight[right] : 0));
+        if (i < reach) total += weight[i + 1];
+        if (right <= reach) total -= weight[right];
     }
     for (int j = 0; ok && j < lines; j++) {
         float *at = px + (size_t)j * along;
-        for (int i = 0; i < count; i++) memcpy(&line[i], at + (size_t)i * across, sizeof *line);
+        int end = j + 1;
+        while (end < lines && gaussian_equal(at, px + (size_t)end * along, count, across)) end++;
         for (int i = 0; i < count; i++) {
-            const glass_f4 *mid = line + i;
+            glass_f4 v;
+            memcpy(&v, at + (size_t)i * across, sizeof v);
+            line[i] = __builtin_convertvector(v, sample);
+        }
+        line[count - 1] *= last;
+        for (int i = 0; i < count; i++) {
+            const sample *mid = line + i;
             int before = MIN(i, reach), after = MIN(count - 1 - i, reach), both = MIN(before, after);
-            glass_f4 sum = mid[0] * weight[0];
+            sample sum = mid[0];
             for (int k = 1; k <= both; k++) sum += (mid[-k] + mid[k]) * weight[k];
             for (int k = both + 1; k <= before; k++) sum += mid[-k] * weight[k];
             for (int k = both + 1; k <= after; k++) sum += mid[k] * weight[k];
-            sum *= whole[i];
-            memcpy(at + (size_t)i * across, &sum, sizeof sum);
+            glass_f4 v = __builtin_convertvector(sum * whole[i], glass_f4);
+            memcpy(at + (size_t)i * across, &v, sizeof v);
+        }
+        if (end > j + 1) {
+            if (across == 4) {
+                for (int k = j + 1; k < end; k++)
+                    memcpy(px + (size_t)k * along, at, (size_t)count * sizeof(glass_f4));
+            } else for (int i = 0; i < count; i++) {
+                float *from = at + (size_t)i * across;
+                for (int k = j + 1; k < end; k++)
+                    memcpy(from + (size_t)(k - j) * along, from, sizeof(glass_f4));
+            }
+            j = end - 1;
         }
     }
     free(weight); free(line); free(whole);
     return ok;
 }
-/* A system material: every backdrop pixel is toned, then blurred by a Gaussian of `sigma` points. The blur sees only
+/* For a wide blur, combine 2 by 2 toned blocks in place before the Gaussian passes.
+ * Weight partial blocks on the right and bottom by the number of pixels they contain. */
+static void material_reduce(float *px, double width, double height, int f) {
+    int w = ((int)ceil(width) + f - 1) / f, h = ((int)ceil(height) + f - 1) / f;
+    float *out = px;
+    for (int y = 0; y < h; y += 2) {
+        for (int x = 0; x < w; x += 2) {
+            glass_four sum = { 0 };
+            double count = 0;
+            for (int j = y; j < MIN(y + 2, h); j++) {
+                double rows = fmin((double)f, height - j * f);
+                for (int i = x; i < MIN(x + 2, w); i++) {
+                    double n = rows * fmin((double)f, width - i * f);
+                    glass_f4 c;
+                    memcpy(&c, px + 4 * ((size_t)j * w + i), sizeof c);
+                    sum += __builtin_convertvector(c, glass_four) * n;
+                    count += n;
+                }
+            }
+            glass_f4 mean = __builtin_convertvector(sum / count, glass_f4);
+            memcpy(out, &mean, sizeof mean);
+            out += 4;
+        }
+    }
+}
+
+/* Sum pairs of BGRA pixels in parallel. Even the largest block (4 by 4) needs only 12 bits per channel. */
+static inline glass_ints material_block(const unsigned char *p, int stride, int f) {
+    if (f == 1) {
+        glass_bytes v;
+        memcpy(&v, p, sizeof v);
+        return __builtin_convertvector(v, glass_ints);
+    }
+    glass_sums pair = { 0 };
+    for (int j = 0; j < f; j++) {
+        const unsigned char *row = p + (size_t)j * stride;
+        pair += glass_channels(row);
+        if (f == 4) pair += glass_channels(row + 8);
+    }
+    return __builtin_convertvector(__builtin_shufflevector(pair, pair, 0, 1, 2, 3)
+                                 + __builtin_shufflevector(pair, pair, 4, 5, 6, 7), glass_ints);
+}
+
+/* Resolve the common part of a moving colour in display space. A
+   component can move even when its own slope is small, because it
+   depends on all three Display P3 components after quantization.
+   Preserve neutral and unfiltered solids. Bias the display conversion
+   only by the average share of one active component, then apply the
+   balance on the individual channels as usual. */
+static glass_ints material_display(glass_ints pixel, glass_ints drop) {
+    const double unit = 255 * 4096.;
+    int d = MAX(drop[0], MAX(drop[1], drop[2])) / 3;
+    if (!d || (pixel[0] == pixel[1] && pixel[1] == pixel[2])) return pixel - drop;
+    double p[3], rgb[3];
+    int high = MAX(pixel[0], MAX(pixel[1], pixel[2]));
+    int low = MIN(pixel[0], MIN(pixel[1], pixel[2]));
+    double chroma = (high - low) / unit;
+    glass_linear_p3(p, p3_decode(pixel[2] / unit), p3_decode(pixel[1] / unit), p3_decode(pixel[0] / unit));
+    for (int k = 0; k < 3; k++) p[k] = p3_decode(dmax(0, p3_encode(p[k]) - d / unit));
+    glass_linear_srgb(rgb, p[0], p[1], p[2]);
+    for (int k = 0; k < 3; k++) {
+        double u = clamp01(p3_encode(rgb[2-k]));
+        /* Move together in saturated colours, independently near gray. */
+        double bias = drop[k] + chroma * (3 * d - drop[k]) - d;
+        pixel[k] = (int)dmin(unit, dmax(0, unit * u - bias + .5));
+    }
+    return pixel;
+}
+/* Vector comparisons produce a per-channel mask on both GCC and Clang.
+   The blur grid holds bounded colour values, so negation cannot overflow. */
+static inline glass_ints material_min(glass_ints a, glass_ints b) { return b ^ ((a ^ b) & (a < b)); }
+static inline glass_ints material_max(glass_ints a, glass_ints b) { return a ^ ((a ^ b) & (a < b)); }
+static inline glass_ints material_abs(glass_ints a) { return material_max(a, -a); }
+/* Keep sub-byte precision until after reconstructing an opaque blur grid of
+   `cell` by `cell` pixels (4 or 8). All taps and the interpolation weights fit
+   in one signed 32-bit lane.
+   A flat colour takes its nearest byte, a slope is rounded up only from 7/8.
+   Move between the two with the slope at each grid point itself: the smaller
+   step to either side, along the steeper axis. The offset never falls by more
+   than the colour rises to the next point, so a ramp cannot dip on leaving a
+   plateau, and no part of the surface depends on another. */
+static cairo_surface_t *material_expand(const glass_ints *v, int w, int h, int cell, int width, int height, int display) {
+    glass_ints *at = malloc((size_t)w * h * sizeof *at);
+    cairo_surface_t *s = at ? cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height) : NULL;
+    if (!s || cairo_surface_status(s)) { free(at); if (s) cairo_surface_destroy(s); return NULL; }
+    const glass_ints none = { 0 }, most = none + 1536;
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        const glass_ints *p = v + (size_t)j * w + i;
+        /* Clamped samples beyond a boundary have zero slope. */
+        glass_ints l = i ? material_abs(p[0] - p[-1]) : none, r = i < w - 1 ? material_abs(p[1] - p[0]) : none;
+        glass_ints t = j ? material_abs(p[0] - p[-w]) : none, b = j < h - 1 ? material_abs(p[w] - p[0]) : none;
+        glass_ints slope = material_max(material_min(l, r), material_min(t, b));
+        glass_ints drop = material_min(slope, most);
+        at[(size_t)j * w + i] = 2048 + (display ? material_display(p[0], drop) : p[0] - drop);
+    }
+    cairo_surface_flush(s);
+    unsigned char *data = cairo_image_surface_get_data(s);
+    int pitch = cairo_image_surface_get_stride(s), full = 2 * cell, shift = cell == 8 ? 20 : 18;
+    for (int y = 0; y < height; y++) {
+        int j = (y + cell / 2) / cell, fy = 2 * ((y + cell / 2) % cell) + 1;
+        const glass_ints *a = at + (size_t)MIN(MAX(0, j - 1), h - 1) * w, *b = at + (size_t)MIN(j, h - 1) * w;     /* past the last cell its colour repeats */
+        uint32_t *row = (uint32_t *)(data + (size_t)y * pitch);
+        glass_ints left = a[0] * (full - fy) + b[0] * fy;
+        for (int x = 0, i = 0; x < width; i++) {
+            int r = MIN(i, w - 1), end = MIN(width, cell * i + cell / 2);
+            glass_ints right = a[r] * (full - fy) + b[r] * fy, step = right - left;
+            /* Even the unused last update is bounded by 17 * 16 * (255 * 4096 + 2048), safely below INT_MAX. */
+            glass_ints u = left * full + step * (i ? 1 : cell + 1);
+            typedef unsigned char material_pair __attribute__((vector_size(8)));
+            for (; x + 1 < end; x += 2, u += step * 4) {
+                glass_ints next = u + step * 2;
+                material_pair pair = __builtin_convertvector(
+                    __builtin_shufflevector(u >> shift, next >> shift, 0,1,2,3,4,5,6,7), material_pair);
+                memcpy(row + x, &pair, sizeof pair);
+            }
+            if (x < end) {
+                glass_bytes out = __builtin_convertvector(u >> shift, glass_bytes);
+                memcpy(row + x, &out, sizeof out);
+                x++;
+            }
+            left = right;
+        }
+    }
+    free(at);
+    cairo_surface_mark_dirty(s);
+    return s;
+}
+
+static double smooth_down(double x, double lo, double hi) {
+    if (x <= lo) return 1;
+    if (x >= hi) return 0;
+    double t = (x - lo) / (hi - lo);
+    return 1 - t * t * (3 - 2 * t);
+}
+
+static void blend_tail(float *px, int count, int lines, size_t across, size_t along, double keep) {
+    float k = (float)keep;
+    for (int j = 0; j < lines; j++) {
+        float *prev = px + (size_t)j * along + (size_t)(count - 2) * across;
+        float *last = prev + across;
+        for (int c = 0; c < 4; c++) last[c] = prev[c] + k * (last[c] - prev[c]);
+    }
+}
+
+/* A phone's reduced texture has whole cells only: the pixels left over on the right and bottom of a large shape do not
+   reach a wide blur, and the last cell is repeated under them. Smoothly retain that partial cell on tiny shapes (4 to 12
+   complete cells) and below the wide-blur grid cutoff (4 to 8 cells of sigma) so neither transition jumps. */
+static double partial_keep(int length, int cell, double sigma) {
+    double by_len = smooth_down(length / cell * cell, 4 * cell, 12 * cell);
+    double by_s = smooth_down(sigma, 4 * cell, 8 * cell);
+    return 1 - (1 - by_len) * (1 - by_s);
+}
+
+/* A system material: downsample the backdrop, tone it, then blur by a Gaussian of `sigma` points. The blur sees only
  * what is behind the shape (near an edge it averages the part inside), so nothing outside bleeds in.
  * tone = { black, chroma gain, luma, luma^2, luma^3 }: out = black + chroma * c + (polynomial of c's luma).
  * Returns what to fill the shape with, in device space. 0 where the backdrop cannot be read (a PDF page) or there is no memory
- * for it; *none if nothing of the shape is on the surface. */
-static cairo_pattern_t *toned_backdrop(double x, double y, double w, double h, double sigma, const double *tone, int *none) {
+ * for it; *none if nothing of the shape is on the surface. *solid reports a fully opaque backdrop. */
+static cairo_pattern_t *toned_backdrop(double x, double y, double w, double h, double sigma, const double *tone, int *none, int *solid) {
     *none = 1;
     if (!(w > 0 && h > 0)) return 0;
     *none = 0;
@@ -1840,73 +2902,131 @@ static cairo_pattern_t *toned_backdrop(double x, double y, double w, double h, d
     int px1 = (int)ceil(fmin(sw, fmax(0, bx1 + ox - .01))), py1 = (int)ceil(fmin(sh, fmax(0, by1 + oy - .01)));
     if (px1 <= px0 || py1 <= py0) { *none = 1; return 0; }
     double s = fmin(sigma * sqrt(m.xx * m.xx + m.yx * m.yx), fmax(sw, sh));
-    int f = s > 12 ? 6 : s > 6 ? 4 : s > 2 ? 2 : 1;
-    double spread = sqrt(fmax(.04, s * s / (f * f) - .25));                       /* averaging and interpolating blur by the rest */
+    /* Fine stripes on a phone give a different colour from the mean of their tones.
+       Average up to 4 by 4 pixels before the nonlinear tone, even for a much wider blur. */
+    int f = s > 6 ? 4 : s > 2 ? 2 : 1;
     int W = (px1 - px0 + f - 1) / f, H = (py1 - py0 + f - 1) / f;
     int from = cairo_image_surface_get_stride(tgt), opaque = 1;
     const unsigned char *behind = cairo_image_surface_get_data(tgt) + (size_t)py0 * from + (size_t)px0 * 4;
-    cairo_surface_t *small = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-    float *toned = malloc((size_t)W * H * 4 * sizeof *toned), *lifts = malloc((size_t)W * H * sizeof *lifts);
-    if (cairo_surface_status(small) != CAIRO_STATUS_SUCCESS || !toned || !lifts) { cairo_surface_destroy(small); free(toned); free(lifts); return 0; }
-    /* The mean colour of f by f pixels, and the mean of what their luma adds: a curve, so not that of the mean colour. */
-    const float by[4] = { (float)tone[0], (float)tone[2], (float)tone[3], (float)tone[4] };
+    float *toned = malloc((size_t)W * H * 4 * sizeof *toned);
+    if (!toned) return 0;
     for (int j = 0; j < H; j++) {
         int y1 = MIN((j + 1) * f, py1 - py0);
-        for (int i = 0; i < W; i++) {
+        int i = 0;
+        if (y1 == (j + 1) * f) {
+            const unsigned char *row = behind + (size_t)j * f * from;
+            for (; i < (px1 - px0) / f; i++) {
+                glass_ints sum = material_block(row + 4 * i * f, from, f);
+                glass_f4 c = __builtin_convertvector(sum, glass_f4) / (float)(255 * f * f);
+                memcpy(toned + 4 * ((size_t)j * W + i), &c, sizeof c);
+                opaque &= sum[3] == 255 * f * f;
+            }
+        }
+        for (; i < W; i++) {
             int x0 = i * f, x1 = MIN(x0 + f, px1 - px0);
             unsigned sum[4] = { 0 };
-            float lift = 0;
             for (int py = j * f; py < y1; py++) {
                 const unsigned char *at = behind + (size_t)py * from + (size_t)x0 * 4;
-                for (int px = x0; px < x1; px++, at += 4) {
-                    float l = (.2126f * at[2] + .7152f * at[1] + .0722f * at[0]) * (1 / 255.f);
-                    lift += l * (by[1] + l * (by[2] + l * by[3]));
+                for (int px = x0; px < x1; px++, at += 4)
                     for (int k = 0; k < 4; k++) sum[k] += at[k];
-                }
             }
             int n = (x1 - x0) * (y1 - j * f);
             float *to = toned + 4 * ((size_t)j * W + i);
             for (int k = 0; k < 4; k++) to[k] = (float)sum[k] / (255.f * (float)n);
-            lifts[(size_t)j * W + i] = by[0] + lift / (float)n;
             opaque &= sum[3] == 255u * (unsigned)n;
         }
     }
-    cairo_surface_flush(small);
-    uint32_t *data = (uint32_t *)cairo_image_surface_get_data(small);
-    int stride = cairo_image_surface_get_stride(small) / 4;
     /* Over an opaque backdrop the toned colours are clipped after the blur. Otherwise (a transparency group) they are
        limited to their alpha before it. */
+    *solid = opaque;
     struct glass_wide wide = { 0 };                             /* over a gradient beyond sRGB the colours keep their full range */
     if (opaque) wide = glass_wide_grid(tgt, px0, py0, px1 - px0, py1 - py0, sqrt(m.xx * m.xx + m.yx * m.yx));
     double pass = clamp01(tone[1] + tone[2] + tone[3] + tone[4]);        /* how much of the backdrop comes through */
     for (int j = 0; j < H; j++) {
         for (int i = 0; i < W; i++) {
             float *to = toned + 4 * ((size_t)j * W + i);
-            double c[4] = { to[0], to[1], to[2], to[3] }, lift = lifts[(size_t)j * W + i];
-            if (wide.at) {
-                glass_widen(c, &wide, fmin((i + .5) * f, px1 - px0) - .5, fmin((j + .5) * f, py1 - py0) - .5);
-                double l = .2126 * c[2] + .7152 * c[1] + .0722 * c[0];
-                lift = tone[0] + l * (tone[2] + l * (tone[3] + l * tone[4]));
-            }
+            double c[4] = { to[0], to[1], to[2], to[3] };
+            if (wide.at) glass_widen(c, &wide, fmin((i + .5) * f, px1 - px0) - .5, fmin((j + .5) * f, py1 - py0) - .5);
+            double l = .2126 * c[2] + .7152 * c[1] + .0722 * c[0];
+            double lift = tone[0] + l * (tone[2] + l * (tone[3] + l * tone[4]));
             if (!opaque) c[3] = 1 - pass * (1 - c[3]);
             for (int k = 0; k < 3; k++) { double v = lift + tone[1] * c[k]; to[k] = (float)(opaque ? v : dmin(c[3], dmax(0, v))); }
             to[3] = (float)c[3];
         }
     }
-    free(lifts);
-    int blurred = gaussian_pass(toned, W, H, 4, 4 * (size_t)W, spread) && gaussian_pass(toned, H, W, 4 * (size_t)W, 4, spread);
+    free(wide.at);
+    int full_w = (px1 - px0) / f * f, rem_w = (px1 - px0) - full_w;
+    int full_h = (py1 - py0) / f * f, rem_h = (py1 - py0) - full_h;
+    double keep_x = opaque && f == 4 && rem_w ? partial_keep(px1 - px0, f, s) : 1;
+    double keep_y = opaque && f == 4 && rem_h ? partial_keep(py1 - py0, f, s) : 1;
+    double read_w = full_w + keep_x * rem_w, read_h = full_h + keep_y * rem_h;
+    if (rem_w && read_w <= full_w) { keep_x = 0; read_w = full_w; }
+    if (rem_h && read_h <= full_h) { keep_y = 0; read_h = full_h; }
+    if (keep_x == 0 || keep_y == 0) {
+        int kept_w = keep_x == 0 ? full_w / f : W, kept_h = keep_y == 0 ? full_h / f : H;
+        for (int j = 1; kept_w < W && j < kept_h; j++)
+            memmove(toned + 4 * (size_t)j * kept_w, toned + 4 * (size_t)j * W, 4 * (size_t)kept_w * sizeof *toned);
+        W = kept_w; H = kept_h;
+    }
+    if (s > 8 * f) {                      /* keep at least four samples per sigma after halving the grid */
+        material_reduce(toned, read_w, read_h, f);
+        f *= 2; W = (W + 1) / 2; H = (H + 1) / 2;
+    }
+    double spread = sqrt(fmax(.04, s * s / (f * f) - .25));                       /* averaging and interpolating blur by the rest */
+    float last_x = (float)((read_w - (W - 1) * f) / f), last_y = (float)((read_h - (H - 1) * f) / f);
+    /* Blur the shorter axis first. Transposing the grid then preserves
+       the order of the two passes and their intermediate float rounding. */
+    for (int pass = 0; pass < 2; pass++) {
+        int vertical = pass ^ (read_h < read_w);
+        size_t across = vertical ? 4 * (size_t)W : 4, along = vertical ? 4 : 4 * (size_t)W;
+        int count = vertical ? H : W, lines = vertical ? W : H;
+        float last = vertical ? last_y : last_x;
+        double keep = vertical ? keep_y : keep_x;
+        int full = vertical ? full_h : full_w;
+        if (!gaussian_pass(toned, count, lines, across, along, spread, last)) { free(toned); return 0; }
+        if (keep > 0 && keep < 1 && count > 1 && full == (count - 1) * f)
+            blend_tail(toned, count, lines, across, along, keep);
+    }
+    cairo_surface_t *small = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+    if (cairo_surface_status(small) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(small); free(toned); return 0; }
+    cairo_surface_flush(small);
+    uint32_t *data = (uint32_t *)cairo_image_surface_get_data(small);
+    int stride = cairo_image_surface_get_stride(small) / 4;
+    /* Bound the temporary image to 24 MiB. That covers the largest screen, so no size of a material crosses it. */
+    int fine_grid = opaque && f >= 4 && ox == floor(ox) && oy == floor(oy) &&
+                    (size_t)(px1 - px0) * (py1 - py0) <= 6144u * 1024;
+    glass_ints *fine = fine_grid ? malloc((size_t)W * H * sizeof *fine) : NULL;
+    int varying = 0;
+    pthread_once(&p3_once, p3_tables);
     for (int j = 0; j < H; j++) {
         uint32_t *row = data + (size_t)j * stride;
-        for (int i = 0; i < W && blurred; i++) {
+        for (int i = 0; i < W; i++) {
             double c[4];
             for (int k = 0; k < 4; k++) c[k] = toned[4 * ((size_t)j * W + i) + (size_t)k];
+            /* Clip the blurred colour at the Display P3 gamut before storing it in sRGB.
+               Clipping an overbright green directly in sRGB loses some red and blue. */
+            if (opaque && (c[0] > 1 || c[1] > 1 || c[2] > 1 || c[0] < 0 || c[1] < 0 || c[2] < 0) &&
+                isfinite(c[0] + c[1] + c[2])) p3_clip(&c[2], &c[1], &c[0]);
             row[i] = glass_pack(c);
+            if (fine) {
+                glass_ints *fixed = fine + (size_t)j * W + i;
+                for (int k = 0; k < 4; k++) (*fixed)[k] = (int)(clamp01(c[k]) * (255 * 4096));
+                varying |= row[i] != data[0];
+            }
         }
     }
     free(toned);
-    free(wide.at);
-    if (!blurred) { cairo_surface_destroy(small); return 0; }
     cairo_surface_mark_dirty(small);
+    if (varying) {
+        int display = tone[2] || tone[3] || tone[4];
+        cairo_surface_t *large = material_expand(fine, W, H, f, px1 - px0, py1 - py0, display);
+        if (large) {
+            cairo_surface_destroy(small);
+            small = large;
+            f = 1;
+        }
+    }
+    free(fine);
     cairo_pattern_t *p = cairo_pattern_create_for_surface(small);
     cairo_matrix_t pm; cairo_matrix_init_scale(&pm, 1.0 / f, 1.0 / f); cairo_matrix_translate(&pm, ox - px0, oy - py0);
     cairo_pattern_set_matrix(p, &pm);
@@ -1917,23 +3037,31 @@ static cairo_pattern_t *toned_backdrop(double x, double y, double w, double h, d
 }
 /* more: a second blur of the same backdrop, by more[0] points with the tone more + 1, that makes up the part `share` */
 ISIM_GUEST_ABI int isim_gfx_backdrop_tones(double x, double y, double w, double h, double r, double sigma, const double *tone, double share, const double *more) {
-    struct seen seen = see_through(x, y, w, h, 0);              /* it only sees what is behind it */
-    int none;
-    cairo_pattern_t *p = toned_backdrop(x, y, w, h, sigma, tone, &none), *q = p && share > 0 && more ? toned_backdrop(x, y, w, h, more[0], more + 1, &none) : NULL;
+    struct seen seen = sample_backdrop(x, y, w, h, 0, 0);
+    int none, solid;
+    cairo_pattern_t *p = toned_backdrop(x, y, w, h, sigma, tone, &none, &solid);
+    cairo_pattern_t *q = p && share > 0 && more ? toned_backdrop(x, y, w, h, more[0], more + 1, &none, &solid) : NULL;
     if (p) {
         cairo_save(cr);
         cairo_new_path(cr);
-        rounded(x, y, w, h, r);
+        layer_rounded(x, y, w, h, r, NULL);               /* the same edge as the layer's own fill and clip */
         cairo_identity_matrix(cr);
         restore_before_fill(&seen);
         cairo_set_source(cr, p);
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
         if (q) {
-            cairo_fill_preserve(cr);
+            /* SOURCE mixes the premultiplied colours, including alpha. Apply partial coverage
+               just once to the mix. A whole-pixel clip needs no intermediate surface. */
             cairo_clip(cr);
-            cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+            cairo_rectangle_list_t *clip = cairo_copy_clip_rectangle_list(cr);
+            int partial = clip->status != CAIRO_STATUS_SUCCESS;
+            cairo_rectangle_list_destroy(clip);
+            if (partial) { cairo_push_group(cr); cairo_reset_clip(cr); }
+            cairo_paint(cr);
             cairo_set_source(cr, q);
+            if (solid) cairo_set_operator(cr, CAIRO_OPERATOR_OVER);     /* equivalent fast path for an opaque second tone */
             cairo_paint_with_alpha(cr, share);
+            if (partial) { cairo_pop_group_to_source(cr); cairo_paint(cr); }
         } else cairo_fill(cr);
         cairo_restore(cr);
         cairo_pattern_destroy(p);
@@ -1945,6 +3073,87 @@ ISIM_GUEST_ABI int isim_gfx_backdrop_tones(double x, double y, double w, double 
 ISIM_GUEST_ABI int isim_gfx_backdrop_tone(double x, double y, double w, double h, double r, double sigma, const double *tone) {
     return isim_gfx_backdrop_tones(x, y, w, h, r, sigma, tone, 0, NULL);
 }
+/* Floating sheets spread the backdrop with the same round cell filter as
+   large panes of glass. Its grid belongs to the drawing surface. A clipped
+   redraw may be replaying this part at (origin_x, origin_y) offscreen. */
+ISIM_GUEST_ABI int isim_gfx_sheet_material(double x, double y, double w, double h, double sigma,
+                                           const double *tone, int origin_x, int origin_y) {
+    cairo_surface_t *target = cairo_get_group_target(cr);
+    cairo_matrix_t m;
+    cairo_get_matrix(cr, &m);
+    double ox, oy, box[4];
+    cairo_surface_get_device_offset(target, &ox, &oy);
+    double size = sigma * m.xx / 1.169;  /* Same spread as glass_cells() in the panel renderer. */
+    if (!tone || !(w > 0 && h > 0 && size >= 2.5 && size <= 64) || m.xx != m.yy || m.xy || m.yx ||
+        !isfinite(ox) || !isfinite(oy) || ox != floor(ox) || oy != floor(oy) || !surface_pixel_grid(target) ||
+        cairo_surface_get_user_data(target, &wide_key)) goto fallback;
+    int cell = (int)lround(size), sw, sh, stride;
+    device_box(x, y, w, h, box);
+    struct seen seen = sample_backdrop(x, y, w, h, 0, 0);
+    const uint32_t *src = surface_argb(target, &sw, &sh, &stride);
+    if (!src) goto restore;
+    int left = (int)floor(fmin(sw, fmax(0, box[0] + ox))), top = (int)floor(fmin(sh, fmax(0, box[1] + oy)));
+    int width = (int)ceil(fmin(sw, fmax(0, box[2] + ox))) - left;
+    int height = (int)ceil(fmin(sh, fmax(0, box[3] + oy))) - top;
+    if (width <= 0 || height <= 0 || (size_t)width * height > 6144u * 1024) goto restore;
+    src += (size_t)top * stride + left;
+    uint32_t opaque = 0xff000000u;
+    for (int j = 0; j < height; ++j)
+        for (int i = 0; i < width; ++i) opaque &= src[(size_t)j * stride + i];
+    if (opaque != 0xff000000u) goto restore;     /* keep premultiplied transparency in the material path */
+    int dx = ((int)fmod(left - ox + origin_x, cell) + cell) % cell;
+    int dy = ((int)fmod(top - oy + origin_y, cell) + cell) % cell;
+    int cols = (width + dx + cell - 1) / cell, rows = (height + dy + cell - 1) / cell;
+    uint32_t *cells = glass_cells(src, stride, -dx, -dy, width, height, cell, cols, rows);
+    if (!cells) goto restore;
+    /* The nonlinear tone follows the filter. Interpolate before rounding to
+       bytes, so a faint rule does not darken the entire area around it. */
+    cairo_surface_t *large = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    uint32_t *dst = surface_argb(large, &sw, &sh, &stride);
+    struct glass_line line = { malloc((size_t)cols * 2 * sizeof *line.at), cols };
+    if (!dst || !line.at) { cairo_surface_destroy(large); free(line.at); free(cells); goto restore; }
+    double (*first)[4] = line.at, (*prev)[4] = first + cols;
+    pthread_once(&p3_once, p3_tables);
+    for (int j = 0; j < height; ++j) {
+        glass_line_fill(&line, cells, rows, (j + dy + .5) / cell - .5);
+        uint32_t *row = dst + (size_t)j * stride;
+        if (j && !memcmp(prev, line.at, (size_t)cols * sizeof *prev)) {
+            memcpy(row, row - stride, (size_t)width * sizeof *row);
+            continue;
+        }
+        for (int i = 0; i < width; ++i) {
+            double c[4];
+            glass_line_at(c, &line, (i + dx + .5) / cell - .5);
+            double l = glass_luma(c);
+            double lift = tone[0] + l * (tone[2] + l * (tone[3] + l * tone[4]));
+            for (int k = 0; k < 3; ++k) c[k] = lift + tone[1] * c[k];
+            if (c[0] > 1 || c[1] > 1 || c[2] > 1 || c[0] < 0 || c[1] < 0 || c[2] < 0)
+                p3_clip(&c[2], &c[1], &c[0]);
+            row[i] = glass_pack(c);
+        }
+        prev = line.at;
+        line.at = prev == first ? first + cols : first;
+    }
+    free(first);
+    free(cells);
+    cairo_surface_mark_dirty(large);
+    cairo_save(cr);
+    cairo_new_path(cr);
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_identity_matrix(cr);
+    restore_before_fill(&seen);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, large, left - ox, top - oy);
+    cairo_fill(cr);
+    cairo_restore(cr);
+    cairo_surface_destroy(large);
+    see_own(&seen);
+    return 1;
+restore:
+    see_own(&seen);
+fallback:
+    return isim_gfx_backdrop_tone(x, y, w, h, 0, sigma, tone);
+}
 ISIM_GUEST_ABI void isim_gfx_glass(double x, double y, double w, double h, double r, const double *tint, int flags) {
     if (w <= 0 || h <= 0) return;
     double s[5] = { x, y, w, h, r };
@@ -1952,10 +3161,13 @@ ISIM_GUEST_ABI void isim_gfx_glass(double x, double y, double w, double h, doubl
 }
 ISIM_GUEST_ABI double isim_gfx_get_alpha(void) { return 1; }
 ISIM_GUEST_ABI void isim_gfx_push_group(void) { push_group(); }
+void isim_host_effect_popped(cairo_pattern_t *pat, double alpha, int changed, cairo_pattern_t *mask);
 /* two groups pushed (content, then mask): paints the content through the mask's alpha (SKCropNode) */
 ISIM_GUEST_ABI void isim_gfx_pop_group_masked(double alpha) {
     cairo_pattern_t *mask = cairo_pop_group(cr);
+    isim_host_effect_popped(mask, 0, 0, NULL);
     cairo_pattern_t *content = cairo_pop_group(cr);
+    isim_host_effect_popped(content, alpha, 0, mask);
     cairo_save(cr);
     cairo_set_source(cr, content);
     if (alpha >= 0.999) cairo_mask(cr, mask);
@@ -2005,24 +3217,115 @@ static int take_away(cairo_surface_t *group, double alpha) {
     cairo_surface_destroy(mixed);
     return 1;
 }
-/* A group that lets a gradient beyond sRGB through: mixes it with the gradient's own colours. Returns 0 if there is none. */
+/* A group can be as big as the whole screen for one small view. Empty and fully covered
+   pixels need no correction, and the first and last affected pixels suffice to bound a row. */
+static inline int group_translucent(uint32_t pixel, double alpha) {
+    if (!(pixel >> 24)) return 0;
+    if (pixel >> 24 == 255) return alpha > 0 && alpha < 1;
+    double a = (pixel >> 24) / 255. * alpha;
+    return a > 0 && a < 1;
+}
+/* Restore the part of a glass highlight or shadow outside sRGB before
+   applying group opacity. A channel that is no longer clipped, and a
+   later opaque fill of any colour, have already replaced that part. */
+static void glass_group_widen(const struct pane_history *history, int layer, double x, double y, double g[4],
+                              const struct glass_subtraction *sub) {
+    if (!(g[3] > 0) || (g[0] > 0 && g[0] < g[3] && g[1] > 0 && g[1] < g[3] && g[2] > 0 && g[2] < g[3])) return;
+    for (int i = history->n - 1; i >= 0; i--) {
+        const struct glass_pane *p = &history->pane[i];
+        if (p->layer != layer || !glass_inside_pane(p, x + .5, y + .5, 0)) continue;
+        if (p->opacity != (int)lround(255 * g[3])) return;
+        const struct glass_past *past = p->past.at ? &p->past : glass_past_of(i + 1);
+        int ink = sub && sub->batch == p->batch && sub->shown == glass_pack(g);
+        double off[3] = { 0 };
+        if ((!past || !glass_past_at(past, x, y, off)) && !ink) return;
+        for (int j = 0; j < history->covers; j++) {
+            const struct glass_cover *c = &history->cover[j];
+            if (c->batch >= p->batch && hidden_at(c->px, x, y)) return;
+        }
+        if (ink) {
+            double coverage = (sub->source >> 24) * (1. / 255);
+            for (int k = 0; k < 3; k++)
+                g[k] = (sub->source >> (8 * k) & 255) * (1. / 255) + off[k] - coverage;
+            return;
+        }
+        for (int k = 0; k < 3; k++)
+            if ((off[k] < 0 && !g[k]) || (off[k] > 0 && g[k] == g[3])) g[k] += off[k] * g[3];
+        return;
+    }
+}
+/* A glass group at partial opacity reveals the unblurred texture
+   behind it. Resolve the combined colour to half-float Display P3 before
+   converting the high bytes back to the output colour space. */
+static uint32_t glass_group_sample(const struct wide_gradient *w, const cairo_matrix_t *user, int x, int y,
+                                   uint32_t pixel, const double ink[3], double rest) {
+    double px = x + .5, py = y + .5;
+    if (pixel >> 24 != 255 || px < w->x0 || py < w->y0 || px >= w->x1 || py >= w->y1) return 0;
+    if (w->covered) {
+        double hx = px, hy = py;
+        cairo_matrix_transform_point(&w->cover, &hx, &hy);
+        if (!(hx >= INT32_MIN && hx <= INT32_MAX && hy >= INT32_MIN && hy <= INT32_MAX) ||
+            cairo_region_contains_point(w->covered, (int)floor(hx), (int)floor(hy))) return 0;
+    }
+    double rgb[3], display[3];
+    cairo_matrix_transform_point(user, &px, &py);
+    if (!isim_host_gradient_sample(w->shown, px, py, rgb, 0)) return 0;
+    for (int c = 0; c < 3; c++) {
+        double shown = (pixel >> (16 - 8 * c) & 255) * (1. / 255);
+        if (fabs(shown - clamp01(rgb[c])) > .04) return 0;
+        rgb[c] = p3_decode(ink[2 - c] + rest * rgb[c]);
+    }
+    glass_linear_p3(display, rgb[0], rgb[1], rgb[2]);
+    for (int c = 0; c < 3; c++) {
+        double level = clamp01(p3_encode(display[c]));
+#ifdef __FLT16_MANT_DIG__
+        level = (_Float16)(float)level;
+#endif
+        display[c] = p3_decode(((int)(65535 * level + .5) >> 8) * (1. / 255));
+    }
+    glass_linear_srgb(rgb, display[0], display[1], display[2]);
+    return glass_pack((double[]){ p3_encode(rgb[2]), p3_encode(rgb[1]), p3_encode(rgb[0]), 1 });
+}
+
+/* On a wide gradient, composite both colours in their original range.
+   An ordinary sRGB surface mixes the group's displayed pixels as usual. */
 static int over_wide(cairo_surface_t *group, double alpha) {
     cairo_surface_t *tgt = cairo_get_group_target(cr);
     const struct wide_list *l = cairo_surface_get_user_data(tgt, &wide_key);
     int beyond = 0, w, h, gs, tw, th, ts, ms;
     for (int i = 0; l && i < l->n; i++) beyond |= l->at[i].beyond != NULL;
-    if (!beyond || cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return 0;
+    if (!beyond || !(alpha > 0) || cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return 0;
     const uint32_t *ink = surface_argb(group, &w, &h, &gs), *to = surface_argb(tgt, &tw, &th, &ts);
     if (!ink || !to) return 0;
     double gx, gy, ox, oy;
     cairo_surface_get_device_offset(group, &gx, &gy); cairo_surface_get_device_offset(tgt, &ox, &oy);
     int dx = (int)lround(ox - gx), dy = (int)lround(oy - gy), l0 = w, t0 = h, r0 = 0, b0 = 0;
-    for (int j = MAX(0, -dy); j < h && j + dy < th; j++) for (int i = MAX(0, -dx); i < w && i + dx < tw; i++) {
-        double a = (ink[(size_t)j * gs + i] >> 24) / 255. * alpha;
-        if (a > 0 && a < 1) { l0 = MIN(l0, i); r0 = MAX(r0, i + 1); t0 = MIN(t0, j); b0 = MAX(b0, j + 1); }
+    if (dx <= -w || dx >= tw || dy <= -h || dy >= th) return 0;
+    for (int j = MAX(0, -dy); j < h && j + dy < th; j++) {
+        const uint32_t *row = ink + (size_t)j * gs;
+        int left = MAX(0, -dx), right = MIN(w, tw - dx);
+        for (uint64_t pair; left + 2 <= right && (memcpy(&pair, row + left, sizeof pair), !pair);) left += 2;
+        while (left < right && !group_translucent(row[left], alpha)) left++;
+        if (left >= right) continue;
+        while (right > left + 1 && !group_translucent(row[right - 1], alpha)) right--;
+        l0 = MIN(l0, left); r0 = MAX(r0, right); t0 = MIN(t0, j); b0 = j + 1;
     }
     struct glass_wide *wide = r0 > l0 && b0 > t0 ? wide_under(tgt, l0 + dx, t0 + dy, r0 - l0, b0 - t0) : NULL;
     if (!wide) return 0;
+    int layer = glass_layer(group, 0);
+    const struct pane_history *history = layer ? pane_history_current() : NULL;
+    const struct wide_gradient *texture = NULL;
+    cairo_matrix_t user;
+    if (layer && alpha < 1 && l->n == 1 && l->at[0].beyond) {
+        const struct wide_gradient *w = &l->at[0];
+        double rgb[3];
+        user = w->m;
+        if (!cairo_matrix_invert(&user) && isim_host_gradient_sample(w->shown, 0, 0, rgb, 0)) {
+            texture = w;
+            pthread_once(&p3_once, p3_tables);
+        }
+    }
+    struct glass_subtractions *sub = texture ? cairo_surface_get_user_data(group, &subtraction_key) : NULL;
     /* It is drawn as ever, and the pixels that differ are put over it. */
     cairo_surface_t *mixed = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, r0 - l0, b0 - t0);
     int mw, mh;
@@ -2031,8 +3334,14 @@ static int over_wide(cairo_surface_t *group, double alpha) {
         double g[4];
         glass_unpack(g, ink[(size_t)(t0 + j) * gs + l0 + i]);
         if (g[3] * alpha > 0 && g[3] * alpha < 1) {
+            if (layer) glass_group_widen(history, layer, l0 + i - gx, t0 + j - gy, g,
+                                         sub ? glass_subtraction_at(sub, l0 + i, t0 + j, 0) : NULL);
             double c[3] = { g[0] * alpha, g[1] * alpha, g[2] * alpha };
-            px[(size_t)j * ms + i] = wide_mix(wide, i, j, to[(size_t)(t0 + j + dy) * ts + l0 + i + dx], c, 1 - g[3] * alpha);
+            int x = l0 + i + dx, y = t0 + j + dy;
+            uint32_t under = to[(size_t)y * ts + x];
+            double rest = 1 - g[3] * alpha;
+            uint32_t resolved = texture ? glass_group_sample(texture, &user, x, y, under, c, rest) : 0;
+            px[(size_t)j * ms + i] = resolved ? resolved : wide_mix(wide, i, j, under, c, rest);
         }
     }
     wide_done(wide);
@@ -2049,16 +3358,225 @@ static int over_wide(cairo_surface_t *group, double alpha) {
     cairo_surface_destroy(mixed);
     return px != NULL;
 }
+/* The opaque pixels of a group, translated to the caller's grid. */
+static cairo_region_t *opaque_pixels(const uint32_t *pixels, int w, int h, int stride, int dx, int dy) {
+    cairo_rectangle_int_t *runs = NULL;
+    int n = 0, capacity = 0;
+    for (int y = 0; y < h; y++) {
+        const uint32_t *row = pixels + (size_t)y * stride;
+        for (int x = 0; x < w;) {
+            while (x < w && row[x] >> 24 != 255) x++;
+            if (x == w) break;
+            int start = x++;
+            while (x < w && row[x] >> 24 == 255) x++;
+            if (n == capacity) {
+                if (capacity == GradientSampleLimit) { free(runs); return NULL; }
+                capacity = capacity ? capacity * 2 : 128;
+                cairo_rectangle_int_t *more = realloc(runs, (size_t)capacity * sizeof *runs);
+                if (!more) { free(runs); return NULL; }
+                runs = more;
+            }
+            runs[n++] = (cairo_rectangle_int_t){ start + dx, y + dy, x - start, 1 };
+        }
+    }
+    cairo_region_t *px = cairo_region_create_rectangles(runs, n);
+    free(runs);
+    return px;
+}
+
+/* Masks and filters can change the alpha of an originally opaque fill.
+   Keep only the part still opaque, in device coordinates like glass_cover. */
+static cairo_region_t *effect_opaque(cairo_pattern_t *pattern) {
+    cairo_surface_t *s;
+    if (cairo_pattern_get_surface(pattern, &s) || !surface_pixel_grid(s)) return NULL;
+    double x, y;
+    cairo_surface_get_device_offset(s, &x, &y);
+    int w, h, stride;
+    const uint32_t *px = surface_argb(s, &w, &h, &stride);
+    if (!px || !(x == floor(x) && y == floor(y) && -x >= INT32_MIN && -y >= INT32_MIN &&
+                 w - x <= INT32_MAX && h - y <= INT32_MAX)) return NULL;
+    return opaque_pixels(px, w, h, stride, (int)-x, (int)-y);
+}
+
+/* Finish before destroying the popped pattern. A shadow stencil or a
+   modified image no longer describes a pane's original colour. */
+void isim_host_effect_popped(cairo_pattern_t *pat, double alpha, int changed, cairo_pattern_t *mask) {
+    cairo_surface_t *group;
+    if (!glass_ground.n || cairo_pattern_get_surface(pat, &group)) return;
+    int layer = glass_layer(group, 0);
+    int whole = alpha >= .999 && solid_cover((const double[]){ 0, 0, 0, 1 });
+    cairo_region_t *opaque = NULL;
+    if ((mask && layer && alpha > 0) || (whole && (mask || changed))) {
+        int needed = mask && layer;
+        for (int i = 0; !needed && i < glass_ground.covers; i++) needed = glass_ground.cover[i].group == group;
+        if (needed) {
+            cairo_matrix_t painted, pushed;
+            cairo_get_matrix(cr, &painted);
+            cairo_pattern_get_matrix(mask ? mask : pat, &pushed);
+            if (!memcmp(&painted, &pushed, sizeof painted)) opaque = effect_opaque(mask ? mask : pat);
+            else {
+                /* A mask pushed under another transform is sampled on
+                   the content's grid. Ask Cairo for that exact alpha. */
+                cairo_push_group(cr);
+                cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+                cairo_set_source(cr, mask ? mask : pat);
+                cairo_paint(cr);
+                cairo_pattern_t *placed = cairo_pop_group(cr);
+                opaque = effect_opaque(placed);
+                cairo_pattern_destroy(placed);
+            }
+        }
+        if (!opaque || cairo_region_status(opaque)) whole = 0;
+    }
+    int discard = changed || !(alpha > 0) || (mask && (!opaque || cairo_region_status(opaque)));
+    glass_covers_popped(group, whole, layer, discard, opaque, alpha);
+    cairo_region_destroy(opaque);
+}
+
+/* The same RGB bytes can mean either clipped colour or an opaque replacement.
+   Once a full-strength OVER group has been painted, mask the parent's history
+   where the group was opaque, then transfer the group's own retained colours.
+   Work in surface pixels, accounting for the group's cropped origin. */
+static void wide_group_painted(cairo_surface_t *group) {
+    cairo_surface_t *tgt = cairo_get_group_target(cr);
+    struct wide_list *parent = cairo_surface_get_user_data(tgt, &wide_key);
+    const struct wide_list *child = cairo_surface_get_user_data(group, &wide_key);
+    if ((!parent || !parent->n) && (!child || !child->n)) return;
+    if (group == tgt || !surface_pixel_grid(group) || !surface_pixel_grid(tgt)) return;
+    int w, h, stride;
+    const uint32_t *pixels = surface_argb(group, &w, &h, &stride);
+    if (!pixels || cairo_surface_get_type(tgt) != CAIRO_SURFACE_TYPE_IMAGE) return;
+    double gx, gy, ox, oy, x0, y0, x1, y1;
+    cairo_surface_get_device_offset(group, &gx, &gy);
+    cairo_surface_get_device_offset(tgt, &ox, &oy);
+    /* A nonrectangular or fractional pop clip can apply a second mask. */
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    int box = wide_area(1, &x0, &y0, &x1, &y1);
+    cairo_restore(cr);
+    if (!box || x0 + gx != 0 || y0 + gy != 0 || x1 + gx != w || y1 + gy != h ||
+        !(ox >= gx && oy >= gy && ox - gx + w <= cairo_image_surface_get_width(tgt) &&
+          oy - gy + h <= cairo_image_surface_get_height(tgt))) return;
+    int dx = (int)(ox - gx), dy = (int)(oy - gy);
+    if (dx != ox - gx || dy != oy - gy) return;
+    int overlap = 0;
+    for (int i = 0; parent && i < parent->n; i++) {
+        const struct wide_gradient *p = &parent->at[i];
+        overlap |= p->beyond && p->x0 < dx + w && p->x1 > dx && p->y0 < dy + h && p->y1 > dy;
+    }
+    if (overlap) {
+        cairo_region_t *px = opaque_pixels(pixels, w, h, stride, dx, dy);
+        if (!px) return;
+        for (int i = cairo_region_is_empty(px) ? -1 : parent->n - 1; i >= 0; i--) {
+            struct wide_gradient *p = &parent->at[i];
+            if (!p->beyond || p->x0 >= dx + w || p->x1 <= dx || p->y0 >= dy + h || p->y1 <= dy) continue;
+            int l = (int)floor(p->x0), t = (int)floor(p->y0);
+            cairo_rectangle_int_t bounds = { l, t, (int)ceil(p->x1) - l, (int)ceil(p->y1) - t };
+            if (cairo_region_contains_rectangle(px, &bounds) == CAIRO_REGION_OVERLAP_IN) {
+                wide_drop(parent, i);
+                continue;
+            }
+            if (!p->covered) p->covered = cairo_region_create();
+            if (cairo_region_union(p->covered, px)) wide_drop(parent, i);
+        }
+        cairo_region_destroy(px);
+    }
+    for (int i = 0; child && i < child->n; i++) {
+        struct wide_gradient g = child->at[i];
+        g.x0 += dx; g.x1 += dx; g.y0 += dy; g.y1 += dy;
+        g.m.x0 += dx; g.m.y0 += dy;
+        if (g.covered) {
+            g.covered = cairo_region_copy(g.covered);
+            cairo_region_translate(g.covered, dx, dy);
+            if (cairo_region_status(g.covered)) { cairo_region_destroy(g.covered); continue; }
+        }
+        wide_append(tgt, g);
+    }
+}
+/* An opacity group can cover the whole window for one small control.
+   OVER leaves all-zero source pixels alone, including at partial opacity.
+   Use the pixels because drawing can extend past the layout rectangle. */
+static int group_empty_row(const uint32_t *row, int w) {
+    uint32_t any = 0;
+    for (int i = 0; i < w; i++) any |= row[i];
+    return !any;
+}
+static void group_clip_ink(cairo_t *ctx, const uint32_t *src, int w, int h, int stride, double gx, double gy) {
+    int t = 0, b = h, l = w, r = 0;
+    while (t < b && group_empty_row(src + (size_t)t * stride, w)) t++;
+    if (t == b) { cairo_clip(ctx); return; }       /* path is empty */
+    while (b > t && group_empty_row(src + (size_t)(b - 1) * stride, w)) b--;
+    for (int j = t; j < b && (l || r < w); j++) {
+        const uint32_t *row = src + (size_t)j * stride;
+        if (l && !group_empty_row(row, l)) { l = 0; while (!row[l]) l++; }
+        if (r < w && !group_empty_row(row + r, w - r)) { r = w; while (!row[r - 1]) r--; }
+    }
+    if (l || r < w || t || b < h) {
+        cairo_rectangle(ctx, l - gx, t - gy, r - l, b - t);
+        cairo_clip(ctx);
+    }
+}
+/* A popped group normally maps one-to-one to device pixels. Leave other
+   mappings and any path owned by the caller to Cairo. Keep the full paint
+   for curved and fractional clips: rasterizing their mask at tighter bounds
+   can change the antialiased coverage. */
+static int group_mapped(cairo_t *ctx, cairo_surface_t *group, double *gx, double *gy) {
+    cairo_surface_t *target = cairo_get_group_target(ctx);
+    if (cairo_get_operator(ctx) != CAIRO_OPERATOR_OVER || cairo_surface_get_type(target) != CAIRO_SURFACE_TYPE_IMAGE ||
+        !surface_pixel_grid(group) || !surface_pixel_grid(target)) return 0;
+    cairo_matrix_t m, pm;
+    cairo_get_matrix(ctx, &m);
+    cairo_pattern_get_matrix(cairo_get_source(ctx), &pm);
+    double ox, oy;
+    cairo_surface_get_device_offset(group, gx, gy);
+    cairo_surface_get_device_offset(target, &ox, &oy);
+    if (m.xx != pm.xx || m.yy != pm.yy || m.xy || m.yx || pm.xy || pm.yx ||
+        m.x0 != pm.x0 || m.y0 != pm.y0 || *gx != round(*gx) || *gy != round(*gy) ||
+        ox != round(ox) || oy != round(oy)) return 0;
+    cairo_path_t *path = cairo_copy_path(ctx);
+    int empty = !path->status && !path->num_data;
+    cairo_path_destroy(path);
+    return empty;
+}
+void isim_host_paint_group(cairo_t *ctx, cairo_surface_t *group, double alpha) {
+    int w, h, stride;
+    double gx, gy;
+    const uint32_t *src = group && alpha > 0 && alpha <= 1 ? surface_argb(group, &w, &h, &stride) : NULL;
+    if (src && stride >= w && (size_t)w * h >= 32768 && group_mapped(ctx, group, &gx, &gy)) {
+        cairo_matrix_t m;
+        cairo_get_matrix(ctx, &m);
+        cairo_save(ctx);
+        cairo_identity_matrix(ctx);
+        cairo_rectangle_list_t *rects = cairo_copy_clip_rectangle_list(ctx);
+        if (rects->status == CAIRO_STATUS_SUCCESS) group_clip_ink(ctx, src, w, h, stride, gx, gy);
+        cairo_rectangle_list_destroy(rects);
+        cairo_set_matrix(ctx, &m);
+        cairo_paint_with_alpha(ctx, alpha);
+        cairo_restore(ctx);
+    } else cairo_paint_with_alpha(ctx, alpha);
+}
 ISIM_GUEST_ABI void isim_gfx_pop_group(double alpha) {
     cairo_surface_t *group = cairo_get_group_target(cr);
+    int layer = glass_layer(group, 0);
     cairo_pop_group_to_source(cr);
-    glass_covers_popped(group, solid_cover((const double[]){ 0, 0, 0, alpha }));
+    /* Keep the group's covers until over_wide has read the source. */
+    cairo_surface_t *popped = group;
+    int whole = solid_cover((const double[]){ 0, 0, 0, alpha });
     int takes = cairo_get_operator(cr) == TAKES_AWAY;
-    if (takes && cairo_pattern_get_surface(cairo_get_source(cr), &group) == CAIRO_STATUS_SUCCESS && take_away(group, alpha)) return;
-    if (cairo_pattern_get_surface(cairo_get_source(cr), &group) == CAIRO_STATUS_SUCCESS && over_wide(group, alpha)) return;
-    if (takes) cairo_set_operator(cr, CAIRO_OPERATOR_DIFFERENCE);                /* a PDF: the nearest it has */
-    cairo_paint_with_alpha(cr, alpha);
-    if (takes) cairo_set_operator(cr, TAKES_AWAY);
+    if (takes && cairo_pattern_get_surface(cairo_get_source(cr), &group) == CAIRO_STATUS_SUCCESS && take_away(group, alpha)) {
+        glass_covers_popped(popped, 0, layer, !(alpha > 0), NULL, 0);
+        return;
+    }
+    if (cairo_pattern_get_surface(cairo_get_source(cr), &group) == CAIRO_STATUS_SUCCESS && !takes) {
+        int painted = over_wide(group, alpha);
+        if (!painted) isim_host_paint_group(cr, group, alpha);
+        if (alpha >= 1 && cairo_get_operator(cr) == CAIRO_OPERATOR_OVER && !cairo_status(cr)) wide_group_painted(group);
+    } else {
+        if (takes) cairo_set_operator(cr, CAIRO_OPERATOR_DIFFERENCE);            /* a PDF: the nearest it has */
+        cairo_paint_with_alpha(cr, alpha);
+        if (takes) cairo_set_operator(cr, TAKES_AWAY);
+    }
+    glass_covers_popped(popped, whole, layer, !(alpha > 0), NULL, alpha);
 }
 
 /* path API for UIBezierPath / CGContext subset */
@@ -2075,7 +3593,11 @@ ISIM_GUEST_ABI void isim_path_fill(const double *rgba) {
     if (solid_cover(rgba)) { isim_host_wide_gradient(NULL, NULL, 0); glass_ground_hide(0); }
     fill_exact(rgba, 1);
 }
-ISIM_GUEST_ABI void isim_path_stroke(double lw, const double *rgba) { cairo_set_line_width(cr, lw); cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]); cairo_stroke_preserve(cr); }
+ISIM_GUEST_ABI void isim_path_stroke(double lw, const double *rgba) {
+    cairo_set_line_width(cr, lw);
+    cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
+    if (!stroke_polyline()) cairo_stroke_preserve(cr);
+}
 
 /* ---------------- text ---------------- */
 static int pango_weight(double w) {
@@ -2086,6 +3608,10 @@ static int pango_weight(double w) {
  * A missing glyph falls back to the system fonts, like iOS's font cascade. */
 #define SYSTEM_SANS "Adwaita Sans,Inter,Noto Sans,sans-serif"
 #define SYSTEM_MONO "Adwaita Mono,Noto Sans Mono,monospace"
+/* A positive grade changes the outline, leaving the nominal face in charge of shaping,
+   spacing and fallback. Only this face's own glyphs participate, within show_line. */
+static _Thread_local struct ink_grade { PangoFont *nominal, *strong; } ink_grade;
+enum { IsimBoxGrade = 1 << 25 };   /* UIKit draw_box alignment tag */
 /* style: 1 monospaced, 2 italic, 4 tabular digits. These extra private
    style bits are shared with UIKit's text helpers. The bits above them
    hold a text style's extra leading, in 1/64 pt, with its sign. */
@@ -2094,30 +3620,44 @@ enum { Monospaced = 1, Italic = 2, TabularDigits = 4, BalanceLabel = 8, OpticalS
           these and BalanceLabel along with the alignment. */
        TruncateHead = 64, TruncateMiddle = 128, BreakCharacters = 192, Hyphenates = 256,
        ExactSize = 512 };            /* in the alignment of isim_text_measure_markup: do not round up to pixels */
+/* UIKit's private width is the horizontal scale in thousandths. No style bits are free (signed leading).
+   Plain measurement passes a control-prefixed family token, markup a suffix on the existing system family.
+   draw_box has no family parameter, so its alignment can carry the same number above all old flags. Only
+   accept a complete tagged value from UIKit. See UIGraphicsBase.m and UITextDrawing.m. */
+enum { IsimBoxStretch = 1 << 24, IsimStretchShift = 10, IsimStretchMask = 0x7ff };
+static int valid_stretch(guint64 value) { return value >= 667 && value <= 1250 ? (int)value : 0; }
+static int system_stretch(const char *family) {
+    const char prefix[] = "system-ui wdth=";
+    if (!family || !g_str_has_prefix(family, prefix)) return 0;
+    const char *digits = family + sizeof prefix - 1;
+    if (!g_ascii_isdigit(*digits)) return 0;
+    char *end;
+    guint64 value = g_ascii_strtoull(digits, &end, 10);
+    return !*end ? valid_stretch(value) : 0;
+}
+static int plain_stretch(const char *family) {
+    return family && *family == '\037' ? system_stretch(family + 1) : 0;
+}
+static int box_stretch(int align) {
+    unsigned flags = (unsigned)align;
+    if ((flags & 7u) > 2 || (flags & ~(7u | (IsimStretchMask << IsimStretchShift))) != IsimBoxStretch) return 0;
+    return valid_stretch((flags >> IsimStretchShift) & IsimStretchMask);
+}
 /* isim's monospaced font is drawn at this size, relative to iOS's */
 static const double MonoScale = .96;
-/* UIKit's alignments are visual (natural is resolved before it gets here); Pango swaps left and right in a paragraph
-   whose text runs right to left (Arabic, Hebrew), so they are swapped back */
-/* the paragraph's base direction from its first strong character, as pango_find_base_dir (deprecated) found it: letters
-   of right-to-left scripts make it RTL, other letters LTR */
+/* Match Pango auto-dir, including directional marks and embeddings. Arabic
+   numbers and vowel signs can precede a left-to-right paragraph.
+   Pango's deprecated helper still exposes its own resolver without a second
+   layout pass or an extra link-time dependency on FriBidi. */
 static PangoDirection text_base_dir(const char *s) {
-    for (const char *p = s; p && *p; p = g_utf8_next_char(p)) {
-        gunichar c = g_utf8_get_char(p);
-        switch (g_unichar_get_script(c)) {
-        case G_UNICODE_SCRIPT_ARABIC: case G_UNICODE_SCRIPT_HEBREW: case G_UNICODE_SCRIPT_SYRIAC: case G_UNICODE_SCRIPT_THAANA:
-        case G_UNICODE_SCRIPT_NKO: case G_UNICODE_SCRIPT_SAMARITAN: case G_UNICODE_SCRIPT_MANDAIC: case G_UNICODE_SCRIPT_ADLAM:
-        case G_UNICODE_SCRIPT_HANIFI_ROHINGYA: case G_UNICODE_SCRIPT_YEZIDI:
-            return PANGO_DIRECTION_RTL;
-        default:
-            if (g_unichar_isalpha(c)) return PANGO_DIRECTION_LTR;
-        }
-    }
-    return PANGO_DIRECTION_NEUTRAL;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    return s ? pango_find_base_dir(s, -1) : PANGO_DIRECTION_NEUTRAL;
+    G_GNUC_END_IGNORE_DEPRECATIONS
 }
 static void set_visual_alignment(PangoLayout *l, int align) {
     align &= 7;
     PangoAlignment a = align == 1 ? PANGO_ALIGN_CENTER : align == 2 ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT;
-    /* the paragraph's direction from its first strong character (what Pango's auto-dir uses), without a layout pass */
+    /* UIKit's left and right are visual. Undo Pango's swap in RTL paragraphs. */
     if (a != PANGO_ALIGN_CENTER && text_base_dir(pango_layout_get_text(l)) == PANGO_DIRECTION_RTL)
         a = a == PANGO_ALIGN_LEFT ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT;
     pango_layout_set_alignment(l, a);
@@ -2128,24 +3668,46 @@ static void add_text_attr(PangoAttrList *list, PangoAttribute *attr, int start, 
 }
 /* Extra spacing belongs to the scripts of the system face only. Keep a digit and its keycap, combining marks and joined
    emoji together. A later change of script must not reflow the Latin text before it. */
-enum { TrackLatin = 1, TrackDigit = 2, TrackRaised = 4 };
-static int always_system(gunichar c) { return c < 0x250 || (c >= 0x2010 && c < 0x2060); }     /* spaces and punctuation, also between letters of other faces */
+enum { TrackLatin = 1, TrackDigit = 2, TrackRaised = 4, UntrackedDigit = 8, UntrackedEmoji = 16 };
+static int arabic_digit(gunichar c) { return c >= 0x0660 && c <= 0x0669; }
+/* Spaces, punctuation and common currency signs keep their system
+   tracking, including when a neighbouring number uses native digits. */
+static int always_system(gunichar c, PangoScript script) {
+    return c < 0x250 || (c >= 0x2010 && c < 0x2060) ||
+           ((script == PANGO_SCRIPT_THAI || script == PANGO_SCRIPT_DEVANAGARI) && (c == 0x0e3f || c == 0x20b9));
+}
+/* Fullwidth forms and CJK punctuation have a cell of their own even in
+   isolation, when the script iterator reports Common. */
+static int ideographic_cell(gunichar c) {
+    return (c >= 0x3000 && c <= 0x303f) || (c >= 0xff01 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6);
+}
+enum other_face { SystemFace, OtherScript, Emoji, Ideographs, Kana, Syllables, Arabic, Hebrew, Devanagari,
+                  ArabicReh, ArabicDigit, ArabicNarrow, Thai, WideStop, OtherFaces };
+static enum other_face cluster_presentation(gunichar c, const char *p, const char *end);
 static int tracking_cluster(const char *p, const char *end, int tabular, PangoScript script) {
-    if (always_system(g_utf8_get_char(p))) script = PANGO_SCRIPT_COMMON;
+    gunichar c = g_utf8_get_char(p);
+    if (end != p + 1 && cluster_presentation(c, p, end) == Emoji) return UntrackedEmoji;
+    if (ideographic_cell(c)) return 0;
+    /* Arabic-Indic figures can select tnum without Latin tracking. */
+    if (tabular && arabic_digit(c)) return UntrackedDigit;
+    if (always_system(c, script)) script = PANGO_SCRIPT_COMMON;
     if (script != PANGO_SCRIPT_LATIN && script != PANGO_SCRIPT_GREEK && script != PANGO_SCRIPT_CYRILLIC && script != PANGO_SCRIPT_COMMON)
         return tabular && end == p + 1 && g_ascii_isdigit(*p) ? TrackDigit : 0;
     if (end == p + 1) return tabular && g_ascii_isdigit(*p) ? TrackDigit : TrackLatin;
-    gunichar c = g_utf8_get_char(p);
     if (g_unichar_type(c) == G_UNICODE_FORMAT || g_unichar_ismark(c)) return 0;
-    /* The basic text arrows sit at the middle of a capital, like the font's case variants.
-       Keep an explicit request for emoji presentation on the fallback face. */
+    /* Text arrows sit at the middle of a capital, like the font's case variants. */
     int raised = c >= 0x2190 && c <= 0x2199;
     if (g_utf8_next_char(p) < end) {
-        if (g_ascii_isdigit(*p)) return 0;
+        if (g_ascii_isdigit(*p)) {
+            /* An explicit text digit keeps both its normal tracking and
+               tabular feature. A combining keycap has its own cell. */
+            const char *q = g_utf8_next_char(p);
+            if (g_utf8_get_char(q) == 0xfe0e && g_utf8_next_char(q) == end) return tabular ? TrackDigit : TrackLatin;
+            return 0;
+        }
         for (p = g_utf8_next_char(p); p < end; p = g_utf8_next_char(p)) {
             gunichar mark = g_utf8_get_char(p);
             if (!g_unichar_ismark(mark)) return 0;
-            if (mark == 0xfe0f) raised = 0;
         }
     }
     return raised ? TrackLatin | TrackRaised : TrackLatin;
@@ -2154,9 +3716,36 @@ static int tracking_cluster(const char *p, const char *end, int tabular, PangoSc
    kerning with the next character, even when that character is a digit or capital. */
 static int raises_colon(char c) { return g_ascii_isdigit(c) || g_ascii_isupper(c); }
 #include "host_uifont.inc"             /* the system font's metrics on the bundled outlines */
+/* Adwaita Sans has no wdth axis. Apply it in the same matrix as the slant, before Pango loads the
+   face, so HarfBuzz, Cairo, caret positions and line breaking all use the same horizontal scale.
+   A matrix on the face itself would silently override the one in the request. */
+static void system_width_matrix(FcPattern *pattern, gpointer data) {
+    FcChar8 *axes, *family;
+    if (FcPatternGetString(pattern, FC_FONT_VARIATIONS, 0, &axes) != FcResultMatch) return;
+    const char *width = strstr((const char *)axes, "wdth=");
+    if (!width || FcPatternGetString(pattern, FC_FAMILY, 0, &family) != FcResultMatch) return;
+    const char *name = (const char *)family;
+    double scale = g_ascii_strtod(width + 5, NULL) / 100, slant = 0;
+    if (!(scale >= .667 && scale <= 1.25)) return;
+    if (g_str_has_prefix(name, "isim UI ") && g_ascii_isdigit(name[8])) {
+        char *end;
+        guint64 face = g_ascii_strtoull(name + 8, &end, 10);
+        if (*end || face >= UIFaces) return;
+        if (face >= UIUpright) slant = UISlant;
+    } else if (strcmp(name, "Adwaita Sans")) return;
+    FcMatrix matrix = { scale, slant * scale, 0, 1 };
+    FcPatternAddMatrix(pattern, FC_MATRIX, &matrix);
+}
 /* The letter spacing of system text, in points; for iOS's monospaced font, what makes up its advance. */
 static double system_spacing(double size, int style) {
-    if (style & Monospaced) return (.6182 - .6 * MonoScale * (have_mono_faces ? UIMonoWidth : 1)) * size;
+    if (style & Monospaced) {
+        /* A cell advances 1266/2048 em. Pango truncates the absolute size and the stretched em to
+           whole Pango units before shaping. Subtract the resulting advance of the bundled face
+           so repeated characters stay on the grid even when the scale rounds down. */
+        if (!have_mono_faces) return (.6182 - .6 * MonoScale) * size;
+        double em = floor(floor(size * MonoScale * PANGO_SCALE) * UIMonoWidth);
+        return size * (1266 / 2048.) - round(.6 * em) / PANGO_SCALE;
+    }
     return ui_spacing(size, style & RoundedDesign);
 }
 /* Pango keeps the features of a run in an array of 32 and does not check it for the last ones that it adds, so text with a
@@ -2181,39 +3770,89 @@ static void feature_runs_add(struct feature_runs *f, PangoAttrList *al, int from
 /* What other faces stand in for: how wide iOS's own one makes a sample, where the letters of `box` have their ink above the
    baseline and how thick its strokes are, across and up, in ems of the text; for letters in a square of their own also
    where that ink starts and ends on average. Without a box only the width counts. */
-enum other_face { SystemFace, OtherScript, Emoji, Ideographs, Kana, Syllables, Arabic, Hebrew, Devanagari, OtherFaces };
 static const struct { const char *sample, *box; double advance, bottom, top, across, up, left, right; } other_faces[OtherFaces] = {
     [Emoji] = { "\U0001f600", NULL, 1.174, 0, 0, 0, 0, 0, 0 },
-    [Ideographs] = { "\u6771\u4eac\u99c5\u90fd", "\u6771\u4eac\u99c5\u90fd", 4 * .9355, -.075, .783, .0703, .0646, .0372, .8972 },
-    [Kana] = { "\u304b\u3089\u307e\u3067", "\u304b\u3089\u307e\u3067", 4 * .9355, -.023, .752, .083, .077, .1119, .8554 },
-    [Syllables] = { "\ud55c\uac15\uc11c\uc6b8", "\ud55c\uac15\uc11c\uc6b8", 4 * .865, -.07, .804, .079, .064, .0369, .817 },
+    [Ideographs] = { "\u6771\u4eac\u99c5\u90fd", "\u6771\u4eac\u99c5\u90fd", 4 * .9355, -.068, .772, .0703, .0646, .039, .879 },
+    [WideStop] = { "\uff0c\uff0e", NULL, 2 * .965, 0, 0, 0, 0, 0, 0 },
+    [Kana] = { "\u304b\u3089\u307e\u3067", "\u304b\u3089\u307e\u3067", 4 * .9355, -.037, .767, .083, .077, .095, .845 },
+    [Syllables] = { "\ud55c\uac15\uc11c\uc6b8", "\ud55c\uac15\uc11c\uc6b8", 4 * .865, -.064, .799, .079, .064, .037, .827 },
     [Arabic] = { "\u0645\u062d\u0637\u0629\u0627\u0644\u0642\u0637\u0627\u0631\u0645\u062d\u0637\u0629\u0627\u0644\u0645\u064a\u0646\u0627\u0621", "\u0627", 9.557, .0425, .746, .0765, .0994, 0, 0 },
-    [Hebrew] = { "\u05d1\u05e8\u05d5\u05db\u05d9\u05dd\u05d4\u05d1\u05d0\u05d9\u05dd", "\u05dd", 5.4287, 0, .589, .0919, .0772, 0, 0 },
-    [Devanagari] = { "\u0928\u092e\u0938\u094d\u0924\u0947\u0926\u0941\u0928\u093f\u092f\u093e", "\u0928", 4.223, 0, .617, .08, .071, 0, 0 },
+    /* Arabic-Indic figures sit up like the letters, but share the
+       height of figures in the system face. The dot and stroke fit a
+       narrower cell when proportional advances are requested. */
+    [ArabicDigit] = { "\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669", "\u0662", 8 * .54, .04, .735, .08, 0, 0, 0 },
+    [ArabicNarrow] = { "\u0660\u0661", "\u0661", 2 * .28, .04, .735, .08, 0, 0, 0 },
+    [ArabicReh] = { "\u0631", "\u0631", 1 / 3., -.165, .36, .08, .096, 0, 0 },
+    /* Square final mem also supplies the average lateral bounds. */
+    [Hebrew] = { "\u05d1\u05e8\u05d5\u05db\u05d9\u05dd\u05d4\u05d1\u05d0\u05d9\u05dd", "\u05dd", 5.4287, 0, .589, .0919, .0772, .074, .568 },
+    /* Estimate the script's average advance on a range of consonants,
+       independently of the ligatures the host font happens to form. */
+    [Devanagari] = { "\u0915\u0916\u0917\u0918\u091a\u091c\u091f\u0921\u0924\u0926\u0928\u092a\u092c\u092e\u092f\u0930\u0932\u0935\u0938\u0939", "\u0928", 11.592, 0, .617, .077, .068, 0, 0 },
+    /* Thai consonants without ascenders or descenders measure the body,
+       leaving the vowel signs and tone marks room above and below. */
+    [Thai] = { "\u0e01\u0e02\u0e04\u0e07\u0e08\u0e14\u0e15\u0e16\u0e17\u0e19\u0e1a\u0e1c\u0e1e\u0e21\u0e22\u0e23\u0e25\u0e27\u0e2a\u0e2b\u0e2d", "\u0e01\u0e19\u0e21\u0e17", 12.45, -.005, .57, .09, .077, 0, 0 },
 };
-/* Emoji are relatively wider in small text: points measured on a phone, with two spaces behind them, at every other size from
-   13 to 27. */
+/* Emoji are relatively wider in body text. Interpolate cell advances in points.
+   The display size and the extra body size come from the change in
+   measured line width when adding a cell and a space, less the tracked space.
+   Beyond the measured range keep the endpoint proportions. */
 static double emoji_growth(double size) {
-    static const double wide[] = { 19.15, 21.3, 23.5, 24.6, 26.25, 27, 27.9, 30.7 };
-    double at = fmin(6.999, fmax(0, (size - 13) / 2));
-    int i = (int)at;
-    double points = wide[i] + (wide[i + 1] - wide[i]) * (at - i), from = fmin(27, fmax(13, size));
-    return points / from / 1.174;
+    static const struct { double size, advance; } cells[] = {
+        { 13, 19.15 }, { 15, 21.3 }, { 17, 23.5 }, { 18, 24 }, { 19, 24.6 },
+        { 21, 26.25 }, { 23, 27 }, { 25, 27.9 }, { 27, 30.7 }, { 31, 35 }
+    };
+    double at = CLAMP(size, cells[0].size, cells[G_N_ELEMENTS(cells) - 1].size);
+    unsigned i = 1;
+    while (i + 1 < G_N_ELEMENTS(cells) && at > cells[i].size) i++;
+    double part = (at - cells[i - 1].size) / (cells[i].size - cells[i - 1].size);
+    double points = cells[i - 1].advance + part * (cells[i].advance - cells[i - 1].advance);
+    return points / at / other_faces[Emoji].advance;
 }
-/* Arabic gets a little narrower from text to display sizes, as Latin does. */
-static double arabic_growth(double size) { return 1.012 - .0021 * fmin(10, fmax(0, size - 17)); }
-/* the characters that are shown as emoji without a variation selector */
-static int is_emoji(gunichar c) {
-    static const unsigned short some[] = { 0x231a, 0x231b, 0x23f0, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615, 0x267f, 0x2693, 0x26a1, 0x26aa, 0x26ab, 0x26bd, 0x26be,
-        0x26c4, 0x26c5, 0x26ce, 0x26d4, 0x26ea, 0x26f2, 0x26f3, 0x26f5, 0x26fa, 0x26fd, 0x2705, 0x270a, 0x270b, 0x2728, 0x274c, 0x274e, 0x2757, 0x27b0, 0x27bf,
-        0x2b1b, 0x2b1c, 0x2b50, 0x2b55 };
-    if (c >= 0x1f000) return c < 0x1fb00;
-    if ((c >= 0x23e9 && c <= 0x23ec) || (c >= 0x2648 && c <= 0x2653) || (c >= 0x2753 && c <= 0x2755) || (c >= 0x2795 && c <= 0x2797)) return 1;
-    for (unsigned i = 0; c >= some[0] && i < G_N_ELEMENTS(some); i++) if (some[i] == c) return 1;
+/* Arabic gets a little narrower from text to display sizes, as Latin does.
+   Condense the widest substitutes more than the isolated reh and narrow
+   faces. show_letters restores the vertical metrics after shaping. */
+static double arabic_growth(double size, int wide) {
+    double from_text = fmax(0, size - 17);
+    return 1.012 - (wide ? .055 * fmin(1, from_text / 18) : .0021 * fmin(10, from_text));
+}
+/* Unicode 17 Emoji_Presentation. East Asian Width also covers enclosed
+   ideographs, and older hosts may not know a character their fonts have. */
+struct emoji_range { gunichar from, to; };
+static int emoji_in(gunichar c, const struct emoji_range *ranges, unsigned count) {
+    if (c < ranges[0].from || c > ranges[count - 1].to) return 0;
+    unsigned i = 0;
+    while (i < count) {
+        unsigned mid = i + (count - i) / 2;
+        if (c < ranges[mid].from) count = mid;
+        else if (c > ranges[mid].to) i = mid + 1;
+        else return 1;
+    }
     return 0;
 }
+static int is_emoji(gunichar c) {
+    static const struct emoji_range ranges[] = {
+        { 0x231a, 0x231b }, { 0x23e9, 0x23ec }, { 0x23f0, 0x23f0 }, { 0x23f3, 0x23f3 }, { 0x25fd, 0x25fe },
+        { 0x2614, 0x2615 }, { 0x2648, 0x2653 }, { 0x267f, 0x267f }, { 0x2693, 0x2693 }, { 0x26a1, 0x26a1 },
+        { 0x26aa, 0x26ab }, { 0x26bd, 0x26be }, { 0x26c4, 0x26c5 }, { 0x26ce, 0x26ce }, { 0x26d4, 0x26d4 },
+        { 0x26ea, 0x26ea }, { 0x26f2, 0x26f3 }, { 0x26f5, 0x26f5 }, { 0x26fa, 0x26fa }, { 0x26fd, 0x26fd },
+        { 0x2705, 0x2705 }, { 0x270a, 0x270b }, { 0x2728, 0x2728 }, { 0x274c, 0x274c }, { 0x274e, 0x274e },
+        { 0x2753, 0x2755 }, { 0x2757, 0x2757 }, { 0x2795, 0x2797 }, { 0x27b0, 0x27b0 }, { 0x27bf, 0x27bf },
+        { 0x2b1b, 0x2b1c }, { 0x2b50, 0x2b50 }, { 0x2b55, 0x2b55 }, { 0x1f004, 0x1f004 }, { 0x1f0cf, 0x1f0cf },
+        { 0x1f18e, 0x1f18e }, { 0x1f191, 0x1f19a }, { 0x1f1e6, 0x1f1ff }, { 0x1f201, 0x1f201 }, { 0x1f21a, 0x1f21a },
+        { 0x1f22f, 0x1f22f }, { 0x1f232, 0x1f236 }, { 0x1f238, 0x1f23a }, { 0x1f250, 0x1f251 }, { 0x1f300, 0x1f320 },
+        { 0x1f32d, 0x1f335 }, { 0x1f337, 0x1f37c }, { 0x1f37e, 0x1f393 }, { 0x1f3a0, 0x1f3ca }, { 0x1f3cf, 0x1f3d3 },
+        { 0x1f3e0, 0x1f3f0 }, { 0x1f3f4, 0x1f3f4 }, { 0x1f3f8, 0x1f43e }, { 0x1f440, 0x1f440 }, { 0x1f442, 0x1f4fc },
+        { 0x1f4ff, 0x1f53d }, { 0x1f54b, 0x1f54e }, { 0x1f550, 0x1f567 }, { 0x1f57a, 0x1f57a }, { 0x1f595, 0x1f596 },
+        { 0x1f5a4, 0x1f5a4 }, { 0x1f5fb, 0x1f64f }, { 0x1f680, 0x1f6c5 }, { 0x1f6cc, 0x1f6cc }, { 0x1f6d0, 0x1f6d2 },
+        { 0x1f6d5, 0x1f6d8 }, { 0x1f6dc, 0x1f6df }, { 0x1f6eb, 0x1f6ec }, { 0x1f6f4, 0x1f6fc }, { 0x1f7e0, 0x1f7eb },
+        { 0x1f7f0, 0x1f7f0 }, { 0x1f90c, 0x1f93a }, { 0x1f93c, 0x1f945 }, { 0x1f947, 0x1f9ff }, { 0x1fa70, 0x1fa7c },
+        { 0x1fa80, 0x1fa8a }, { 0x1fa8e, 0x1fac6 }, { 0x1fac8, 0x1fac8 }, { 0x1facd, 0x1fadc }, { 0x1fadf, 0x1faea },
+        { 0x1faef, 0x1faf8 },
+    };
+    return emoji_in(c, ranges, G_N_ELEMENTS(ranges));
+}
 /* the old symbols that iOS shows as emoji as well, unless a selector for text follows (Unicode's own default is text) */
-static int is_symbol_emoji(const char *p, const char *end) {
+static int is_symbol_emoji(gunichar c) {
     static const unsigned short some[][2] = {
         { 0x2600, 0x2604 }, { 0x260e, 0x260e }, { 0x2611, 0x2611 }, { 0x2618, 0x2618 }, { 0x261d, 0x261d }, { 0x2620,
         0x2620 }, { 0x2622, 0x2623 }, { 0x2626, 0x2626 }, { 0x262a, 0x262a }, { 0x262e, 0x262f }, { 0x2638, 0x263a },
@@ -2224,16 +3863,76 @@ static int is_symbol_emoji(const char *p, const char *end) {
         { 0x26f7, 0x26f9 }, { 0x2702, 0x2702 }, { 0x2708, 0x2709 }, { 0x270c, 0x270d }, { 0x270f, 0x270f }, { 0x2712,
         0x2712 }, { 0x2714, 0x2714 }, { 0x2716, 0x2716 }, { 0x271d, 0x271d }, { 0x2721, 0x2721 }, { 0x2733, 0x2734 },
         { 0x2744, 0x2744 }, { 0x2747, 0x2747 }, { 0x2763, 0x2764 } };
-    gunichar c = g_utf8_get_char(p);
-    for (const char *q = p; q < end; q = g_utf8_next_char(q)) if (g_utf8_get_char(q) == 0xfe0e) return 0;
-    for (unsigned i = 0; c >= some[0][0] && i < G_N_ELEMENTS(some); i++) if (c >= some[i][0] && c <= some[i][1]) return 1;
+    if (c > some[G_N_ELEMENTS(some) - 1][1]) return 0;
+    for (unsigned i = 0; i < G_N_ELEMENTS(some) && c >= some[i][0]; i++) if (c <= some[i][1]) return 1;
     return 0;
+}
+/* Unicode 17 Emoji characters that need an explicit selector here.
+   The symbols from 2600 through 2764 already default to emoji above.
+   An unrelated base followed by FE0F must keep its usual face and width. */
+static int emoji_variant(gunichar c) {
+    static const struct emoji_range ranges[] = {
+        { 0x23, 0x23 }, { 0x2a, 0x2a }, { 0x30, 0x39 }, { 0xa9, 0xa9 }, { 0xae, 0xae },
+        { 0x203c, 0x203c }, { 0x2049, 0x2049 }, { 0x2122, 0x2122 }, { 0x2139, 0x2139 }, { 0x2194, 0x2199 },
+        { 0x21a9, 0x21aa }, { 0x2328, 0x2328 }, { 0x23cf, 0x23cf }, { 0x23ed, 0x23ef }, { 0x23f1, 0x23f2 },
+        { 0x23f8, 0x23fa }, { 0x24c2, 0x24c2 }, { 0x25aa, 0x25ab }, { 0x25b6, 0x25b6 }, { 0x25c0, 0x25c0 },
+        { 0x25fb, 0x25fc }, { 0x27a1, 0x27a1 }, { 0x2934, 0x2935 }, { 0x2b05, 0x2b07 }, { 0x3030, 0x3030 },
+        { 0x303d, 0x303d }, { 0x3297, 0x3297 }, { 0x3299, 0x3299 }, { 0x1f170, 0x1f171 }, { 0x1f17e, 0x1f17f },
+        { 0x1f202, 0x1f202 }, { 0x1f237, 0x1f237 }, { 0x1f321, 0x1f321 }, { 0x1f324, 0x1f32c }, { 0x1f336, 0x1f336 },
+        { 0x1f37d, 0x1f37d }, { 0x1f396, 0x1f397 }, { 0x1f399, 0x1f39b }, { 0x1f39e, 0x1f39f }, { 0x1f3cb, 0x1f3ce },
+        { 0x1f3d4, 0x1f3df }, { 0x1f3f3, 0x1f3f3 }, { 0x1f3f5, 0x1f3f5 }, { 0x1f3f7, 0x1f3f7 }, { 0x1f43f, 0x1f43f },
+        { 0x1f441, 0x1f441 }, { 0x1f4fd, 0x1f4fd }, { 0x1f549, 0x1f54a }, { 0x1f56f, 0x1f570 }, { 0x1f573, 0x1f579 },
+        { 0x1f587, 0x1f587 }, { 0x1f58a, 0x1f58d }, { 0x1f590, 0x1f590 }, { 0x1f5a5, 0x1f5a5 }, { 0x1f5a8, 0x1f5a8 },
+        { 0x1f5b1, 0x1f5b2 }, { 0x1f5bc, 0x1f5bc }, { 0x1f5c2, 0x1f5c4 }, { 0x1f5d1, 0x1f5d3 }, { 0x1f5dc, 0x1f5de },
+        { 0x1f5e1, 0x1f5e1 }, { 0x1f5e3, 0x1f5e3 }, { 0x1f5e8, 0x1f5e8 }, { 0x1f5ef, 0x1f5ef }, { 0x1f5f3, 0x1f5f3 },
+        { 0x1f5fa, 0x1f5fa }, { 0x1f6cb, 0x1f6cb }, { 0x1f6cd, 0x1f6cf }, { 0x1f6e0, 0x1f6e5 }, { 0x1f6e9, 0x1f6e9 },
+        { 0x1f6f0, 0x1f6f0 }, { 0x1f6f3, 0x1f6f3 },
+    };
+    return emoji_in(c, ranges, G_N_ELEMENTS(ranges));
+}
+/* Pango can leave half the tracking on the base of a trailing selector.
+   The empty glyph records that half as an opposite offset. Include it in
+   the edge spacing and in the advance used to reconcile exact pens. */
+static int selector_bearing(const PangoLayoutLine *line) {
+    if (line->length < 3 || !line->runs) return 0;
+    const char *text = pango_layout_get_text(line->layout);
+    const char *end = text + line->start_index + line->length;
+    if ((unsigned char)end[-1] < 128) return 0;
+    const char *p = g_utf8_prev_char(end);
+    gunichar c = g_utf8_get_char(p);
+    if (c != 0xfe0e && c != 0xfe0f) return 0;
+    const PangoGlyphItem *run = g_slist_last(line->runs)->data;
+    int i = run->glyphs->num_glyphs - 1;
+    if (i < 0 || (run->item->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS) ||
+        run->item->offset + run->glyphs->log_clusters[i] != p - text) return 0;
+    const PangoGlyphInfo *g = run->glyphs->glyphs + i;
+    return g->glyph == PANGO_GLYPH_EMPTY && !g->geometry.width ? g->geometry.x_offset : 0;
+}
+/* A presentation selector overrides the base character's default. A symbol
+   drawn as text may need another font, but keeps the system line height. */
+static enum other_face cluster_presentation(gunichar c, const char *p, const char *end) {
+    const char *q = g_utf8_next_char(p);
+    if (q < end) {
+        gunichar next = g_utf8_get_char(q);
+        if (next == 0xfe0e) return is_emoji(c) || is_symbol_emoji(c) ? OtherScript : SystemFace;
+        if (next == 0xfe0f && emoji_variant(c)) return Emoji;
+        /* Keycaps, joined pictographs and skin-tone sequences also have
+           spellings without the optional emoji selector. */
+        if (next == 0x20e3 && (c == '#' || c == '*' || (c >= '0' && c <= '9'))) return Emoji;
+        if (c >= 0x1f000 && (next == 0x200d || (next >= 0x1f3fb && next <= 0x1f3ff)) && emoji_variant(c)) return Emoji;
+    }
+    return is_emoji(c) || is_symbol_emoji(c) ? Emoji : SystemFace;
 }
 static enum other_face other_face(PangoScript script, const char *p, const char *end) {
     gunichar c = g_utf8_get_char(p);
-    if (is_emoji(c) || is_symbol_emoji(p, end)) return Emoji;
-    for (const char *q = p; q < end; q = g_utf8_next_char(q)) if (g_utf8_get_char(q) == 0xfe0f) return Emoji;
-    if (always_system(c)) return SystemFace;
+    enum other_face show = cluster_presentation(c, p, end);
+    if (show != SystemFace) return show;
+    /* Full-width stops and commas sit at the leading side of the
+       cell. The Japanese cascade keeps them there, while some broad
+       CJK faces place Western punctuation at the centre instead. */
+    if (c == 0xff0c || c == 0xff0e) return WideStop;
+    if (ideographic_cell(c)) return Ideographs;
+    if (always_system(c, script)) return SystemFace;
     switch (script) {
     case PANGO_SCRIPT_LATIN: case PANGO_SCRIPT_GREEK: case PANGO_SCRIPT_CYRILLIC: case PANGO_SCRIPT_COMMON: case PANGO_SCRIPT_INHERITED: return SystemFace;
     case PANGO_SCRIPT_HAN: case PANGO_SCRIPT_BOPOMOFO: return Ideographs;
@@ -2242,14 +3941,68 @@ static enum other_face other_face(PangoScript script, const char *p, const char 
     case PANGO_SCRIPT_ARABIC: return Arabic;
     case PANGO_SCRIPT_HEBREW: return Hebrew;
     case PANGO_SCRIPT_DEVANAGARI: return Devanagari;
+    case PANGO_SCRIPT_THAI: return g_unichar_get_script(c) == G_UNICODE_SCRIPT_THAI ? Thai : OtherScript;
     default: return OtherScript;
     }
 }
 /* How the host's face is drawn to look like iOS's: that much larger, its letters then stretched by wide and tall, moved and
-   their strokes made thicker, in ems of the text. The advances only have the scale. */
-struct other_fit { double scale, wide, tall, side, rise, across, up; };
-static struct other_fit other_fits[OtherFaces][10];                   /* by face and weight */
-static int by_value(const void *a, const void *b) { return *(const float *)a > *(const float *)b ? 1 : -1; }
+   their strokes made thicker, in ems of the text. The advances only have the scale.
+   use_regular selects regular outlines for both measurement and shaping.
+   serif_weight selects the centered Times fit at this weight.
+   above and below stretch only ink outside the body. For a script
+   with a high ascender, middle fits the shorter letters between
+   the baseline and the ascender while preserving both endpoints. */
+struct other_fit {
+    double scale, wide, tall, side, rise, across, up;
+    int use_regular, serif_weight;
+    double body, above, below, base, middle;
+};
+/* Each upright Times substitute has its own row of outline fits.
+   The narrow stems and open bowls in regular text need less expansion
+   than shoulders. The bold face (also used for semibold) has narrower
+   round counters, and both weights need the full spread of a double V. */
+enum { SerifBody, SerifStem, SerifCompressed, SerifBowl, SerifRound, SerifWide, SerifNarrow, SerifCurve, SerifWideCap, SerifCap,
+       SerifShapes = 10, SerifFits = OtherFaces * 10 };
+static struct other_fit other_fits[OtherFaces + 3][10] = {
+    [OtherFaces] = {
+        [SerifBody]       = { 1.085, 1.13, .98,    0, 0, -.004, -.002, 0, .serif_weight = 400 },
+        [SerifStem]       = { 1.085, 1,    .98,    0, 0,  .007,  .003, 0, .serif_weight = 400 },
+        [SerifCompressed] = { 1.085,  .90, .98,    0, 0,  .012,  .001, 0, .serif_weight = 400 },
+        [SerifBowl]       = { 1.085, 1.09, .98, .003, 0,     0, -.002, 0, .serif_weight = 400 },
+        [SerifRound]      = { 1.085, 1.06, .98, .002, 0,  .001, -.002, 0, .serif_weight = 400 },
+        [SerifWide]       = { 1.085, .965, .98,    0, 0,  .010,  .003, 0, .serif_weight = 400 },
+        [SerifWideCap]    = { 1.085,  .95, .98,    0, 0,  .012,  .003, 0, .serif_weight = 400 },
+        [SerifCap]        = { 1.085,  .90, .98, .008, 0,  .012,  .001, 0, .serif_weight = 400 },
+        [SerifNarrow]     = { 1.085,  .91, .98, .006, 0,  .015,  .003, 0, .serif_weight = 400 },
+        [SerifCurve]      = { 1.085, 1.10, .98, .002, 0,  .004,  .001, 0, .serif_weight = 400 },
+    },
+    [OtherFaces + 1] = {
+        [SerifBody]       = { 1.085, 1.15, .98,    0, 0, -.012, -.005, 0, .serif_weight = 700 },
+        [SerifStem]       = { 1.085, 1.02, .98, .010, 0,  .005,  .003, 0, .serif_weight = 700 },
+        [SerifNarrow]     = { 1.085, 1.02, .98,    0, 0,  .005,  .003, 0, .serif_weight = 700 },
+        [SerifCap]        = { 1.085,  .92, .98, .012, 0,  .009,  .006, 0, .serif_weight = 700 },
+        [SerifCompressed] = { 1.085,  .92, .98,    0, 0,  .009,  .006, 0, .serif_weight = 700 },
+        [SerifBowl]       = { 1.085, 1.06, .98,    0, 0,  .002, -.005, 0, .serif_weight = 700 },
+        [SerifRound]      = { 1.085, 1.23, .98,    0, 0, -.025, -.006, 0, .serif_weight = 700 },
+        [SerifWide]       = { 1.085, 1.06, .98,    0, 0,  .006,  .003, 0, .serif_weight = 700 },
+        [SerifWideCap]    = { 1.085,  .98, .98,    0, 0,  .010,  .004, 0, .serif_weight = 700 },
+    },
+    [OtherFaces + 2] = {
+        [SerifBody]       = { 1.085, 1.13, .98,    0, 0, -.022, -.013, 0, .serif_weight = 600 },
+        [SerifStem]       = { 1.085, 1,    .98, .010, 0, -.009, -.006, 0, .serif_weight = 600 },
+        [SerifNarrow]     = { 1.085, 1,    .98,    0, 0, -.009, -.006, 0, .serif_weight = 600 },
+        [SerifCap]        = { 1.085,  .92, .98, .012, 0,     0,     0, 0, .serif_weight = 600 },
+        [SerifCompressed] = { 1.085,  .92, .98,    0, 0,     0,     0, 0, .serif_weight = 600 },
+        [SerifBowl]       = { 1.085, 1.06, .98,    0, 0, -.011, -.013, 0, .serif_weight = 600 },
+        [SerifRound]      = { 1.085, 1.16, .98,    0, 0, -.026, -.013, 0, .serif_weight = 600 },
+        [SerifWide]       = { 1.085, 1.04, .98,    0, 0, -.005, -.005, 0, .serif_weight = 600 },
+        [SerifWideCap]    = { 1.085,  .98, .98,    0, 0, -.006, -.005, 0, .serif_weight = 600 },
+    }
+};
+static int by_value(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
 /* A glyph's outline as FreeType has it, whose emboldening can differ across and up; in 1/1024 pt, y up. */
 struct outline { int points, contours, room; FT_Vector *at; unsigned char *tag; unsigned short *end; };
 static void outline_add(struct outline *o, unsigned char tag, float x, float y) {
@@ -2319,20 +4072,31 @@ static void edge_cover(float *row, double xa, double xb, double high) {
     double from = fmin(xa, xb), to = fmax(xa, xb);
     int i = (int)floor(from), last = (int)floor(to);
     if (last <= i) { double left = high * (1 - ((from + to) / 2 - i)); row[i] += (float)left; row[i + 1] += (float)(high - left); return; }
-    double each = high / (to - from), before = 0;                /* the share of the pixels up to one, less that of those before it */
-    for (int k = i; k <= last + 1; k++) {
-        double a = fmax(from, k), b = fmin(to, k + 1), covered = b > a ? each * (b - a) * (k + 1 - (a + b) / 2) : 0;
-        if (k > i) covered += each * (fmin(to, k) - from);
-        row[k] += (float)(covered - before);
-        before = covered;
+    /* Two partial columns flank a linear ramp. Its first differences are
+       constant except at the ends, where the uncovered pieces are triangles. */
+    double each = high / (to - from), a = i + 1 - from, b = to - last;
+    double left = each * a * a / 2, right = each * b * b / 2;
+    row[i] += (float)left; row[last + 1] += (float)right;
+    if (last == i + 1) row[last] += (float)(high - left - right);
+    else {
+        row[i + 1] += (float)(each * (a + .5) - left);
+        for (int k = i + 2; k < last; k++) row[k] += (float)each;
+        row[last] += (float)(each * (b + .5) - right);
     }
 }
 static double edge_at(const struct edge *e, double y) { return e->x0 + (e->x1 - e->x0) * (y - e->y0) / (e->y1 - e->y0); }
 struct mask { int x, y, w, h; unsigned char px[]; };             /* x, y: its corner from the pen */
+struct row_edge { double x; const struct edge *e; };
+static int by_edge_x(const void *a, const void *b) {
+    double x = ((const struct row_edge *)a)->x, y = ((const struct row_edge *)b)->x;
+    return (x > y) - (x < y);
+}
 static struct mask *edges_mask(const struct edges *e) {
+    enum { SmallRow = 64, MaxPairs = 200 * 199 / 2 };        /* pair budget of a 200-edge row */
     double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
     for (guint i = 0; i < e->all->len; i++) {
         const struct edge *g = &g_array_index(e->all, struct edge, i);
+        if (!(g->y0 < g->y1) || !isfinite(g->x0) || !isfinite(g->x1)) return g_malloc0(sizeof(struct mask));
         x0 = fmin(x0, fmin(g->x0, g->x1)); x1 = fmax(x1, fmax(g->x0, g->x1)); y0 = fmin(y0, g->y0); y1 = fmax(y1, g->y1);
     }
     if (!e->all->len || !(x1 - x0 < 8192) || !(y1 - y0 < 8192)) return g_malloc0(sizeof(struct mask));
@@ -2340,53 +4104,453 @@ static struct mask *edges_mask(const struct edges *e) {
     struct mask *m = g_malloc0(sizeof *m + (size_t)MAX(1, w) * (size_t)h);
     *m = (struct mask){ .x = left, .y = top, .w = MAX(1, w), .h = h };
     float *row = g_new(float, m->w + 3);
-    const struct edge **in = g_new(const struct edge *, e->all->len);
+    /* Bucket edges by their first row. The live edges sit immediately before
+       the next bucket, so a tall glyph needn't rescan every edge on every row. */
+    struct row_edge *queue = g_new(struct row_edge, e->all->len);
+    guint *start = g_new0(guint, h + 1), first = 0;
+    for (guint i = 0; i < e->all->len; i++) {
+        const struct edge *g = &g_array_index(e->all, struct edge, i);
+        start[(int)floor(g->y0) - top]++;
+    }
+    for (int y = 1; y <= h; y++) start[y] += start[y - 1];
+    for (guint i = e->all->len; i; i--) {
+        const struct edge *g = &g_array_index(e->all, struct edge, i - 1);
+        queue[--start[(int)floor(g->y0) - top]].e = g;
+    }
     GArray *stops = g_array_new(FALSE, FALSE, sizeof(float));
     for (int y = 0; y < h; y++) {
-        int n = 0;
         double from = top + y, to = from + 1;
         memset(row, 0, (size_t)(m->w + 3) * sizeof *row);
-        g_array_set_size(stops, 0);
+        if (stops->len) g_array_set_size(stops, 0);
 #define EDGE_STOP(v) do { float stop = (float)((v) - from); if (stop > 0 && stop < 1) g_array_append_val(stops, stop); } while (0)
-        for (guint i = 0; i < e->all->len; i++) {
-            const struct edge *g = &g_array_index(e->all, struct edge, i);
-            if (g->y0 >= to || g->y1 <= from) continue;
+        for (guint i = first; i < start[y + 1]; i++) {
+            const struct edge *g = queue[i].e;
+            if (g->y1 <= from) { queue[i].e = queue[first++].e; continue; }
             EDGE_STOP(g->y0); EDGE_STOP(g->y1);
-            in[n++] = g;
         }
-        for (int i = 0; i < n && n < 200; i++) for (int j = 0; j < i; j++) {                   /* where two cross */
-            double a = fmax(from, fmax(in[i]->y0, in[j]->y0)), b = fmin(to, fmin(in[i]->y1, in[j]->y1));
-            if (b <= a) continue;
-            double before = edge_at(in[i], a) - edge_at(in[j], a), after = edge_at(in[i], b) - edge_at(in[j], b);
-            if (before * after < 0) EDGE_STOP(a + (b - a) * before / (before - after));
+        struct row_edge *in = queue + first;
+        int n = (int)(start[y + 1] - first);
+        if (!n) continue;
+        /* Only overlapping x ranges can cross. Sort busy rows by their left
+           ends so disjoint strokes cost nothing against later ones. Bound the
+           work for pathological outlines with many coincident strokes. */
+        if (n > SmallRow) {
+            for (int i = 0; i < n; i++) in[i].x = fmin(in[i].e->x0, in[i].e->x1);
+            qsort(in, (size_t)n, sizeof *in, by_edge_x);
         }
-        float end = 1; g_array_append_val(stops, end);
-        qsort(stops->data, stops->len, sizeof(float), by_value);
-        double a = from;
-        for (guint k = 0; k < stops->len; k++) {
-            double b = from + g_array_index(stops, float, k), middle = (a + b) / 2;
-            if (b - a < 1e-6) continue;
-            struct { double x; const struct edge *e; } here[64]; int count = 0;
-            for (int i = 0; i < n; i++) if (in[i]->y0 < middle && in[i]->y1 > middle && count < 64) {
-                double x = edge_at(in[i], middle); int at = count++;
-                for (; at && here[at - 1].x > x; at--) here[at] = here[at - 1];
-                here[at].x = x; here[at].e = in[i];
+        int pairs = 0;
+        for (int i = 0; i < n && pairs < MaxPairs; i++) {
+            const struct edge *p = in[i].e;
+            double lo = fmin(p->x0, p->x1), hi = fmax(p->x0, p->x1);
+            for (int j = i + 1; j < n && pairs < MaxPairs; j++) {
+                const struct edge *q = in[j].e;
+                if (fmin(q->x0, q->x1) >= hi) {
+                    if (n > SmallRow) break;
+                    continue;
+                }
+                if (fmax(q->x0, q->x1) <= lo) continue;
+                pairs++;
+                double a = fmax(from, fmax(p->y0, q->y0)), b = fmin(to, fmin(p->y1, q->y1));
+                if (b <= a) continue;
+                double before = edge_at(p, a) - edge_at(q, a), after = edge_at(p, b) - edge_at(q, b);
+                if (before * after < 0) EDGE_STOP(a + (b - a) * before / (before - after));
             }
+        }
+        if (stops->len > 1) qsort(stops->data, stops->len, sizeof(float), by_value);
+        double a = from;
+        for (guint k = 0; k <= stops->len; k++) {
+            double b = k < stops->len ? from + g_array_index(stops, float, k) : to, middle = (a + b) / 2;
+            if (b - a < 1e-6) continue;
+            /* Move this strip's edges to the front. A later strip in the row
+               can still need the others. Use insertion sort for short lists. */
+            int count = 0;
+            for (int i = 0; i < n; i++) {
+                const struct edge *g = in[i].e;
+                if (g->y0 >= middle || g->y1 <= middle) continue;
+                double x = edge_at(g, middle);
+                in[i].e = in[count].e;
+                int at = count++;
+                if (n <= SmallRow) for (; at && in[at - 1].x > x; at--) in[at] = in[at - 1];
+                in[at] = (struct row_edge){ x, g };
+            }
+            if (n > SmallRow) qsort(in, (size_t)count, sizeof *in, by_edge_x);
             for (int i = 0, inside = 0; i < count; i++) {
-                int was = inside; inside += here[i].e->way;
+                int was = inside; inside += in[i].e->way;
                 if (!was == !inside) continue;
-                edge_cover(row, fmin(fmax(edge_at(here[i].e, a) - left, 0), m->w), fmin(fmax(edge_at(here[i].e, b) - left, 0), m->w), was ? a - b : b - a);
+                edge_cover(row, fmin(fmax(edge_at(in[i].e, a) - left, 0), m->w), fmin(fmax(edge_at(in[i].e, b) - left, 0), m->w), was ? a - b : b - a);
             }
             a = b;
         }
 #undef EDGE_STOP
         double sum = 0;
-        for (int x = 0; x < m->w; x++) { sum += row[x]; m->px[y * m->w + x] = (unsigned char)lround(255 * fmin(1, fmax(0, sum))); }
+        for (int x = 0; x < m->w; x++) { sum += row[x]; m->px[y * m->w + x] = (unsigned char)(255 * fmin(1, fmax(0, sum)) + .5); }
     }
-    g_array_free(stops, TRUE); g_free(in); g_free(row);
+    g_array_free(stops, TRUE); g_free(start); g_free(queue); g_free(row);
     return m;
 }
 static double font_points(PangoFont *font) { int wide, high; hb_font_get_scale(pango_font_get_hb_font(font), &wide, &high); return high / (double)PANGO_SCALE; }
+/* The bundled face is resized one letter at a time. Restore common heights to the flat ends of stems, keeping
+   the overshoot of round letters. Like ui_advances, the heights are in 1/2048 em, interpolated from iPhone text
+   and display measurements. Lowercase ascenders meet the caps at display sizes. No rounding to pixels. */
+static void align_stems(struct outline *o, int lower, double unit, double size, const double part[6]) {
+    double display = ui_display(size);
+    double black = part[2] + part[3], xheight = round(1078 - 38 * display + (48 + 16 * display) * black);
+    double ascender = round(1443 + (63 + 32 * black) * (1 - display));
+    int start = 0;
+    for (int n = 0; n < o->contours; n++) {
+        int last = o->end[n];
+        for (int i = start; i <= last; i++) {
+            int j = i == last ? start : i + 1, a = i == start ? last : i - 1, b = j == last ? start : j + 1;
+            FT_Vector *p = o->at + i, *q = o->at + j;
+            if (p->y != q->y || p->x == q->x || o->tag[i] != FT_CURVE_TAG_ON || o->tag[j] != FT_CURVE_TAG_ON ||
+                o->tag[a] != FT_CURVE_TAG_ON || o->tag[b] != FT_CURVE_TAG_ON) continue;
+            double y = p->y / unit, to;
+            /* The bundled design's flat descenders end at about -400. Only long lowercase strokes
+               reach up from the body of the letter to the ascender line, unlike a detached accent. */
+            if (fabs(y) < 32) to = 0;
+            else if (fabs(y - 1443) < 64) {
+                if (lower && fmin(o->at[a].y, o->at[b].y) > xheight * unit) continue;
+                to = lower ? ascender : 1443;
+            } else if (lower && fabs(y - xheight) < 32) to = xheight;
+            else if (lower && fabs(y + 400) < 32) to = round(-360 + 10 * display);
+            else continue;
+            /* Both sides must lead into the stem. Extend them along their own slopes, including the italic slant,
+               so a diagonal doesn't change thickness along its length. Leave short or nearly horizontal sides alone. */
+            FT_Pos height = lround(to * unit);
+            double dy = height - p->y, direction = to > 0 ? 1 : -1;
+            double py = p->y - o->at[a].y, qy = q->y - o->at[b].y;
+            if (!dy || direction * py <= 2 * fabs(dy) || direction * qy <= 2 * fabs(dy)) continue;
+            double ps = (p->x - o->at[a].x) / py, qs = (q->x - o->at[b].x) / qy;
+            if (fabs(ps) > 2 || fabs(qs) > 2) continue;
+            FT_Pos px = p->x + lround(ps * dy), qx = q->x + lround(qs * dy);
+            if (p->x < q->x ? px >= qx : px <= qx) continue;
+            p->x = px; q->x = qx;
+            p->y = q->y = height;
+        }
+        start = last + 1;
+    }
+}
+/* Resizing the bundled letters individually can leave some capital stems too
+   thick. Measured system stems imply 40, 180 and 424 units in the lightest,
+   regular and black designs, the same at text and display sizes. Trim excess
+   evenly from both sides. Keep narrower strokes and the counters around them. */
+static void trim_cap_stems(struct outline *o, double unit, const double part[6]) {
+    double stem = (180 * (part[0] + part[1]) + 424 * (part[2] + part[3]) + 40 * (part[4] + part[5])) * unit;
+    for (int n = 0, first = 0; n < o->contours; first = o->end[n++] + 1) {
+        int last = o->end[n];
+        /* The flat top or foot of a stem joins two long vertical edges. Keep
+           the font's small variations (1%) and exclude broader shapes. */
+        struct side { FT_Pos x, by; } sides[16];
+        int count = 0;
+        for (int i = first; i <= last; i++) {
+            int j = i == last ? first : i + 1, a = i == first ? last : i - 1, b = j == last ? first : j + 1;
+            FT_Vector p = o->at[i], q = o->at[j];
+            if (p.y != q.y || p.x != o->at[a].x || q.x != o->at[b].x ||
+                o->tag[i] != FT_CURVE_TAG_ON || o->tag[j] != FT_CURVE_TAG_ON ||
+                o->tag[a] != FT_CURVE_TAG_ON || o->tag[b] != FT_CURVE_TAG_ON) continue;
+            double direction = p.x < q.x ? 1 : -1;
+            if (direction * ((double)p.y - o->at[a].y) < 384 * unit || direction * ((double)q.y - o->at[b].y) < 384 * unit) continue;
+            double extra = fabs((double)p.x - q.x) - stem;
+            if (extra < stem / 100 || extra > stem / 20) continue;
+            int seen = 0;
+            for (int k = 0; k < count; k++) if (sides[k].x == p.x || sides[k].x == q.x) seen = 1;
+            if (seen || count == G_N_ELEMENTS(sides)) continue;
+            FT_Pos by = lround(direction * extra / 2);
+            sides[count++] = (struct side){ p.x, by };
+            sides[count++] = (struct side){ q.x, -by };
+        }
+        /* A crossbar can interrupt a side. Keep all its segments collinear,
+           including tangent controls where a side turns into a curve. */
+        for (int i = first; i <= last; i++) for (int k = 0; k < count; k++) if (sides[k].x == o->at[i].x) {
+            o->at[i].x += sides[k].by;
+            break;
+        }
+    }
+}
+/* Moves the sides of a letter's straight strokes to where the system font has them (see ui_stems). A side is a long
+   straight edge; its direction tells which way the ink lies, as the contours of TrueType outlines run clockwise. Every
+   point on that line moves with it, including tangent controls. A slanted neighbour keeps its slope, so the diagonal
+   does not change thickness. Strokes that are not close to the expected place stay as they are. */
+static double fitted_side(const struct outline *o, int level, int ahead, double to, double reach, double least) {
+    double best = HUGE_VAL;
+    for (int n = 0, first = 0; n < o->contours; first = o->end[n++] + 1) for (int i = first; i <= o->end[n]; i++) {
+        int j = i == o->end[n] ? first : i + 1;
+        if (o->tag[i] != FT_CURVE_TAG_ON || o->tag[j] != FT_CURVE_TAG_ON) continue;
+        FT_Pos at = level ? o->at[i].y : o->at[i].x, other = level ? o->at[j].y : o->at[j].x;
+        double run = level ? (double)o->at[j].x - o->at[i].x : (double)o->at[j].y - o->at[i].y;
+        if (at == other && fabs(run) >= least && (run > 0) == ahead && fabs(at - to) < fabs(best - to)) best = (double)at;
+    }
+    return fabs(best - to) <= reach ? best : HUGE_VAL;
+}
+static void move_side(struct outline *o, int level, FT_Pos from, FT_Pos to) {
+    if (from == to) return;
+#define ALONG(p) (level ? (p).y : (p).x)
+#define ACROSS(p) (level ? (p).x : (p).y)
+    for (int n = 0, first = 0; n < o->contours; first = o->end[n++] + 1) {
+        int last = o->end[n];
+        FT_Vector was = o->at[last], start = o->at[first];
+        unsigned char before = o->tag[last];
+        for (int i = first; i <= last; i++) {
+            FT_Vector p = o->at[i], next = i == last ? start : o->at[i + 1], a = was;
+            was = p;
+            unsigned char tag = before, after = o->tag[i == last ? first : i + 1];
+            before = o->tag[i];
+            if (ALONG(p) != from) continue;
+            double slide = 0;
+            for (int side = 0; side < 2 && o->tag[i] == FT_CURVE_TAG_ON; side++) {
+                FT_Vector q = side ? next : a;
+                double away = (double)ALONG(p) - ALONG(q), across = (double)ACROSS(p) - ACROSS(q);
+                if ((side ? after : tag) == FT_CURVE_TAG_ON && away && fabs(across) < 2 * fabs(away) && fabs(away) > 2 * labs(to - from))
+                    slide = across / away * (double)(to - from);
+            }
+            if (level) { o->at[i].y = to; o->at[i].x += lround(slide); }
+            else { o->at[i].x = to; o->at[i].y += lround(slide); }
+        }
+    }
+#undef ALONG
+#undef ACROSS
+}
+enum { StrokeReach = 24 };              /* in the units of the tables */
+static int fit_strokes(struct outline *o, const struct ui_stroke *strokes, int count, int level, gunichar c, double unit, const double part[6]) {
+    int fitted = 0;
+    if (part[4] + part[5] > 0) return 0;                           /* nothing lighter than regular was measured */
+    for (int i = 0; i < count; i++) {
+        if (c > 0x7f || !strchr(strokes[i].letters, (int)c)) continue;
+        double middle = 0, thick = 0;
+        for (int p = 0; p < 4; p++) { middle += part[p] * strokes[i].middle[p]; thick += part[p] * strokes[i].thick[p]; }
+        double low = (middle - thick / 2) * unit, high = (middle + thick / 2) * unit, least = (level ? 100 : 250) * unit;
+        double a = fitted_side(o, level, !level, low, StrokeReach * unit, least), b = fitted_side(o, level, level, high, StrokeReach * unit, least);
+        if (!isfinite(a) || !isfinite(b) || a >= b) continue;
+        move_side(o, level, (FT_Pos)a, lround(low)); move_side(o, level, (FT_Pos)b, lround(high));
+        fitted = 1;
+    }
+    return fitted;
+}
+static void fit_ends(struct outline *o, gunichar c, double unit, const double part[6]) {
+    if (part[4] + part[5] > 0) return;
+    for (unsigned i = 0; i < G_N_ELEMENTS(ui_ends); i++) if ((gunichar)ui_ends[i].letter == c) {
+        double at = 0;
+        for (int p = 0; p < 4; p++) at += part[p] * ui_ends[i].at[p] * unit;
+        double from = fitted_side(o, ui_ends[i].level, ui_ends[i].ahead, at, StrokeReach * unit, 100 * unit);
+        if (isfinite(from)) move_side(o, ui_ends[i].level, (FT_Pos)from, lround(at));
+    }
+}
+/* Resizes a round dot about its centre. It has a contour of its own; a square or distant one is another design. */
+static void fit_dot(struct outline *o, gunichar c, double unit, const double part[6]) {
+    if (part[4] + part[5] > 0) return;
+    for (unsigned i = 0; i < G_N_ELEMENTS(ui_dots); i++) if ((gunichar)ui_dots[i].letter == c) {
+        double wide = 0, x = 0, y = 0;
+        for (int p = 0; p < 4; p++) {
+            wide += part[p] * ui_dots[i].wide[p] * unit; x += part[p] * ui_dots[i].x[p] * unit; y += part[p] * ui_dots[i].y[p] * unit;
+        }
+        for (int n = 0, first = 0; n < o->contours; first = o->end[n++] + 1) {
+            FT_Vector low = o->at[first], high = low;
+            int straight = 0, last = o->end[n];
+            for (int k = first; k <= last; k++) {
+                low.x = MIN(low.x, o->at[k].x); high.x = MAX(high.x, o->at[k].x);
+                low.y = MIN(low.y, o->at[k].y); high.y = MAX(high.y, o->at[k].y);
+                straight |= o->tag[k] == FT_CURVE_TAG_ON && o->tag[k == last ? first : k + 1] == FT_CURVE_TAG_ON;
+            }
+            double w = (double)high.x - low.x, h = (double)high.y - low.y, cx = (low.x + (double)high.x) / 2, cy = (low.y + (double)high.y) / 2;
+            if (straight || !(w > 0 && h > 0) || fabs(w - h) > .05 * h || fabs(w - wide) > .15 * wide || hypot(cx - x, cy - y) > 2 * StrokeReach * unit) continue;
+            for (int k = first; k <= last; k++) o->at[k] = (FT_Vector){ lround(x + (o->at[k].x - cx) * wide / w), lround(y + (o->at[k].y - cy) * wide / h) };
+        }
+    }
+}
+static void outline_free(struct outline *o) { g_free(o->at); g_free(o->tag); g_free(o->end); }
+/* Outlines of variable fonts can overlap. Keep corners covered by another contour, including
+   those on a shared edge, or a notch opens where the strokes meet. Test the control polygon. */
+static int covered_corner(const struct outline *o, int first, FT_Vector p) {
+    for (int c = 0, start = 0; c < o->contours; start = o->end[c++] + 1) {
+        if (start == first) continue;
+        int last = o->end[c], inside = 0;
+        for (int i = start, j = last; i <= last; j = i++) {
+            double x = o->at[j].x - p.x, y = o->at[j].y - p.y, u = o->at[i].x - p.x, v = o->at[i].y - p.y;
+            double cross = x * v - y * u;
+            if (!cross && x * u + y * v <= 0) return 1;
+            if ((y > 0) != (v > 0) && (cross > 0) == (v > y)) inside ^= 1;
+        }
+        if (inside) return 1;
+    }
+    return 0;
+}
+struct ui_corner { double tangent; short before, after; int skip; };
+/* Some terminals end in very short quadratics. Merge nearly straight subdivisions
+   inside the cap so a tiny last control handle doesn't flatten it. */
+static int ui_corner_side(const struct outline *o, struct ui_corner *corners, int first, int last, int i, int step, double reach) {
+    int count = last - first + 1;
+    int a = first + (i - first + step + count) % count;
+    FT_Vector p = o->at[i];
+    for (int n = 0; n < 2 && o->tag[a] == FT_CURVE_TAG_CONIC; n++) {
+        int b = first + (a - first + step + count) % count;
+        int c = first + (b - first + step + count) % count;
+        if (o->tag[b] != FT_CURVE_TAG_ON || o->tag[c] != FT_CURVE_TAG_CONIC || corners[b].tangent || corners[c].skip) break;
+        double x = o->at[b].x - p.x, y = o->at[b].y - p.y, dx = o->at[c].x - p.x, dy = o->at[c].y - p.y;
+        double distance = hypot(x, y);
+        if (distance >= reach || x * dx + y * dy < .97 * distance * hypot(dx, dy)) break;
+        corners[a].skip = corners[b].skip = 1;
+        a = c;
+    }
+    return a;
+}
+/* Adwaita Sans has square terminals. Round sharp outside corners of its clockwise TrueType
+   outlines, using half a stem as the radius so the arcs meet on a flat end. */
+static void round_stems(struct outline *o, double stem) {
+    enum { Limit = 512 };           /* bound the overlap tests and the fourfold expansion */
+    if (!o->contours || o->points > Limit || !(stem > 0)) return;
+    struct ui_corner corners[Limit];
+    memset(corners, 0, (size_t)o->points * sizeof *corners);
+    struct outline rounded = { 0 };
+    int first = 0;
+    for (int c = 0; c < o->contours; c++) {
+        int last = o->end[c];
+        for (int i = first; i <= last; i++) {
+            if (o->tag[i] != FT_CURVE_TAG_ON) continue;
+            int a = i == first ? last : i - 1, b = i == last ? first : i + 1;
+            FT_Vector p = o->at[i];
+            double ax = o->at[a].x - p.x, ay = o->at[a].y - p.y, bx = o->at[b].x - p.x, by = o->at[b].y - p.y;
+            double turn = ax * by - ay * bx;
+            if (turn <= 0) continue;
+            double dot = ax * bx + ay * by, uv = hypot(ax, ay) * hypot(bx, by);
+            /* Ignore shallow bends and nearly doubled-back edges. */
+            if (dot > -.9 * uv && dot < .8 * uv && !covered_corner(o, first, p))
+                corners[i].tangent = turn / (uv - dot);
+        }
+        for (int i = first; i <= last; i++) if (corners[i].tangent) {
+            int a = corners[i].before = ui_corner_side(o, corners, first, last, i, -1, stem / 2);
+            int j = corners[i].after = ui_corner_side(o, corners, first, last, i, 1, stem / 2);
+            int b = j == last ? first : j + 1;
+            /* Overshoot the alignment lines by a tenth of the stroke, replacing the ink
+               lost at a flat end. Extend both sides along their original slopes. */
+            FT_Vector *p = o->at + i, *q = o->at + j;
+            if (!corners[j].tangent || p->y != q->y || o->tag[a] != FT_CURVE_TAG_ON || o->tag[b] != FT_CURVE_TAG_ON) continue;
+            double left = p->y - o->at[a].y, right = q->y - o->at[b].y, width = labs(q->x - p->x);
+            if (fabs(left) < stem || fabs(right) < stem || width > 1.4 * stem) continue;
+            double dy = copysign(round(.1 * fmin(width, stem)), left);
+            p->x += lround((p->x - o->at[a].x) * dy / left);
+            q->x += lround((q->x - o->at[b].x) * dy / right);
+            p->y += (FT_Pos)dy; q->y += (FT_Pos)dy;
+        }
+        for (int i = first; i <= last; i++) {
+            if (corners[i].skip) continue;
+            FT_Vector p = o->at[i];
+            double t = corners[i].tangent;
+            if (!t) { outline_add(&rounded, o->tag[i], p.x, p.y); continue; }
+            int a = corners[i].before, b = corners[i].after;
+            double ax = o->at[a].x - p.x, ay = o->at[a].y - p.y, bx = o->at[b].x - p.x, by = o->at[b].y - p.y;
+            double u = fmax(1, hypot(ax, ay)), v = fmax(1, hypot(bx, by));
+            /* Tangency is r tan(turn/2) from the corner. Share each edge between the turns at its
+               ends. The cubic's handles are 4r/3 tan(turn/4) back from those tangencies. */
+            double radius = fmin(stem / 2, fmin(u / (corners[a].tangent + t), v / (corners[b].tangent + t)));
+            double d = radius * t, h = d * (1 - 4 / (3 * (1 + sqrt(1 + t * t))));
+            outline_add(&rounded, FT_CURVE_TAG_ON, p.x + d * ax / u, p.y + d * ay / u);
+            outline_add(&rounded, FT_CURVE_TAG_CUBIC, p.x + h * ax / u, p.y + h * ay / u);
+            outline_add(&rounded, FT_CURVE_TAG_CUBIC, p.x + h * bx / v, p.y + h * by / v);
+            outline_add(&rounded, FT_CURVE_TAG_ON, p.x + d * bx / v, p.y + d * by / v);
+        }
+        outline_close(NULL, &rounded, NULL, NULL);
+        first = last + 1;
+    }
+    outline_free(o);
+    *o = rounded;
+}
+/* A full shear makes round letters look too oblique. To first order, rotating an upright ellipse by a small
+   angle gives its horizontal slices a slope of angle * (1 - width²/height²). Go halfway between that and a
+   shear, about the centre of the bowl. Its counters get the same transform. */
+static void soften_italic(struct outline *o, double slant) {
+    double bottom = 0, top = 0, width = 0, straight = 0;
+    int first = 0;
+    for (int n = 0; n < o->contours; n++) {
+        int last = o->end[n];
+        double left = HUGE_VAL, right = -HUGE_VAL, low = HUGE_VAL, high = -HUGE_VAL, side = 0;
+        for (int i = first; i <= last; i++) {
+            int j = i == last ? first : i + 1;
+            double y = o->at[i].y, x = o->at[i].x - slant * y;
+            left = fmin(left, x); right = fmax(right, x);
+            low = fmin(low, y); high = fmax(high, y);
+            if (o->tag[i] == FT_CURVE_TAG_ON && o->tag[j] == FT_CURVE_TAG_ON)
+                side = fmax(side, fabs(y - o->at[j].y));
+        }
+        /* The tallest contour gives the body without a detached accent. */
+        if (high - low > top - bottom) { bottom = low; top = high; width = right - left; straight = side; }
+        first = last + 1;
+    }
+    /* Leave long straight sides alone. Fade out the correction as a side approaches half the body height. */
+    double height = top - bottom;
+    if (straight * 2 >= height) return;
+    double aspect = fmin(1, width / height), stem = 2 * straight / height;
+    double middle = (top + bottom) / 2, correction = slant * .5 * aspect * aspect * (1 - stem * stem);
+    first = 0;
+    for (int n = 0; n < o->contours; n++) {
+        int last = o->end[n];
+        double low = HUGE_VAL, high = -HUGE_VAL;
+        for (int i = first; i <= last; i++) { low = fmin(low, o->at[i].y); high = fmax(high, o->at[i].y); }
+        if (high >= bottom && low <= top)
+            for (int i = first; i <= last; i++) o->at[i].x -= lround((o->at[i].y - middle) * correction);
+        first = last + 1;
+    }
+}
+/* Only the numbered families in our collection, with the face index set in ui_faces_from.
+   Adjust slant and stem heights before rounding so the arcs follow the finished outlines. */
+static void fit_ui_outline(struct outline *o, FcPattern *pattern, PangoFont *font, PangoGlyph glyph, double slant) {
+    int index;
+    FcChar8 *family;
+    if (!have_ui_faces || !pattern || !o->contours || glyph >= ui.glyphs ||
+        FcPatternGetInteger(pattern, FC_INDEX, 0, &index) != FcResultMatch ||
+        FcPatternGetString(pattern, FC_FAMILY, 0, &family) != FcResultMatch) return;
+    int k = index & 0xffff;
+    if (k >= UIFaces) return;
+    char name[32]; snprintf(name, sizeof name, "isim UI %d", k);
+    if (strcmp(name, (const char *)family)) return;
+    int row = ui.row[glyph];
+    /* Rows -1 to -10 are the tabular digits. */
+    gunichar c = row > 0 ? ui_advances[row - 1].c : row < 0 && row > UIOther ? '0' : 0;
+    double size = ui.faces[k].size, unit = font_points(font) * PANGO_SCALE / (2048 * ui_scale(size)), part[6];
+    ui_designs(size, ui.faces[k].weight, UIText, part);
+    int plain = unit > 0 && !slant && ui.faces[k].kind == UIText;
+    /* Horizontal stroke positions only apply at the font's normal width. */
+    int across = 0;
+    if (plain) {
+        int wide, high;
+        hb_font_get_scale(pango_font_get_hb_font(font), &wide, &high);
+        across = wide > 0 && high > 0 && abs(wide - high) <= high / 500;
+    }
+    if (across && row > 0) { fit_ends(o, c, unit, part); fit_dot(o, c, unit, part); }
+    if (g_unichar_isalnum(c)) {
+        if (slant && k >= UIUpright) soften_italic(o, slant);
+        if (unit > 0) align_stems(o, g_unichar_islower(c), unit, size, part);
+        if (plain) {
+            int stems = across && row > 0 && fit_strokes(o, ui_stems, G_N_ELEMENTS(ui_stems), 0, c, unit, part);
+            if (row < 0) c = '0' + (gunichar)(UITabular - row);
+            if (!stems && c >= 'A' && c <= 'Z') trim_cap_stems(o, unit, part);
+            fit_strokes(o, ui_bars, G_N_ELEMENTS(ui_bars), 1, c, unit, part);
+        }
+    }
+    if (ui.faces[k].kind == UIRounded) {
+        /* Use the capital I to measure the stroke at this weight. */
+        hb_font_t *hb = pango_font_get_hb_font(font);
+        hb_codepoint_t stem;
+        hb_glyph_extents_t ink;
+        if (hb_font_get_nominal_glyph(hb, 'I', &stem) && hb_font_get_glyph_extents(hb, stem, &ink))
+            round_stems(o, ink.width);
+    }
+}
+/* Give the upright Times fallback fuller feet and shoulders at the same
+   baseline. Move the middle bar up a little, leaving the round overshoot
+   below the baseline alone. The bold face needs a slightly taller body
+   than regular. Above it, bring tall ascenders closer to the cap line.
+   The mapping is continuous and increasing, in ems before rasterization. */
+static double serif_ink_y(double y, int weight) {
+    if (y <= 0) return y;
+    double shoulder = weight == 400 ? -.016 : -.003;
+    double body = weight == 400 ? -.005 : .007;
+    double top = weight == 400 ? -.024 : -.010;
+    if (y < .04) return y * 1.25;
+    if (y < .25) return y + .010;
+    if (y < .43) return y + .010 + (shoulder - .010) * (y - .25) / .18;
+    if (y < .48) return y + shoulder + (body - shoulder) * (y - .43) / .05;
+    return y + body + (top - body) * fmin(1, (y - .48) / .25);
+}
 /* The outline of a glyph, fitted. em: the text's size; its font may be larger. */
 static void letter_outline(struct outline *o, PangoFont *font, PangoGlyph glyph, const struct other_fit *fit, double em) {
     static hb_draw_funcs_t *draw;
@@ -2406,29 +4570,63 @@ static void letter_outline(struct outline *o, PangoFont *font, PangoGlyph glyph,
             FT_Outline thin = { .n_contours = (__typeof__(thin.n_contours))o->contours, .n_points = (__typeof__(thin.n_points))o->points, .points = o->at, .tags = (void *)o->tag, .contours = (void *)o->end };
             FT_Outline_Embolden(&thin, lround(font_points(font) * PANGO_SCALE / 24));
         }
+        double slant = 0;
         if (is && FcPatternGetMatrix(is, FC_MATRIX, 0, &turn) == FcResultMatch && turn->xy != 0 && turn->yy > 0) {
             /* Some Pango versions already pass the synthetic slant to HarfBuzz when drawing outlines. */
-            double shear = turn->xy / turn->yy - hb_font_get_synthetic_slant(pango_font_get_hb_font(font));
+            slant = turn->xy / turn->yy;
+            double shear = slant - hb_font_get_synthetic_slant(pango_font_get_hb_font(font));
             for (int i = 0; i < o->points; i++) o->at[i].x += lround((double)o->at[i].y * shear);
         }
+        fit_ui_outline(o, is, font, glyph, slant);
         return;
     }
     FT_Outline whole = { .n_contours = (__typeof__(whole.n_contours))o->contours, .n_points = (__typeof__(whole.n_points))o->points, .points = o->at, .tags = (void *)o->tag, .contours = (void *)o->end };
-    FT_Pos across = lround(fit->across / fit->wide * em * PANGO_SCALE), up = lround(fit->up / fit->tall * em * PANGO_SCALE);
+    double side = fit->side * em * PANGO_SCALE, wide = fit->wide;
+    if (fit->serif_weight && wide != 1) {
+        /* Keep the centre and limit the added ink so that neighbouring
+           stems stay apart. The closed round bowl has wider bearings
+           than the shoulders and can use the full expansion. */
+        double advance = hb_font_get_glyph_h_advance(pango_font_get_hb_font(font), glyph);
+        if (advance > 0 && fit != &other_fits[OtherFaces + 1][SerifRound])
+            wide = fmin(wide, 1 + .075 * em * PANGO_SCALE / advance);
+        side += (1 - wide) * .5 * advance;
+    }
+    /* A wide letter hits the expansion limit first. Compensate for the
+       reduced stretch so its vertical stems keep the weight of its peers.
+       The scaled Times stems are about .084 em in regular and .150 em in
+       bold, which also supplies the semibold outlines. */
+    double strength = fit->across;
+    if (fit->serif_weight && wide < fit->wide)
+        strength += (fit->wide - wide) * (fit->serif_weight == 400 ? .084 : .150);
+    FT_Pos across = lround(strength / wide * em * PANGO_SCALE), up = lround(fit->up / fit->tall * em * PANGO_SCALE);
     if (o->contours && (across || up)) FT_Outline_EmboldenXY(&whole, across, up);
     for (int i = 0; i < o->points; i++) {                         /* it has grown to the right and up */
-        o->at[i].x = lround(((double)o->at[i].x - across / 2.) * fit->wide + fit->side * em * PANGO_SCALE);
-        o->at[i].y = lround(((double)o->at[i].y - up / 2.) * fit->tall + fit->rise * em * PANGO_SCALE);
+        o->at[i].x = lround(((double)o->at[i].x - across / 2.) * wide + side);
+        double y = ((double)o->at[i].y - up / 2.) * fit->tall + fit->rise * em * PANGO_SCALE;
+        if (fit->serif_weight && em > 0) y = serif_ink_y(y / (em * PANGO_SCALE), fit->serif_weight) * em * PANGO_SCALE;
+        if (fit->middle) {
+            double inset = fmin(y - fit->base * em * PANGO_SCALE, fit->body * em * PANGO_SCALE - y);
+            if (inset > 0) y += inset * fit->middle;
+        }
+        if (fit->above && y > fit->body * em * PANGO_SCALE)
+            y += (y - fit->body * em * PANGO_SCALE) * fit->above;
+        else if (fit->below && y < 0) y *= 1 + fit->below;
+        o->at[i].y = lround(y);
     }
 }
-static void outline_free(struct outline *o) { g_free(o->at); g_free(o->tag); g_free(o->end); }
 /* px: how many pixels a point has; part: how far the pen is between two of them. */
 static struct mask *letter_mask(PangoFont *font, PangoGlyph glyph, const struct other_fit *fit, double em, double px, double part) {
     static const FT_Outline_Funcs path = { edges_move, edges_line, edges_conic, edges_cubic, 0, 0 };
     struct outline o = { 0 };
+    if (font == ink_grade.nominal && !fit) {
+        hb_position_t advance = hb_font_get_glyph_h_advance(pango_font_get_hb_font(font), glyph);
+        font = ink_grade.strong;
+        hb_position_t wider = hb_font_get_glyph_h_advance(pango_font_get_hb_font(font), glyph);
+        part += (advance - wider) * (.5 * px / PANGO_SCALE);
+    }
     letter_outline(&o, font, glyph, fit, em);
     FT_Outline whole = { .n_contours = (__typeof__(whole.n_contours))o.contours, .n_points = (__typeof__(whole.n_points))o.points, .points = o.at, .tags = (void *)o.tag, .contours = (void *)o.end };
-    struct edges e = { .all = g_array_new(FALSE, FALSE, sizeof(struct edge)), .xx = px / PANGO_SCALE, .yy = px / PANGO_SCALE, .dx = part };
+    struct edges e = { .all = g_array_sized_new(FALSE, FALSE, sizeof(struct edge), 32), .xx = px / PANGO_SCALE, .yy = px / PANGO_SCALE, .dx = part };
     if (o.contours) FT_Outline_Decompose(&whole, &path, &e);
     edge_to(&e, e.startx, e.starty);
     struct mask *m = edges_mask(&e);
@@ -2438,15 +4636,20 @@ static struct mask *letter_mask(PangoFont *font, PangoGlyph glyph, const struct 
 }
 /* show_letters borrows masks until its second pass. Evict only between runs. */
 static GHashTable *font_masks(PangoFont *font) {
-    static GQuark kept;
-    if (!kept) kept = g_quark_from_static_string("isim-masks");
+    static GQuark normal, graded;
+    if (!normal) normal = g_quark_from_static_string("isim-masks");
+    if (!graded) graded = g_quark_from_static_string("isim-graded-masks");
+    GQuark kept = font == ink_grade.nominal ? graded : normal;
     GHashTable *all = g_object_get_qdata(G_OBJECT(font), kept);
     if (!all) g_object_set_qdata_full(G_OBJECT(font), kept, all = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free), (GDestroyNotify)g_hash_table_unref);
     if (g_hash_table_size(all) > 4000) g_hash_table_remove_all(all);
     return all;
 }
-static const struct mask *kept_mask(GHashTable *all, PangoFont *font, PangoGlyph glyph, const struct other_fit *fit, int part) {
-    gint64 key = (gint64)glyph | (gint64)part << 32 | (gint64)(fit ? fit - &other_fits[0][0] + 1 : 0) << 36;
+static const struct mask *kept_mask(GHashTable *all, PangoFont *font, PangoGlyph glyph, const struct other_fit *fit, int part, unsigned style) {
+    /* The style packs a fit index into ten bits, followed by an optional
+       2.14 fixed-point adjustment for the optical size. */
+    G_STATIC_ASSERT(G_N_ELEMENTS(other_fits) * G_N_ELEMENTS(other_fits[0]) <= (1 << 10));
+    gint64 key = (gint64)glyph | (gint64)part << 32 | (gint64)style << 36;
     const struct mask *m = g_hash_table_lookup(all, &key);
     if (m) return m;
     m = letter_mask(font, glyph, fit, fit ? font_points(font) / fit->scale : 0, px_scale, part / 4.);
@@ -2515,6 +4718,41 @@ static PangoAttribute *fit_copy(const PangoAttribute *a) { return g_memdup2(a, s
 static void fit_free(PangoAttribute *a) { g_free(a); }
 static gboolean fit_equal(const PangoAttribute *a, const PangoAttribute *b) { return ((const PangoAttrInt *)a)->value == ((const PangoAttrInt *)b)->value; }
 static PangoAttrClass fit_class = { 0, fit_copy, fit_free, fit_equal };
+static PangoAttrClass inset_class = { 0, fit_copy, fit_free, fit_equal };
+/* Use the same cascade for measuring the fallback and shaping the label.
+   Prefer faces with full-width kana and ideographs on a common grid, and
+   a Hebrew sans with a similar x-height. Keep the Arabic and Devanagari
+   joins and marks in a single family, and prefer looped Thai consonants.
+   Pango still fills coverage gaps. */
+static const char arabic_family[] = "DejaVu Sans,FreeSerif," SYSTEM_SANS;
+static const char kana_family[] = "Noto Sans CJK JP,Source Han Sans JP,IPAGothic,Droid Sans Fallback," SYSTEM_SANS;
+static const char *const other_families[OtherFaces] = {
+    [Emoji] = "emoji",
+    [Ideographs] = "Noto Sans CJK,Source Han Sans,Droid Sans Fallback,IPAGothic," SYSTEM_SANS,
+    [Kana] = kana_family, [WideStop] = kana_family,
+    [Arabic] = arabic_family, [ArabicReh] = arabic_family,
+    [ArabicDigit] = arabic_family, [ArabicNarrow] = arabic_family,
+    [Devanagari] = "FreeSans," SYSTEM_SANS,
+    [Thai] = "Noto Sans Thai Looped,Loma,Noto Sans Thai," SYSTEM_SANS,
+    [Hebrew] = "Noto Sans Hebrew,FreeSans,Liberation Sans," SYSTEM_SANS,
+};
+static int rtl_fit(enum other_face face) {
+    return face == Arabic || face == ArabicReh || face == Hebrew || face == ArabicDigit || face == ArabicNarrow;
+}
+/* Ascenders and marks need not have the proportions of the body. Fit the
+   extra space to an independent glyph in the same face. Skip missing glyphs
+   and marks positioned relative to their bases instead of the baseline. */
+static double script_extension(PangoFont *font, const struct other_fit *fit, gunichar probe, double start, double target) {
+    hb_font_t *hb = pango_font_get_hb_font(font);
+    hb_glyph_extents_t ext;
+    hb_codepoint_t glyph;
+    double em = font_points(font) * PANGO_SCALE;
+    if (!(em > 0) || !hb_font_get_nominal_glyph(hb, probe, &glyph) || !hb_font_get_glyph_extents(hb, glyph, &ext)) return 0;
+    double y = ext.y_bearing + (target < 0 ? (double)ext.height : 0);
+    double end = y * fit->scale * fit->tall / em + fit->rise + (target < 0 ? -.5 : .5) * fit->up;
+    if (target < 0 ? end > -.1 : end < start + .1) return 0;
+    return CLAMP((target - end) / (end - start), -.2, .35);
+}
 static const struct other_fit *other_fit(enum other_face face, int weight, int *index) {
     static const struct other_fit as_is = { .scale = 1, .wide = 1, .tall = 1 };
     int at = MIN(MAX(weight / 100, 1), 9);
@@ -2525,23 +4763,107 @@ static const struct other_fit *other_fit(enum other_face face, int weight, int *
         enum { Em = 100 };
         *fit = as_is;
         __auto_type is = &other_faces[face];
-        PangoLayout *l = sample_layout(is->sample, face == Emoji ? "emoji" : SYSTEM_SANS, weight, Em);
-        PangoRectangle ink, box; pango_layout_get_extents(l, NULL, &box);
-        double scale = is->advance * Em * PANGO_SCALE / MAX(1, box.width);
-        int whole = pango_layout_get_unknown_glyphs_count(l) == 0 && scale > .5 && scale < 2;
-        g_object_unref(l);
-        if (whole) fit->scale = scale;
-        if (whole && is->box) {
-            /* The strokes get heavier with the weight as those of the system face do, up to the heaviest face there is. */
-            double system[2][2], own[2];
-            for (int k = 0; k < 2; k++) {
-                l = sample_layout("l", SYSTEM_SANS, k ? weight : 400, Em); stroke_width(l, Em, system[k]); g_object_unref(l);
+        const char *family = other_families[face] ? other_families[face] : SYSTEM_SANS;
+        int source = weight;
+        PangoLayout *l = sample_layout(is->sample, family, source, Em);
+        PangoRectangle ink;
+        int advance;
+        pango_layout_get_size(l, &advance, NULL);
+        /* A missing intermediate weight often resolves to bold, with a
+           much wider advance. Compressing that face pinches the counters
+           and changes the relative widths of joined forms. In that case
+           start from the regular outlines and add the weight below. */
+        if ((rtl_fit(face) || face == Thai) && weight > 400 && weight < 700) {
+            PangoLayout *normal = sample_layout(is->sample, family, 400, Em);
+            int width;
+            pango_layout_get_size(normal, &width, NULL);
+            int replace = advance > 1.1 * width;
+            if (face == Thai) {
+                /* Thai's total advance can be unchanged even when the
+                   bold face redistributes width between letters. Keep
+                   real intermediate weights where available. */
+                GSList *runs = pango_layout_get_line_readonly(l, 0)->runs;
+                PangoFont *font = runs ? ((PangoGlyphItem *)runs->data)->item->analysis.font : NULL;
+                if (font) {
+                    PangoFontDescription *desc = pango_font_describe(font);
+                    replace = pango_font_description_get_weight(desc) >= PANGO_WEIGHT_BOLD;
+                    pango_font_description_free(desc);
+                }
             }
-            double heavier = system[0][0] > 0 ? fmin(1.5, fmax(.4, system[1][0] / system[0][0])) : 1;
-            l = sample_layout(is->box, SYSTEM_SANS, weight, Em);
+            if (width > 0 && replace && !pango_layout_get_unknown_glyphs_count(normal)) {
+                source = 400;
+                g_object_unref(l);
+                l = normal;
+                advance = width;
+            } else g_object_unref(normal);
+        }
+        double scale = is->advance * Em * PANGO_SCALE / MAX(1, advance);
+        /* These fallback samples describe regular text. Give the wider stems
+           of heavier designs some room before fitting the ink. Otherwise
+           scaling bold outlines to the regular advance compresses them. */
+        double heavy = 0;
+        /* The system family's weight lookup can return regular stems for
+           every request. Apply the requested weight to square cells too,
+           keeping their advances fixed. */
+        if (weight > 400 && (rtl_fit(face) || is->right > 0)) {
+            double part[6];
+            ui_designs(17, weight, UIText, part);
+            heavy = part[2];     /* share of the black design in the text face */
+            if (rtl_fit(face)) {
+                double extra = face == ArabicDigit || face == ArabicNarrow ? .25 : .1;
+                if (source != weight && face == Arabic) extra = .16;
+                if (source != weight && face == Hebrew) extra = .11;
+                scale *= 1 + extra * heavy;
+            }
+        }
+        double semibold = CLAMP((at - 4) / 2., 0., 1.5);
+        if (face == Devanagari) scale *= 1 + .08 * semibold;
+        int whole = pango_layout_get_unknown_glyphs_count(l) == 0 && scale > (face == ArabicNarrow ? .4 : .5) && scale < 2;
+        g_object_unref(l);
+        if (whole) {
+            fit->scale = scale;
+            fit->use_regular = source != weight;
+        }
+        if (whole && is->box) {
+            /* The system sans may choose the same outlines for regular
+               and semibold. Use the measured stroke growth of the two
+               scripts with a known semibold design. */
+            double own[2], up = is->up, across = is->across;
+            if (face == Devanagari) {
+                across += .034 * semibold;
+                up += .022 * semibold;
+            } else if (face == Thai) {
+                /* Even expansion of regular outlines closes small loops
+                   sooner than a drawn heavy design. Leave their counters open. */
+                across += (fit->use_regular ? .021 : .025) * semibold;
+                up += (fit->use_regular ? .012 : .025) * semibold;
+            } else {
+                double system[2][2];
+                for (int k = 0; k < 2; k++) {
+                    l = sample_layout("l", SYSTEM_SANS, k ? weight : 400, Em); stroke_width(l, Em, system[k]); g_object_unref(l);
+                }
+                double heavier = system[0][0] > 0 ? fmin(1.5, fmax(.4, system[1][0] / system[0][0])) : 1;
+                if (heavy > 0) heavier = fmax(heavier, 1 + fmin(.5, heavy));
+                up *= heavier;
+                across *= heavier;
+            }
+            l = sample_layout(is->box, family, source, Em);
             pango_layout_get_extents(l, &ink, NULL);
+            GSList *runs = pango_layout_get_line_readonly(l, 0)->runs;
+            const PangoGlyphItem *first = runs ? runs->data : NULL;
+            /* The vertical AA vowel sign measures the space from the
+               rightmost stem to the end of the headline. Move the whole
+               run together, preserving joins and mark attachments. */
+            if (face == Devanagari && first) {
+                hb_codepoint_t aa;
+                hb_font_t *hb = pango_font_get_hb_font(first->item->analysis.font);
+                if (hb_font_get_nominal_glyph(hb, 0x093e, &aa)) {
+                    double half = hb_font_get_glyph_h_advance(hb, aa) * scale / (2 * Em * PANGO_SCALE);
+                    if (half > 0) fit->side = CLAMP(half - .14, -.04, .04);
+                }
+            }
             double left = 0, right = 0;
-            for (GSList *r = pango_layout_get_line_readonly(l, 0)->runs; r && is->right > 0; r = r->next) {
+            for (GSList *r = runs; r && is->right > 0; r = r->next) {
                 const PangoGlyphItem *run = r->data;
                 for (int i = 0; i < run->glyphs->num_glyphs; i++) {
                     PangoRectangle letter; pango_font_get_glyph_extents(run->item->analysis.font, run->glyphs->glyphs[i].glyph, &letter, NULL);
@@ -2550,73 +4872,267 @@ static const struct other_fit *other_fit(enum other_face face, int weight, int *
                 }
             }
             double top = (pango_layout_get_baseline(l) - ink.y) * scale / (Em * PANGO_SCALE), bottom = top - ink.height * scale / (Em * PANGO_SCALE);
-            g_object_unref(l);
-            l = sample_layout(is->sample, SYSTEM_SANS, weight, Em); stroke_width(l, Em, own); g_object_unref(l);
-            double up = is->up * heavier, thick = own[1] * scale, across = is->across * heavier, stem = own[0] * scale;
-            if (own[0] > 0 && own[1] > 0 && top - bottom > 2 * thick) {
-                fit->tall = fmin(1.2, fmax(.85, (is->top - is->bottom - up) / (top - bottom - thick)));
+            PangoLayout *sample = sample_layout(is->sample, family, source, Em);
+            stroke_width(sample, Em, own);
+            g_object_unref(sample);
+            double thick = own[1] * scale, stem = own[0] * scale;
+            if ((face == ArabicDigit || face == ArabicNarrow) && top - bottom > .2) {
+                /* Restore figure height independently of the cell width.
+                   The near-vertical one has no crossbar to measure. */
+                fit->tall = CLAMP((is->top - is->bottom) / (top - bottom), .75, 2.5);
+                fit->rise = is->bottom - bottom * fit->tall;
+                /* Condense the side bearings more than the ink. */
+                if (face == ArabicNarrow && scale < 1) {
+                    fit->wide = fmin(1.5, 1 / scale);
+                    double cell = advance * scale / (2 * Em * PANGO_SCALE);
+                    fit->side = .5 * cell * (1 - fit->wide);
+                }
+                fit->across = CLAMP(across - stem * fit->wide, -.02, .06);
+            } else if (own[0] > 0 && own[1] > 0 && top - bottom > 2 * thick) {
+                /* The lateral bounds describe a regular skeleton. Let bold
+                   strokes grow out from it in both dimensions, keeping
+                   counters open and the outer strokes in place. */
+                double tall = (is->top - is->bottom - (is->right > 0 ? is->up : up)) / (top - bottom - thick);
+                /* Arabic can have particularly different proportions in
+                   serif fallbacks and in the detached reh forms. */
+                fit->tall = (face == Arabic || face == ArabicReh) ? CLAMP(tall, 2 / 3., 1.5) : fmin(1.2, fmax(.85, tall));
                 fit->up = fmin(.06, fmax(-.02, up - thick * fit->tall));
                 if (right - left > 2 * stem) {
-                    fit->wide = fmin(1.1, fmax(.9, (is->right - is->left - across) / (right - left - stem)));
+                    fit->wide = fmin(1.1, fmax(.9, (is->right - is->left - is->across) / (right - left - stem)));
                     fit->side = fmin(.1, fmax(-.1, (is->left + is->right - (left + right) * fit->wide) / 2));
                 }
                 fit->across = fmin(.06, fmax(-.02, across - stem * fit->wide));
+                /* Emboldening a pointed alef can extend its tips much
+                   farther than the nominal increase. Measure the overshoot
+                   once per weight, allowing a rounded pixel at each end. */
+                if (face == Arabic && fit->up > 0 && first && first->glyphs->num_glyphs == 1) {
+                    struct mask *m = letter_mask(first->item->analysis.font, first->glyphs->glyphs[0].glyph, fit, Em / scale, scale, 0);
+                    double excess = (m->h - 2.) / Em - (is->top - is->bottom);
+                    if (excess > 0) fit->tall = fmax(2 / 3., fit->tall - excess / (top - bottom));
+                    g_free(m);
+                }
                 fit->rise = fmin(.2, fmax(-.2, (is->top + is->bottom - (top + bottom) * fit->tall) / 2));
+                if (first && (face == Hebrew || face == Thai || face == Devanagari || face == Arabic)) {
+                    PangoFont *font = first->item->analysis.font;
+                    fit->body = is->top;
+                    if (face == Arabic) {
+                        fit->base = is->bottom;
+                        fit->middle = script_extension(font, fit, 0x0647, fit->base, .42);  /* heh */
+                    } else if (face == Hebrew) {
+                        fit->above = script_extension(font, fit, 0x05dc, fit->body, .784);  /* lamed */
+                        fit->below = script_extension(font, fit, 0x05b8, 0, -.23);          /* qamats */
+                    } else if (face == Thai) {
+                        fit->above = script_extension(font, fit, 0x0e35, fit->body, .895);  /* sara ii */
+                    } else {
+                        fit->above = script_extension(font, fit, 0x0908, fit->body, .87);   /* long i */
+                        fit->below = script_extension(font, fit, 0x0941, 0, -.30);          /* vowel sign u */
+                    }
+                }
             }
+            g_object_unref(l);
         }
     }
     if (other_faces[face].box) *index = face * 10 + at;
     return fit;
 }
-static const struct other_fit *run_fit(const PangoGlyphItem *run) {
-    for (GSList *a = run->item->analysis.extra_attrs; a; a = a->next)
-        if (fit_class.type && ((PangoAttribute *)a->data)->klass->type == fit_class.type) { int i = ((PangoAttrInt *)a->data)->value; return &other_fits[i / 10][i % 10]; }
+static void add_int_attr(PangoAttrList *al, PangoAttrClass *kind, int value, int from, int end) {
+    PangoAttrInt *attr = g_new0(PangoAttrInt, 1);
+    pango_attribute_init(&attr->attr, kind);
+    attr->value = value;
+    add_text_attr(al, &attr->attr, from, end);
+}
+static void add_fit(PangoAttrList *al, int value, int from, int end) {
+    if (!fit_class.type) fit_class.type = pango_attr_type_register("isim-fit");
+    add_int_attr(al, &fit_class, value, from, end);
+}
+static const PangoAttrInt *item_attr(const PangoItem *item, PangoAttrType type) {
+    if (type) for (GSList *a = item->analysis.extra_attrs; a; a = a->next)
+        if (((PangoAttribute *)a->data)->klass->type == type) return a->data;
     return NULL;
+}
+static int item_int(const PangoItem *item, PangoAttrType type) {
+    const PangoAttrInt *attr = item_attr(item, type);
+    return attr ? attr->value : 0;
+}
+static int item_fit(const PangoItem *item) { return item_int(item, fit_class.type); }
+static const struct other_fit *run_fit(const PangoGlyphItem *run) {
+    int i = item_fit(run->item);
+    return i ? &other_fits[i / 10][i % 10] : NULL;
+}
+/* Whitespace, punctuation, digits, ZWNJ and common right-joining
+   letters. Let the shaper handle anything uncertain as one run. */
+static int arabic_join_break(gunichar c) {
+    return g_unichar_isspace(c) || g_unichar_ispunct(c) || g_unichar_isdigit(c) || c == 0x200c ||
+           (c >= 0x0621 && c <= 0x0625) || c == 0x0627 || c == 0x0629 || (c >= 0x062f && c <= 0x0632) ||
+           c == 0x0648 || (c >= 0x0671 && c <= 0x0677) || (c >= 0x0688 && c <= 0x0699);
+}
+/* A medial letter connects on both sides. Preserve the room for those
+   joins even when a joiner or an explicit elongation supplies one side. */
+static int arabic_medial(const char *p, const char *end) {
+    int joins = 0;
+    for (; p < end; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (g_unichar_ismark(c)) continue;
+        if (c == 0x200d || c == 0x0640) return 1;
+        if (!g_unichar_isalpha(c) || c == 0x0621) joins = 0;
+        else if (joins == 2) return 1;
+        else joins = arabic_join_break(c) ? 0 : joins + 1;
+    }
+    return 0;
+}
+/* In isolation the reh group has a short sweeping descender. It needs
+   less width for its height than the rest of the Arabic alphabet. Only
+   switch after a definite break in joining, never inside a connected word. */
+static int isolated_reh(const char *text, const char *p) {
+    gunichar c = g_utf8_get_char(p);
+    if (c != 0x0631 && c != 0x0632 && !(c >= 0x0691 && c <= 0x0699)) return 0;
+    while (p > text) {
+        p = g_utf8_prev_char(p);
+        c = g_utf8_get_char(p);
+        if (g_unichar_ismark(c)) continue;
+        return arabic_join_break(c);
+    }
+    return 1;
+}
+/* Font fallback runs before HarfBuzz composes modern Hangul. A font
+   may have the whole syllable but none of its individual jamo, so choosing
+   a face per character can split a single cell across three fonts. Use
+   the composed character only for font selection. Keep the original bytes
+   and cluster offsets for shaping, wrapping and hit testing. */
+static PangoFont *hangul_font(PangoFontset **fonts, const PangoFontDescription *fd, const char *p,
+                              const char *end, const char **covered) {
+    gunichar c = g_utf8_get_char(p), composed;
+    const char *second = g_utf8_next_char(p);
+    p = second;
+    while (p < end && g_unichar_compose(c, g_utf8_get_char(p), &composed)) {
+        c = composed;
+        p = g_utf8_next_char(p);
+    }
+    if (p == second || g_unichar_get_script(c) != G_UNICODE_SCRIPT_HANGUL) return NULL;
+    if (!*fonts) *fonts = pango_context_load_fontset(optical_ctx, fd, pango_script_get_sample_language(PANGO_SCRIPT_HANGUL));
+    PangoFont *font = *fonts ? pango_fontset_get_font(*fonts, c) : NULL;
+    if (!font) return NULL;
+    if (!pango_font_has_char(font, c)) { g_object_unref(font); return NULL; }
+    /* Tone marks must reach the same shaper for reordering. Stop before
+       a mark this face can't draw, and leave archaic jamo sequences alone. */
+    for (; p < end; p = g_utf8_next_char(p)) {
+        gunichar mark = g_utf8_get_char(p);
+        if (!g_unichar_ismark(mark)) { g_object_unref(font); return NULL; }
+        if (!pango_font_has_char(font, mark)) break;
+    }
+    *covered = p;
+    return font;
+}
+/* A face can have a letter with an accent but no standalone glyph
+   for the combining mark. Let HarfBuzz compose it before font fallback
+   splits the cluster. Include the neighbouring covered text so that
+   the fallback attribute does not break kerning on either side. */
+static void compose_system_letters(PangoAttrList *al, const char *text, int from, int end, const PangoFontDescription *fd) {
+    PangoFont *font = pango_context_load_font(optical_ctx, fd);
+    if (!font) return;
+    int needed = 0;
+    for (const char *p = text + from; p < text + end; ) {
+        gunichar c = g_utf8_get_char(p);
+        const char *next = g_utf8_next_char(p);
+        if (!pango_font_has_char(font, c)) {
+            if (needed) add_text_attr(al, pango_attr_fallback_new(FALSE), from, (int)(p - text));
+            from = (int)(next - text);
+            needed = 0;
+        } else if (g_unichar_isalpha(c)) {
+            while (next < text + end) {
+                gunichar mark = g_utf8_get_char(next), composed;
+                if (!g_unichar_ismark(mark) || !g_unichar_compose(c, mark, &composed) || !pango_font_has_char(font, composed)) break;
+                if (!pango_font_has_char(font, mark)) needed = 1;
+                c = composed;
+                next = g_utf8_next_char(next);
+            }
+        }
+        p = next;
+    }
+    if (needed) add_text_attr(al, pango_attr_fallback_new(FALSE), from, end);
+    g_object_unref(font);
 }
 /* Text that the system face has no glyphs for: other faces have other proportions, but a line of system text is as tall as any
    other on iOS. face: how large the system face is drawn. */
-static void other_scripts(PangoAttrList *al, const char *text, int start, int end, double size, double face, int weight) {
-    int characters = (int)g_utf8_strlen(text + start, end - start), index = 0, from = start;
-    if (characters == end - start) return;
-    PangoLogAttr *breaks = g_new(PangoLogAttr, characters + 1);
-    pango_get_log_attrs(text + start, end - start, -1, NULL, breaks, characters + 1);
+static void other_scripts(PangoAttrList *al, const char *text, int start, int end, double size, double face, int weight, int tabular,
+                          const PangoLogAttr *breaks, const PangoFontDescription *fd, const char *ordinary_axes) {
+    PangoFontset *fonts = NULL;
+    PangoFont *pinned = NULL;
+    const char *pin_end = NULL;
+    int index = 0, from = start, marks = 0;
     PangoScriptIter *scripts = pango_script_iter_new(text + start, end - start);
     PangoScript script; const char *limit;
     pango_script_iter_get_range(scripts, NULL, &limit, &script);
     enum other_face was = SystemFace;
     for (int at = start, next; ; at = next) {
         enum other_face is = SystemFace;
+        PangoFont *font = NULL;
+        const char *covered = NULL;
         if (at < end) {
             while (text + at >= limit && pango_script_iter_next(scripts)) pango_script_iter_get_range(scripts, NULL, &limit, &script);
             next = at;
             do { next = (int)(g_utf8_next_char(text + next) - text); } while (!breaks[++index].is_cursor_position && next < end);
             is = other_face(script, text + at, text + next);
-            if (is == Emoji && is_symbol_emoji(text + at, text + next)) add_text_attr(al, pango_attr_family_new("emoji"), at, next);
+            if (is == Arabic) {
+                gunichar c = g_utf8_get_char(text + at);
+                if (arabic_digit(c)) is = !tabular && c <= 0x0661 ? ArabicNarrow : ArabicDigit;
+                else if (isolated_reh(text, text + at)) is = ArabicReh;
+            }
+            if (is == Syllables) font = hangul_font(&fonts, fd, text + at, text + next, &covered);
         }
-        if (is != was || at == end) {
+        if (is != was || font != pinned || (pinned && pin_end != text + at) || at == end) {
+            if (was == SystemFace && marks) compose_system_letters(al, text, from, at, fd);
+            marks = 0;
             if (was != SystemFace) {
                 int fitted;
-                double grow = other_fit(was, weight, &fitted)->scale * (was == Emoji ? emoji_growth(size) : was == Arabic ? arabic_growth(size) : 1) / face;
-                if (was != OtherScript && fabs(grow - 1) > .001) add_text_attr(al, pango_attr_scale_new(grow), from, at);
-                if (fitted) {
-                    if (!fit_class.type) fit_class.type = pango_attr_type_register("isim-fit");
-                    PangoAttrInt *fit = g_new0(PangoAttrInt, 1);
-                    pango_attribute_init(&fit->attr, &fit_class);
-                    fit->value = fitted;
-                    add_text_attr(al, &fit->attr, from, at);
+                if (ordinary_axes) {
+                    /* A replacement script face has its own proportions. Preserve the other axes. */
+                    PangoFontDescription *ordinary = pango_font_description_new();
+                    pango_font_description_set_variations(ordinary, ordinary_axes);
+                    pango_font_description_set_stretch(ordinary, PANGO_STRETCH_NORMAL);
+                    add_text_attr(al, pango_attr_font_desc_new(ordinary), from, at);
+                    pango_font_description_free(ordinary);
                 }
+                const struct other_fit *metrics = other_fit(was, weight, &fitted);
+                if (metrics->use_regular) add_text_attr(al, pango_attr_weight_new(PANGO_WEIGHT_NORMAL), from, at);
+                if (pinned) {
+                    PangoFontDescription *desc = pango_font_describe(pinned);
+                    int until = (int)(pin_end - text);
+                    add_text_attr(al, pango_attr_family_new(pango_font_description_get_family(desc)), from, until);
+                    add_text_attr(al, pango_attr_fallback_new(FALSE), from, until);
+                    pango_font_description_free(desc);
+                } else if (other_families[was]) add_text_attr(al, pango_attr_family_new(other_families[was]), from, at);
+                double growth = was == Emoji ? emoji_growth(size) : 1;
+                if (was == Arabic || was == ArabicReh) {
+                    int wide = was == Arabic && metrics->scale < 1;
+                    growth = arabic_growth(size, wide);
+                    /* Wide substitutes devote more space to the open sides of
+                       terminal forms. Condense the whole run a little when it
+                       contains no medial joins, keeping marks and ligatures. */
+                    if (wide && !arabic_medial(text + from, text + at)) growth *= .985;
+                }
+                double grow = metrics->scale * growth / face;
+                if (was != OtherScript && fabs(grow - 1) > .001) add_text_attr(al, pango_attr_scale_new(grow), from, at);
+                if (fitted) add_fit(al, fitted, from, at);
                 add_text_attr(al, pango_attr_line_height_new_absolute((int)lround(2444 / 2048. * size * PANGO_SCALE)), from, at);
             }
             from = at; was = is;
         }
+        if (pinned) g_object_unref(pinned);
+        pinned = font; pin_end = covered;
         if (at == end) break;
+        if (is == SystemFace && g_utf8_next_char(text + at) < text + next &&
+            g_unichar_isalpha(g_utf8_get_char(text + at))) marks = 1;
     }
     pango_script_iter_free(scripts);
-    g_free(breaks);
+    if (fonts) g_object_unref(fonts);
 }
 /* Whether a line has nothing else than system text at that size. Pango puts the height of a run around the middle of its own face,
    which for another one is a little higher or lower and makes the line that much taller, more so for the emoji of small text. */
 static int system_line(int height, double size) { double more = height / (double)PANGO_SCALE - 2444 / 2048. * size; return more > -.05 && more < fmax(.05, (.08 + .02 * fmax(0, 21 - size)) * size); }
+/* The identity of the shape copy function distinguishes an isolated
+   colour glyph from an attachment embedded by TextKit. */
+static gpointer ref_emoji_cell(gconstpointer data) { return g_object_ref((PangoLayout *)data); }
 /* Whether other_scripts gave a run of the line the height of system text at that size. A raised or lowered run makes a line
    taller on iOS too, so a line with one keeps its own metrics. */
 static int fitted_line(PangoLayoutIter *it, double size) {
@@ -2626,7 +5142,8 @@ static int fitted_line(PangoLayoutIter *it, double size) {
             PangoAttribute *attr = a->data;
             switch ((int)attr->klass->type) {
             case PANGO_ATTR_RISE: if (((PangoAttrInt *)attr)->value) return 0; break;
-            case PANGO_ATTR_BASELINE_SHIFT: case PANGO_ATTR_SHAPE: return 0;
+            case PANGO_ATTR_SHAPE: if (((PangoAttrShape *)attr)->copy_func != ref_emoji_cell) return 0; break;
+            case PANGO_ATTR_BASELINE_SHIFT: return 0;
             case PANGO_ATTR_ABSOLUTE_LINE_HEIGHT: fitted |= ((PangoAttrInt *)attr)->value == lround(2444 / 2048. * size * PANGO_SCALE); break;
             }
         }
@@ -2645,37 +5162,85 @@ static double line_baseline(PangoLayoutIter *it, const PangoRectangle *line, dou
     if (size > 0 && plain_line(it, line->height, size, even) && fitted_line(it, size)) baseline = line->y / (double)PANGO_SCALE + 1950 / 2048. * size;
     return baseline;
 }
-static double lines_excess(PangoLayout *l, double size, int even) {
+/* A plain label can share an advance only if all its line boxes and ascents
+   agree. Check this during the height pass and leave fitted runs alone.
+   For a caret, report the final line's top after removing prior excess heights. */
+static double line_metrics(PangoLayout *l, double size, int even, double *advance, double *last_top) {
+    int height = -1, ascent = 0;
     double sum = 0;
     PangoLayoutIter *it = pango_layout_get_iter(l);
     do {
         PangoRectangle line; pango_layout_iter_get_line_extents(it, NULL, &line);
-        sum += line_excess(it, line.height, size, even);
+        double extra = line_excess(it, line.height, size, even);
+        if (last_top) *last_top = line.y / (double)PANGO_SCALE - sum;
+        sum += extra;
+        if (advance) {
+            int above = pango_layout_iter_get_baseline(it) - line.y;
+            if (height < 0) {
+                height = line.height; ascent = above;
+                *advance = height / (double)PANGO_SCALE - extra;
+            }
+            if (line.height != height || above != ascent || fitted_line(it, size)) {
+                *advance = 0;
+                advance = NULL;
+            }
+        }
     } while (pango_layout_iter_next_line(it));
     pango_layout_iter_free(it);
     return sum;
+}
+static double lines_excess(PangoLayout *l, double size, int even) {
+    return line_metrics(l, size, even, NULL, NULL);
+}
+/* A full-width letter and an adjacent Latin letter or number have a
+   separation of one eighth em. Put the space on the ideographic cell so
+   the Latin side keeps its shaping, including pairs of kerned figures. */
+static int ideographic_letter(gunichar c) {
+    if (!g_unichar_iswide(c) || !g_unichar_isalpha(c)) return 0;
+    GUnicodeScript script = g_unichar_get_script(c);
+    return script == G_UNICODE_SCRIPT_HAN || script == G_UNICODE_SCRIPT_HIRAGANA ||
+           script == G_UNICODE_SCRIPT_KATAKANA || c == 0x30fc;
+}
+static void ideographic_space(PangoAttrList *al, const char *text, int start, int end, int at, int next,
+                              const PangoLogAttr *after, double size) {
+    /* A digit with a keycap or a selector is not a separate number. */
+    int left = at > start && g_ascii_isalnum(text[at - 1]);
+    int right = next < end && g_ascii_isalnum(text[next]) && after[1].is_cursor_position;
+    if ((!left && !right) || !ideographic_letter(g_utf8_get_char(text + at))) return;
+    int space = (int)lround(size * PANGO_SCALE / 8);
+    /* Pango normally divides letter spacing evenly. For a whole
+       point it rounds each half to whole points. Keep them even. */
+    if (space > 0 && space % (2 * PANGO_SCALE) == PANGO_SCALE) space--;
+    add_text_attr(al, pango_attr_letter_spacing_new((left + right) * space), at, next);
+    if (!inset_class.type) inset_class.type = pango_attr_type_register("isim-inset");
+    add_int_attr(al, &inset_class, (left - right) * space / 2, at, next);
 }
 /* The bundled Adwaita Sans is variable. Match the system font's outlines
    with its optical size and weight axes, independently of the output scale.
    Keep UIFont's public size unchanged. */
 static void system_font(PangoFontDescription *fd, PangoAttrList *al, const char *text, int start, int end,
-                        double size, int weight, int style, double kern, const char *features) {
+                        double size, int weight, int style, int stretch, double kern, const char *features) {
+    char axes[48];
     double scale = MonoScale, line = 1.25;
     if (style & Monospaced) {
         pango_font_description_set_family(fd, have_mono_faces ? "isim UI Mono," SYSTEM_MONO : SYSTEM_MONO);
         pango_font_description_set_weight(fd, weight);
     } else {
-        char axes[48];
-        char family[128];
+        char varied[80], family[128];
         int optical, bold;
         double face = ui_face_size(size, style & RoundedDesign);
         ui_axes(face, weight, &optical, &bold);
         snprintf(axes, sizeof axes, "opsz=%d.%d,wght=%d", optical / 10, optical % 10, bold);
+        if (stretch) {
+            snprintf(varied, sizeof varied, "%s,wdth=%d.%d", axes, stretch / 10, stretch % 10);
+            if (have_ui_faces && (style & Italic))
+                pango_font_description_set_stretch(fd, stretch < 1000 ? PANGO_STRETCH_CONDENSED : PANGO_STRETCH_EXPANDED);
+        }
         pango_font_description_set_family(fd, ui_family(size, weight, style & Italic ? UIItalic : style & RoundedDesign ? UIRounded : UIText, family, sizeof family));
         /* Select the weight on the variable face. Avoid fontconfig
            emboldening it a second time, but still request a bold fallback. */
         pango_font_description_set_weight(fd, weight > 600 ? 600 : weight);
-        pango_font_description_set_variations(fd, axes);
+        pango_font_description_set_variations(fd, stretch ? varied : axes);
         scale = ui_scale(face); line = 2478 / 2048.;
     }
     pango_font_description_set_absolute_size(fd, size * scale * PANGO_SCALE);
@@ -2685,11 +5250,14 @@ static void system_font(PangoFontDescription *fd, PangoAttrList *al, const char 
     struct feature_runs runs = { .from = start, .height = 2444 / 2048. / (scale * line) };
     double spacing = system_spacing(size, style);
     int tabular = (style & (TabularDigits | Monospaced)) == TabularDigits;
+    /* Markup can mention tnum just to turn it off. In that case keep
+       the proportional fallback cells as well as the feature setting. */
+    int arabic_tabular = tabular && !(features && strstr(features, "tnum=0"));
     /* Leave kerning to the face (see ui_kern). Coalesce adjacent clusters with the same spacing:
        every separate attribute is another shaped run. */
     int length = end - start;
+    PangoLogAttr *breaks = NULL;
     if (length && g_utf8_validate(text + start, length, NULL)) {
-        PangoLogAttr *breaks = NULL;
         PangoScriptIter *scripts = NULL;
         PangoScript script = PANGO_SCRIPT_LATIN;
         const char *limit = NULL;
@@ -2716,10 +5284,30 @@ static void system_font(PangoFontDescription *fd, PangoAttrList *al, const char 
                     while (!breaks[++index].is_cursor_position && next < end);
                 }
                 kind = tracking_cluster(text + at, text + next, tabular, script);
-                if (text[at] == ':' && next == at + 1 && at > 0 && raises_colon(text[at - 1])) kind |= TrackRaised;
+                if (!kind && breaks && !kern && !(style & Monospaced))
+                    ideographic_space(al, text, start, end, at, next, breaks + index, size);
+                if (kind == UntrackedDigit && !arabic_tabular) kind = 0;
+                if (text[at] == ':' && next == at + 1 && at > 0) {
+                    const char *prev = g_utf8_prev_char(text + at);
+                    if (prev > text && g_utf8_get_char(prev) == 0xfe0e) prev = g_utf8_prev_char(prev);
+                    if (raises_colon(*prev)) kind |= TrackRaised;
+                }
             }
             if (at != start && previous != kind) {
-                int digit = previous == TrackDigit;
+                /* Synthetic oblique must not shear a colour strike. */
+                if (previous == UntrackedEmoji && (style & Italic))
+                    add_text_attr(al, pango_attr_style_new(PANGO_STYLE_NORMAL), from, at);
+                /* Mono retains its own grid instead of running other_scripts.
+                   Its emoji still need the full cluster, including short keycaps,
+                   in the same cascade and line box used by proportional labels. */
+                if (previous == UntrackedEmoji && (style & Monospaced)) {
+                    int index;
+                    double grow = other_fit(Emoji, weight, &index)->scale * emoji_growth(size) / scale;
+                    add_text_attr(al, pango_attr_family_new(other_families[Emoji]), from, at);
+                    if (fabs(grow - 1) > .001) add_text_attr(al, pango_attr_scale_new(grow), from, at);
+                    add_text_attr(al, pango_attr_line_height_new_absolute((int)lround(2444 / 2048. * size * PANGO_SCALE)), from, at);
+                }
+                int digit = previous == TrackDigit || previous == UntrackedDigit;
                 /* Only digits are tabular: the face's tnum feature would widen spaces and punctuation too. Features, unlike
                    spacing, do not split the run. */
                 const char *own = digit ? "tnum" : previous & TrackRaised ? tabular ? "tnum=0,case" : "case" : tabular ? "tnum=0" : NULL;
@@ -2732,7 +5320,7 @@ static void system_font(PangoFontDescription *fd, PangoAttrList *al, const char 
                 from = at;
             }
             /* the spacing is the same for most kinds, and the letters on either side of a colon kern with it */
-            int spaced = kind < 0 ? -1 : (kind & ~TrackRaised) != 0;
+            int spaced = kind < 0 ? -1 : (kind & (TrackLatin | TrackDigit)) != 0;
             if (at != start && was_spaced != spaced) {
                 double extra = kern + (was_spaced ? spacing : 0);
                 if (extra) add_text_attr(al, pango_attr_letter_spacing_new((int)lround(extra * PANGO_SCALE)), spaced_from, at);
@@ -2745,10 +5333,38 @@ static void system_font(PangoFontDescription *fd, PangoAttrList *al, const char 
             previous = kind;
         }
         if (scripts) pango_script_iter_free(scripts);
-        g_free(breaks);
     }
     feature_run_end(&runs, al, end, 0);
-    if (length && !(style & Monospaced) && g_utf8_validate(text + start, length, NULL)) other_scripts(al, text, start, end, size, scale, weight);
+    /* Fallback and tracking use exactly the same grapheme boundaries. */
+    if (breaks && !(style & Monospaced)) other_scripts(al, text, start, end, size, scale, weight, arabic_tabular, breaks, fd, stretch ? axes : NULL);
+    g_free(breaks);
+}
+/* A direction change inside a label can put a tracked run on a visual
+   edge even though both logical ends use untracked scripts. Pango trims
+   half the spacing from the outer runs after bidi reordering. */
+static double visual_spacing(const PangoLayoutLine *line, double logical) {
+    logical += selector_bearing(line) / (double)PANGO_SCALE;
+    if (!line->runs || !line->runs->next || !line->runs->next->next) return logical;
+    const PangoItem *left = ((PangoGlyphItem *)line->runs->data)->item, *right = left;
+    int joined = 0;
+    for (GSList *r = line->runs; r; r = r->next) {
+        right = ((PangoGlyphItem *)r->data)->item;
+        if (right->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS) return logical;
+        if (right->analysis.script == PANGO_SCRIPT_ARABIC || right->analysis.script == PANGO_SCRIPT_HEBREW ||
+            right->analysis.script == PANGO_SCRIPT_DEVANAGARI) joined = 1;
+    }
+    int start = line->start_index, end = start + line->length;
+    if (MIN(left->offset, right->offset) == start && MAX(left->offset + left->length, right->offset + right->length) == end) return logical;
+    if (!joined && item_fit(left) < SerifFits && item_fit(right) < SerifFits) return logical;
+    double sum = 0;
+    for (int i = 0; i < 2; i++) {
+        const PangoItem *item = i ? right : left;
+        for (GSList *a = item->analysis.extra_attrs; a; a = a->next) {
+            const PangoAttribute *attr = a->data;
+            if (attr->klass->type == PANGO_ATTR_LETTER_SPACING) sum += ((const PangoAttrInt *)attr)->value;
+        }
+    }
+    return .5 * sum / PANGO_SCALE;
 }
 /* Pango leaves out half the letter spacing at either end of a line; UIKit
    counts all of it. In points, for a layout of system text. */
@@ -2766,7 +5382,8 @@ static double end_spacing(PangoLayout *layout) {
         if (start <= last && last < end) sum += spacing->value;
     } while (pango_attr_iterator_next(it));
     pango_attr_iterator_destroy(it);
-    return .5 * sum / PANGO_SCALE;
+    double logical = .5 * sum / PANGO_SCALE;
+    return pango_layout_get_line_count(layout) == 1 ? visual_spacing(pango_layout_get_line_readonly(layout, 0), logical) : logical;
 }
 /* Advance one iterator through the attributed text as the lines are measured. */
 static int spacing_at(PangoAttrIterator *it, int pos) {
@@ -2802,18 +5419,19 @@ static double line_start(PangoLayout *l, const PangoLayoutLine *line, const Pang
     int end = line->start_index + line->length - 1;
     while (end > line->start_index && pango_layout_get_text(l)[end] == ' ') end--;
     double spacing = .5 * (letter_spacing_at(attrs, line->start_index) + letter_spacing_at(attrs, end)) / PANGO_SCALE;
+    if (end == line->start_index + line->length - 1) spacing = visual_spacing(line, spacing);
     return x - ahead * spacing;
 }
 /* UIKit / CoreText includes the trailing break space in a wrapped line's
    measured width (clamped to the offered width), whereas Pango replaces
    trailing break spaces with PANGO_GLYPH_EMPTY and zero advance. */
-static double trailing_space_width(PangoLayout *l, PangoLayoutLine *line) {
-    const char *text = pango_layout_get_text(l);
-    int start = line->start_index, end = start + line->length;
-    if (end <= start || text[end - 1] != ' ') return 0;
-    PangoAttrList *attrs = pango_layout_get_attributes(l);
+static double trailing_space_width(PangoLayoutLine *line, PangoAttrIterator *it, int last, int letter_spacing) {
+    const char *text = pango_layout_get_text(line->layout);
+    int end = line->start_index + line->length;
+    /* Walk forwards with optical_width's iterator. On an all-space line
+       the first space is itself the reference for the hanging spaces. */
     double total = 0;
-    for (int pos = end - 1; pos >= start && text[pos] == ' '; pos--) {
+    for (int pos = last + (text[last] != ' '); pos < end; pos++) {
         for (GSList *r = line->runs; r; r = r->next) {
             PangoGlyphItem *run = r->data;
             if (pos < run->item->offset || pos >= run->item->offset + run->item->length) continue;
@@ -2826,13 +5444,9 @@ static double trailing_space_width(PangoLayout *l, PangoLayoutLine *line) {
                     if (hb && hb_font_get_nominal_glyph(hb, ' ', &gid)) {
                         PangoRectangle glog;
                         pango_font_get_glyph_extents(run->item->analysis.font, gid, NULL, &glog);
-                        int spacing = letter_spacing_at(attrs, pos);
+                        int spacing = spacing_at(it, pos);
                         /* one that hang_spaces or balance_paragraph changed has the spacing of the letter before */
-                        if (spacing <= -glog.width || spacing > glog.width * 4) {
-                            int letter = pos;
-                            while (letter > start && text[letter] == ' ') letter--;
-                            spacing = letter_spacing_at(attrs, letter);
-                        }
+                        if (spacing <= -glog.width || spacing > glog.width * 4) spacing = letter_spacing;
                         total += fmax(0, (glog.width + spacing) / (double)PANGO_SCALE);
                     }
                 }
@@ -2845,7 +5459,7 @@ static double trailing_space_width(PangoLayout *l, PangoLayoutLine *line) {
 }
 static double pixels_up(double v);
 static int pens_away(PangoLayoutLine *line, const struct ui_pens *pens, double *away);
-static int style_pens(struct ui_pens *pens, double size, int weight, int style);
+static int style_pens(struct ui_pens *pens, double size, int weight, int style, int stretch);
 enum { MostPens = 256 };
 /* What a line of system text may be too wide for its layout, in Pango units: the faces hold whole units of the font, so that
    Pango's sum of the advances can be a little more than the exact one that labels measure. */
@@ -2869,6 +5483,25 @@ static int same_lines(PangoLayout *l, double width) {
     return same;
 }
 static double still_fits(double exact, double own) { double width = pixels_up(exact); return own * PANGO_SCALE > width * PANGO_SCALE + WholeUnits ? pixels_up(own) : width; }
+/* When the entire string has known advances, it can be laid out in their sum even
+   if rounding every glyph in the bundled face added up to more than WholeUnits.
+   Check that the shaped line also agrees with that sum (see fit_single_line). */
+static double single_line_width(const char *text, const struct ui_pens *pens) {
+    if (!pens || !have_ui_faces || !(pens->size > 0) || !isfinite(pens->size) ||
+        !text || !*text || strnlen(text, MostPens) >= MostPens || !g_utf8_validate(text, -1, NULL)) return -1;
+    double width = 0;
+    gunichar before = 0;
+    while (*text) {
+        gunichar c = g_utf8_get_char(text);
+        text = g_utf8_next_char(text);
+        if (g_utf8_get_char(text) == 0xfe0e) text = g_utf8_next_char(text);
+        double step = ui_step(pens, before, c, g_utf8_get_char(text));
+        if (step < 0) return -1;
+        width += step;
+        before = c;
+    }
+    return isfinite(width) ? width : -1;
+}
 /* The width of system text, in whole pixels unless `fine`: only strings measure themselves in fractions of one. */
 static double optical_width(PangoLayout *l, double raw_w, double maxw, const struct ui_pens *pens, int fine) {
     if (!(raw_w > 0)) return 0;
@@ -2880,6 +5513,9 @@ static double optical_width(PangoLayout *l, double raw_w, double maxw, const str
         count = pens_away(pango_layout_get_line_readonly(l, 0), pens, away);
         double own = raw_w + end_spacing(l), exact = fmax(0, own + (count ? away[count - 1] / PANGO_SCALE : 0));
         double width = fine ? fmax(exact, own - (WholeUnits - 1.) / PANGO_SCALE) : still_fits(exact, own);
+        double natural = fine ? exact : pixels_up(exact);
+        if (width > natural && count && !pango_layout_is_ellipsized(l) &&
+            fabs(single_line_width(pango_layout_get_text(l), pens) - exact) < 1e-6) width = natural;
         if (maxw > 0) width = fmin(width, maxw);          /* (spaces at the end, a cut letter) */
         if (fine) return width;
         return !rest || (width < rest && same_lines(l, width)) ? width : rest;
@@ -2894,7 +5530,9 @@ static double optical_width(PangoLayout *l, double raw_w, double maxw, const str
         double first = spacing_at(it, start);
         int end = start + line->length - 1;
         while (end > start && pango_layout_get_text(l)[end] == ' ') end--;
-        double es = .5 * (first + spacing_at(it, end)) / PANGO_SCALE;
+        int last = spacing_at(it, end);
+        double es = .5 * (first + last) / PANGO_SCALE;
+        if (end == start + line->length - 1) es = visual_spacing(line, es);
         PangoRectangle box; pango_layout_line_get_extents(line, NULL, &box);
         count = pens_away(line, pens, away);
         double own = (double)box.width / PANGO_SCALE + es, width = fmax(0, own + (count ? away[count - 1] / PANGO_SCALE : 0));
@@ -2904,7 +5542,7 @@ static double optical_width(PangoLayout *l, double raw_w, double maxw, const str
         if (fine) width = fmax(width, own - (WholeUnits - 1.) / PANGO_SCALE);
         double sure = !fine && still_fits(width, own) != pixels_up(width) ? own : width;
         if (next && !next->is_paragraph_start) {
-            double trail = trailing_space_width(l, line);
+            double trail = trailing_space_width(line, it, end, last);
             /* A soft break space on the visual left of an RTL label falls outside the label's width.
                Keep it in the safe width in case laying out again without it changes the breaks. */
             if (fine || line->resolved_dir != PANGO_DIRECTION_RTL)
@@ -2945,6 +5583,16 @@ static int lonely(PangoLayout *layout, const char *text, int begin, PangoLayoutL
     const PangoLogAttr *breaks = pango_layout_get_log_attrs_readonly(layout, &count);
     long at = g_utf8_strlen(text, end);
     do { start = (int)(g_utf8_prev_char(text + start) - text); at--; } while (start > begin && at < count && !breaks[at].is_line_break);
+    /* With one wide letter left, moving just one more can trigger a
+       second move when the label is drawn at its measured width.
+       Form the three-letter line at once if that leaves at least
+       three on the first line and the second break is allowed. */
+    if (letters == 1 && text + start == g_utf8_prev_char(text + end) &&
+        at > 0 && at <= count && breaks[at - 1].is_line_break &&
+        g_utf8_strlen(text + begin, start - begin) >= 4) {
+        const char *prior = g_utf8_prev_char(text + start);
+        if (g_unichar_iswide(g_utf8_get_char(prior))) start = (int)(prior - text);
+    }
     return start > begin ? start : end;
 }
 /* A layout in an app's own font can have no attributes at all; this gives it an empty list, for a copy to change. */
@@ -2963,12 +5611,9 @@ static int exceeds_label_lines(PangoLayout *l) {
 /* iOS keeps a short label's last line from being a lone short word.
    Leave the text and the number of lines as they are. Editable text keeps
    its original break and caret positions. */
-static void balance_paragraph(PangoLayout *layout, const char *text, int index) {
-    need_attrs(layout);
-    PangoLayoutLine *last = pango_layout_get_line_readonly(layout, index + 1);
-    int end = last->start_index, begin = pango_layout_get_line_readonly(layout, index)->start_index;
-    int start = lonely(layout, text, begin, last);
-    if (start == end) return;
+static int balance_paragraph(PangoLayout *layout, const char *text, int index, int begin, PangoLayoutLine *last) {
+    int end = last->start_index, start = lonely(layout, text, begin, last);
+    if (start == end) return 0;
     int lines = pango_layout_get_line_count(layout);
     PangoAttrList *original = pango_attr_list_ref(pango_layout_get_attributes(layout));
     PangoAttrList *attrs = pango_attr_list_copy(original);
@@ -2994,20 +5639,32 @@ static void balance_paragraph(PangoLayout *layout, const char *text, int index) 
     }
     pango_attr_list_unref(original);
     pango_attr_list_unref(attrs);
+    return 1;
 }
 /* each paragraph of two lines on its own */
 static void balance_label(PangoLayout *layout, const char *text) {
     if (strpbrk(text, "\r\t") || pango_layout_is_ellipsized(layout)) return;
+    need_attrs(layout);
+    /* Pango stores lines in a singly linked list. Restart only when a
+       trial break has invalidated the list, keeping the original line limit. */
     int lines = pango_layout_get_line_count(layout);
-    for (int i = 0, next; i < lines; i = next) {
-        for (next = i + 1; next < lines && !pango_layout_get_line_readonly(layout, next)->is_paragraph_start; next++) {}
-        if (next == i + 2) balance_paragraph(layout, text, i);
+    GSList *r = pango_layout_get_lines_readonly(layout);
+    for (int i = 0, next; r && i < lines; i = next) {
+        int begin = ((PangoLayoutLine *)r->data)->start_index;
+        r = r->next;
+        PangoLayoutLine *last = r ? r->data : NULL;
+        for (next = i + 1; r && next < lines && !((PangoLayoutLine *)r->data)->is_paragraph_start; next++) r = r->next;
+        if (next == i + 2 && balance_paragraph(layout, text, i, begin, last))
+            r = g_slist_nth(pango_layout_get_lines_readonly(layout), next);
     }
 }
+static void join_bidi_emoji(PangoLayout *l);
+static PangoLayout *ordered_label(PangoLayout *l);
 /* Set the layout's wrap/ellipsize width. Pango compares shaped glyph advances
    (which already include full letter spacing before post-processing trims half
    at each line end) against this width, so maxw is passed directly. */
 static void text_width(PangoLayout *layout, double maxw, int lines, int optical, int style) {
+    if (optical) join_bidi_emoji(layout);
     if (!(maxw > 0)) return;
     int width = (int)fmin(G_MAXINT - WholeUnits, maxw * PANGO_SCALE) + (optical ? WholeUnits : 0);
     pango_layout_set_width(layout, width);
@@ -3028,8 +5685,8 @@ static void close_ellipsis(PangoLayout *l) {
     PangoAttrList *attrs = pango_layout_get_attributes(l);
     const char *text = pango_layout_get_text(l);
     int end = pango_layout_get_ellipsize(l) == PANGO_ELLIPSIZE_END;
-    for (int i = 0; i < pango_layout_get_line_count(l); i++) {
-        PangoLayoutLine *line = pango_layout_get_line(l, i);          /* not the read-only one, whose extents are kept */
+    for (GSList *lines = pango_layout_get_lines(l); lines; lines = lines->next) {
+        PangoLayoutLine *line = lines->data;          /* not the read-only one, whose extents are kept */
         PangoGlyphItem *run = NULL, *before;
         for (GSList *r = line->runs; r; r = r->next) {
             int closed = 0, letter = 0;                        /* letter: how wide an ideograph before the ellipsis is */
@@ -3044,6 +5701,10 @@ static void close_ellipsis(PangoLayout *l) {
                     if (g_unichar_iswide(g_utf8_get_char(text + before->item->offset + *at))) letter = last->geometry.width;
                 }
             }
+            /* An ellipsis inherits the first hidden character's attributes.
+               It is not an ideographic cell. Restore its own advance even
+               when Pango trimmed the inherited gap at a line edge. */
+            if (item_attr(run->item, inset_class.type)) closed = 1;
             int spacing = closed ? 0 : letter_spacing_at(attrs, run->item->offset);
             for (int k = 0; k < run->glyphs->num_glyphs; k++) {
                 PangoGlyphInfo *g = &run->glyphs->glyphs[k];
@@ -3148,7 +5809,7 @@ static int word_syllables(const char *text, int cut, int *starts, int *from, int
 /* A word that is wider than the text breaks after the last syllable that fits with its hyphen, or where none does after the last
    letter that fits, without one. (Pango would put a hyphen between any two letters. It asks a range of attributes about the
    places inside of it only: one that ends at a syllable leaves the break and the hyphen there.) */
-struct broken_word { int from, end; };
+struct broken_word { int from, end, cuts; };
 static PangoLayoutLine *break_with(PangoLayout *l, PangoAttrList *attrs, const GArray *words, guint next, int i) {
     for (guint k = next; k < words->len; k++) {
         const struct broken_word *w = &g_array_index(words, struct broken_word, k);
@@ -3167,12 +5828,17 @@ static GArray *broken_words(PangoLayout *l) {
     PangoLayout *bare = strstr(text, "\u00a0") || strstr(text, "\u202f") ? pango_layout_copy(l) : NULL;
     if (bare) { break_words(bare); l = bare; }
     GArray *words = g_array_new(FALSE, FALSE, sizeof(struct broken_word));
+    /* Even a word outside Latin may span many lines. Its script and
+       syllables are the same at every break inside it. */
+    int through = 0;
     for (GSList *r = pango_layout_get_lines_readonly(l); r; r = r->next) {
         PangoLayoutLine *line = r->data;
         int cut = line->start_index + line->length, at[64];
-        struct broken_word w;
-        if ((words->len && cut < g_array_index(words, struct broken_word, words->len - 1).end) || !text[cut]) continue;
-        if (word_syllables(text, cut, at, &w.from, &w.end) >= 0) g_array_append_val(words, w);
+        if (cut < through || !text[cut]) continue;
+        struct broken_word w = { 0 };
+        w.cuts = word_syllables(text, cut, at, &w.from, &w.end);
+        through = w.end;
+        if (w.cuts >= 0) g_array_append_val(words, w);
     }
     if (bare) g_object_unref(bare);
     return words;
@@ -3182,6 +5848,14 @@ static GArray *broken_words(PangoLayout *l) {
 static void hyphenate_run(PangoLayout *l, PangoAttrList *all, int offset) {
     const char *text = pango_layout_get_text(l);
     GArray *words = broken_words(l);
+    /* With no candidate syllables, every trial would just suppress the
+       hyphen. Avoid a second layout and a scan of the word for each line. */
+    if (words->len == 1 && !g_array_index(words, struct broken_word, 0).cuts) {
+        const struct broken_word *w = &g_array_index(words, struct broken_word, 0);
+        add_text_attr(all, pango_attr_insert_hyphens_new(FALSE), offset + w->from, offset + w->end);
+        g_array_free(words, TRUE);
+        return;
+    }
     PangoAttrList *kept = pango_layout_get_attributes(l);
     kept = kept ? pango_attr_list_copy(kept) : pango_attr_list_new();
     #define KEEP(attr, from, to) (add_text_attr(kept, attr, from, to), add_text_attr(all, attr, (from) + offset, (to) + offset))
@@ -3190,7 +5864,7 @@ static void hyphenate_run(PangoLayout *l, PangoAttrList *all, int offset) {
     guint n = 0;
     for (int i = 0; n < words->len; line = pango_layout_get_line_readonly(l, i)) {
         struct broken_word *w = &g_array_index(words, struct broken_word, n);                /* from: where its last syllable's break is */
-        if (!line || line->start_index + line->length >= w->end) { KEEP(pango_attr_insert_hyphens_new(FALSE), w->from, w->end); n++; continue; }
+        if (!w->cuts || !line || line->start_index + line->length >= w->end) { KEEP(pango_attr_insert_hyphens_new(FALSE), w->from, w->end); n++; continue; }
         int start = line->start_index, cut = start + line->length, from = MAX(start, w->from), at[64], a, b, tried = 0;
         if (cut > from) for (int k = word_syllables(text, cut, at, &a, &b) - 1; k >= 0 && at[k] > from; k--) {
             if (at[k] > cut) continue;
@@ -3247,6 +5921,12 @@ static void hyphenate(PangoLayout *l) {
         while (!ends_run(b)) b = g_utf8_next_char(b);
         int from = (int)(a - text);
         done = (int)(b - text);
+        /* A single word already laid out on its own needs no substring layout. */
+        if (!from && !text[done] && pango_layout_get_ellipsize(l) == PANGO_ELLIPSIZE_NONE && words->len == 1 && !w->cuts) {
+            all = old ? pango_attr_list_copy(old) : pango_attr_list_new();
+            add_text_attr(all, pango_attr_insert_hyphens_new(FALSE), w->from, w->end);
+            break;
+        }
         PangoLayout *run = pango_layout_copy(l);
         pango_layout_set_ellipsize(run, PANGO_ELLIPSIZE_NONE);
         pango_layout_set_height(run, -1);
@@ -3285,14 +5965,18 @@ static void hang_spaces(PangoLayout *l) {
     const char *text = pango_layout_get_text(l);
     if (pango_layout_get_width(l) <= 0 || !strstr(text, "  ")) return;
     need_attrs(l);
-    for (int i = 0; i + 1 < pango_layout_get_line_count(l); i++) {
-        PangoLayoutLine *next = pango_layout_get_line_readonly(l, i + 1);
-        int from = next->start_index, word = from;
+    GSList *lines = pango_layout_get_lines_readonly(l);
+    for (int i = 1; lines && lines->next; i++) {
+        lines = lines->next;
+        PangoLayoutLine *next = lines->data;
+        int from = next->start_index, word = from, end = from + next->length;
         if (next->is_paragraph_start) continue;
-        while (text[word] && !strchr(" \r\n\t", text[word])) word++;
+        /* The first space must belong to a run on this line. Do not
+           rescan the rest of a long word at every character break. */
+        while (word < end && !strchr(" \r\n\t", text[word])) word++;
+        if (word == from || word == end) continue;
         int behind = (int)strspn(text + word, " ");
-        if (word == from || behind < 2) continue;
-        PangoAttrList *old = pango_attr_list_ref(pango_layout_get_attributes(l)), *attrs = pango_attr_list_copy(old);
+        if (behind < 2) continue;
         const PangoLayoutRun *run = NULL;
         for (GSList *r = next->runs; r && !run; r = r->next) {
             const PangoItem *item = ((PangoLayoutRun *)r->data)->item;
@@ -3301,10 +5985,14 @@ static void hang_spaces(PangoLayout *l) {
         hb_codepoint_t space;
         PangoRectangle own = { 0 };
         if (run && hb_font_get_nominal_glyph(pango_font_get_hb_font(run->item->analysis.font), ' ', &space)) pango_font_get_glyph_extents(run->item->analysis.font, space, NULL, &own);
-        if (own.width > 0) {
-            add_text_attr(attrs, pango_attr_letter_spacing_new(-own.width), word, word + behind - 1);
-            pango_layout_set_attributes(l, attrs);
-            if (i + 1 < pango_layout_get_line_count(l) && pango_layout_get_line_readonly(l, i + 1)->start_index <= from) pango_layout_set_attributes(l, old);
+        if (own.width <= 0) continue;
+        PangoAttrList *old = pango_attr_list_ref(pango_layout_get_attributes(l)), *attrs = pango_attr_list_copy(old);
+        add_text_attr(attrs, pango_attr_letter_spacing_new(-own.width), word, word + behind - 1);
+        pango_layout_set_attributes(l, attrs);
+        lines = g_slist_nth(pango_layout_get_lines_readonly(l), i);
+        if (lines && ((PangoLayoutLine *)lines->data)->start_index <= from) {
+            pango_layout_set_attributes(l, old);
+            lines = g_slist_nth(pango_layout_get_lines_readonly(l), i);
         }
         pango_attr_list_unref(attrs);
         pango_attr_list_unref(old);
@@ -3318,6 +6006,27 @@ static double last_line_width(PangoLayout *l, const struct ui_pens *pens) {
     double away[MostPens];
     int count = pens_away(line, pens, away);
     return box.width + .5 * (letter_spacing_at(attrs, line->start_index) + letter_spacing_at(attrs, line->start_index + MAX(0, line->length - 1))) + (count ? away[count - 1] : 0);
+}
+/* When the exact advances fit but Pango wrapped or truncated, measure the
+   whole line once. Give it just the extra space its rounded advances need.
+   A ligature, fallback or any other disagreement keeps the original break. */
+static void fit_single_line(PangoLayout *l, const struct ui_pens *pens) {
+    int width = pango_layout_get_width(l);
+    if (width <= 0 || !pens || !have_ui_faces || !(pango_layout_is_wrapped(l) || pango_layout_is_ellipsized(l))) return;
+    double exact = single_line_width(pango_layout_get_text(l), pens);
+    if (exact < 0 || exact * PANGO_SCALE > width - WholeUnits + 3) return;
+    PangoLayout *one = pango_layout_copy(l);
+    pango_layout_set_width(one, -1);
+    pango_layout_set_ellipsize(one, PANGO_ELLIPSIZE_NONE);
+    int own; pango_layout_get_size(one, &own, NULL);
+    double room = own + end_spacing(one) * PANGO_SCALE;
+    int agrees = pango_layout_get_line_count(one) == 1 && fabs(last_line_width(one, pens) / PANGO_SCALE - exact) < 1e-6;
+    g_object_unref(one);
+    if (!agrees || room <= width || room > G_MAXINT - WholeUnits) return;
+    int more = (int)ceil(room) + 1 - width;
+    pango_layout_set_width(l, width + more);
+    if (pango_layout_is_wrapped(l) || pango_layout_is_ellipsized(l)) pango_layout_set_width(l, width);
+    else g_object_set_data(G_OBJECT(l), "isim-wider", GINT_TO_POINTER(more + WholeUnits - 3));
 }
 /* Pango chooses the letters before an ellipsis with the spaces that close_ellipsis takes out. Where another letter fits
    without them, take it: a truncated text then has the same letters in the width it reports as in the one it was offered. */
@@ -3355,18 +6064,30 @@ static void label_lines(PangoLayout *l, int lines, int style, const struct ui_pe
     int letters = (style & BreakCharacters) == BreakCharacters;
     if (letters || !(style & Hyphenates)) break_words(l); else hyphenate(l);
     hang_spaces(l);
+    fit_single_line(l, pens);
     if (!letters) { close_ellipsis(l); fit_ellipsis(l, pens); }
 }
 /* iOS's serif design has the line height of its other designs, whatever the host's serif face that stands in for it has. */
 static int serif_design(const char *family, int style) { return (style & OpticalSizing) && family && !strncmp(family, "New York,", 9); }
-/* Faces with the metrics of Times are smaller and narrower than New York at the same size. Drawn 8.5 % larger they have its
-   capitals, its small letters and, to about 1 %, its widths. */
+/* Different fallback ascenders can enlarge a Pango line even with an absolute
+   line height. A uniform label uses the UIFont box for every line, including
+   an empty line after a paragraph break. Spacing only goes between lines. */
+static double serif_top(PangoLayout *l, double size, int line) {
+    return line * (2444 / 2048. * size + pango_layout_get_spacing(l) / (double)PANGO_SCALE);
+}
+static double serif_height(PangoLayout *l, double size) {
+    return serif_top(l, size, pango_layout_get_line_count(l) - 1) + 2444 / 2048. * size;
+}
+/* Times is smaller than New York. At 108.5% of the size its cap height
+   and x-height are close, but upright Latin needs wider lowercase letters. */
 static double serif_scale(const char *family) {
     static double scale;
     if (!family || strncmp(family, "New York,", 9)) return 1;
     if (!scale) {
         PangoFontDescription *fd = pango_font_description_new();
-        pango_font_description_set_family(fd, family);
+        char *cascade = g_strconcat(family, "," SYSTEM_SANS, NULL);
+        pango_font_description_set_family(fd, cascade);
+        g_free(cascade);
         pango_font_description_set_absolute_size(fd, 17 * PANGO_SCALE);
         PangoFont *font = pango_context_load_font(pctx, fd);
         PangoFontDescription *is = font ? pango_font_describe(font) : NULL;
@@ -3378,20 +6099,143 @@ static double serif_scale(const char *family) {
     }
     return scale;
 }
-struct serif_spans { int n, start[64], end[64]; };
-static gboolean serif_span(PangoAttribute *a, void *to) {
-    struct serif_spans *s = to;
-    if (a->klass->type == PANGO_ATTR_FAMILY && s->n < 64 && serif_scale(((PangoAttrString *)a)->value) != 1) {
-        s->start[s->n] = (int)a->start_index; s->end[s->n++] = (int)a->end_index;
-    }
-    return FALSE;
+/* Give an accented letter the corrections of its base. */
+static gunichar serif_base(const char *p) {
+    gunichar c = g_utf8_get_char(p), base, mark;
+    while (c >= 128 && g_unichar_decompose(c, &base, &mark)) c = base;
+    return c;
 }
-static gboolean serif_size(PangoAttribute *a, void *of) {
-    const struct serif_spans *s = of;
-    for (int i = 0; a->klass->type == PANGO_ATTR_SIZE && i < s->n; i++) if (s->start[i] == (int)a->start_index && s->end[i] == (int)a->end_index) {
-        ((PangoAttrSize *)a)->size = (int)lround(((PangoAttrSize *)a)->size * serif_scale("New York,")); break;
+/* Look past accents on either capital, whether precomposed or not.
+   UTF-8 byte neighbours need not be the adjacent base characters. */
+static int serif_next_to_capital(const char *text, int at) {
+    const char *p = g_utf8_next_char(text + at);
+    while (*p && g_unichar_ismark(g_utf8_get_char(p))) p = g_utf8_next_char(p);
+    if (*p && g_unichar_isupper(g_utf8_get_char(p))) return 1;
+    p = text + at;
+    while ((p = g_utf8_find_prev_char(text, p))) {
+        gunichar c = g_utf8_get_char(p);
+        if (!g_unichar_ismark(c)) return g_unichar_isupper(c);
     }
-    return FALSE;
+    return 0;
+}
+/* Times at the right cap height leaves too much space between words and
+   too little for the lowercase bowls and shoulders. Corrections in ems,
+   estimated over Latin body and display text. Keep these in the Pango
+   advances so wrapping, carets and hit testing see the same pens as drawing.
+   The optical size of body text tightens the tracking slightly. */
+static int serif_step(const char *text, int at, gunichar c, double size, int weight, double *extra) {
+    if (c >= 128) return 0;
+    int bold = weight >= 600, semi = weight == 600;
+    int shape = SerifStem;
+    if (g_ascii_isupper(c)) {
+        if (c == 'W') { *extra = -.025; shape = SerifWideCap; }
+        else if (strchr("AVXY", c)) { *extra = -.105; shape = SerifCap; }
+        else if (strchr("EFPRT", c)) { *extra = bold ? -.072 : -.037; shape = SerifCap; }
+        else *extra = semi ? -.062 : -.020;
+        /* Both serifs need their side bearings between consecutive capitals. */
+        if (serif_next_to_capital(text, at)) *extra = fmax(*extra, -.02);
+    } else if (g_ascii_islower(c)) {
+        /* In thousandths of an em. Letters with the same advance in
+           Times can have different widths in the system serif. Semibold
+           keeps its narrower spacing on the shared bold face. */
+        static const struct { const char *letters; int regular, bold, semi; } steps[] = {
+            { "vx",   -29, -15, -33 }, { "yz",  -38, -15, -33 },
+            { "w",     -5,  55,  35 }, { "f",   -31,  20,  -6 },
+            { "ilj",  -15,  20,  -6 }, { "hnm",  72,  55,  37 },
+            { "a",     41,  27,   9 }, { "d",    49,  27,   9 },
+            { "bq",    28,  45,  17 }, { "p",    35,  45,  17 },
+            { "u",     45,  45,  17 }, { "g",     3,  27,  17 },
+            { "k",     16,  27,   9 }, { "r",    46,   5,  -8 },
+            { "t",     48,  20,  -8 }, { "e",    43,  60,  47 },
+            { "o",     35,  65,  47 }, { "s",    49,  65,  47 },
+            { "c",     15,  65,  47 },
+        };
+        /* The serifs on adjacent diagonals can touch at the tighter spacing. */
+        if (c == 'w') shape = SerifWide;
+        else if (strchr("vxy", c)) shape = SerifCompressed;
+        else if (c == 'o') shape = SerifRound;
+        else if (strchr(bold ? "bdgpqr" : "bcdegpq", c)) shape = SerifBowl;
+        else if (strchr(bold ? "zfilj" : "ilj", c)) shape = SerifNarrow;
+        else if (!bold && c == 's') shape = SerifCurve;
+        else if (!strchr("zf", c)) shape = SerifBody;
+        for (unsigned i = 0; i < G_N_ELEMENTS(steps); i++) {
+            if (!strchr(steps[i].letters, c)) continue;
+            *extra = (semi ? steps[i].semi : bold ? steps[i].bold : steps[i].regular) / 1000.;
+            break;
+        }
+    } else if (c == ' ' || c == '.' || c == ',') {
+        *extra = bold ? -.050 : c == ' ' ? -.040 : -.032;
+        shape = -1;
+    } else return 0;
+    if (!bold) {
+        /* The text optical size has wider spacing than the display
+           design. Keep the midpoint at the ordinary body size. */
+        if (g_ascii_isupper(c)) *extra -= .008;
+        *extra -= .0125 * (ui_display(size) - .16);
+    }
+    return shape < 0 ? 0 : SerifFits + (semi ? 2 : bold) * SerifShapes + shape;
+}
+/* Different tracking on neighbouring letters interrupts the fallback
+   face's kerning. Space the top serifs of adjacent diagonals and pull
+   round letters under overhanging shoulders. Apply
+   the adjustment to the second cluster so the first bearing stays put. */
+static double serif_pair(gunichar left, gunichar right) {
+    if (!left || left >= 128 || !right || right >= 128) return 0;
+    /* Adjacent diagonals have serifs at the same height. Keep their
+       tips apart when the glyphs are rasterized at small text sizes. */
+    if (strchr("vwxy", left) && strchr("vwxy", right)) return .040;
+    if (!strchr("acdegoq", right)) return 0;
+    if (strchr("rt", left)) return -.015;
+    if (strchr("vw", left)) return -.020;
+    if (strchr("FPTVWY", left)) return -.040;
+    return 0;
+}
+/* Keep pairs together across colour and decoration changes. Different
+   faces, sizes or weights interrupt kerning. A null run disables it. */
+struct serif_run { int end, weight; double size; gunichar last; };
+/* Coalesce identical attributes. A combining mark stays with its base.
+   Explicit tracking is additional, including on the unadjusted scripts. */
+static void serif_tracking(PangoAttrList *al, const char *text, int start, int end, double size, int weight,
+                           int kern, struct serif_run *run) {
+    if (start >= end || !g_utf8_validate(text + start, end - start, NULL)) return;
+    gunichar previous = run && run->end == start && run->size == size && run->weight == weight ? run->last : 0;
+    int from = start, spacing = 0, fit = 0, base = start;
+    for (int i = start; ; ) {
+        int value = 0, group = 0;
+        if (i < end) {
+            double extra = 0;
+            gunichar c = serif_base(text + i);
+            group = serif_step(text, i, c, size, weight, &extra);
+            if (run) extra += serif_pair(previous, c);
+            previous = c;
+            value = (int)lround(CLAMP(kern + size * extra * PANGO_SCALE, G_MININT, G_MAXINT));
+        }
+        if (value != spacing) {
+            if (spacing) add_text_attr(al, pango_attr_letter_spacing_new(spacing), from, i);
+            spacing = value; from = i;
+        }
+        if (group != fit) {
+            if (fit) add_fit(al, fit, base, i);
+            fit = group; base = i;
+        }
+        if (i == end) break;
+        i = (int)(g_utf8_next_char(text + i) - text);
+        while (i < end && g_unichar_ismark(g_utf8_get_char(text + i))) i = (int)(g_utf8_next_char(text + i) - text);
+    }
+    if (run) *run = (struct serif_run){ end, weight, size, previous };
+}
+/* Pango removes half the first letter's tracking. Restore its intrinsic
+   side bearing on the visual left, leaving any explicit tracking alone. */
+static double serif_lead(const PangoLayoutLine *line, double size) {
+    if (!line->runs) return 0;
+    PangoItem *item = ((PangoGlyphItem *)line->runs->data)->item;
+    int fit = item_fit(item);
+    if (fit < SerifFits || (item->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS)) return 0;
+    int weight = (fit - SerifFits) / SerifShapes;
+    double extra = 0;
+    const char *text = pango_layout_get_text(line->layout);
+    serif_step(text, item->offset, serif_base(text + item->offset), size, weight == 2 ? 600 : weight ? 700 : 400, &extra);
+    return size * extra / 2;
 }
 /* The rounded advances in the bundled face can put a word (or the next
    letter of a long word) on the wrong line. For simple labels compare
@@ -3431,23 +6275,33 @@ static void fit_break(PangoLayout *l, const struct ui_pens *pens, double width) 
     }
 }
 static PangoLayout *layout_for_family(const char *utf8, const char *family, double size, double weight, int style, double maxw, int lines, int align) {
+    int stretch = plain_stretch(family);
+    if (stretch) family = NULL;
+    else if (!family) stretch = box_stretch(align);
     int mono = style & 1;
     int optical = (style & OpticalSizing) && (!family || !*family);
     int is_ui = optical && utf8 && *utf8;
-    PangoLayout *l = pango_layout_new(optical ? optical_ctx : pctx);
+    int serif = serif_design(family, style);
+    double scale = serif_scale(family);
+    int fitted = serif && scale != 1 && !(style & Italic);
+    PangoLayout *l = pango_layout_new(optical || fitted ? optical_ctx : pctx);
     PangoFontDescription *fd = pango_font_description_new();
     char fam[512];
     if (family && *family) snprintf(fam, sizeof fam, "%s,%s", family, mono ? SYSTEM_MONO : SYSTEM_SANS);
     else snprintf(fam, sizeof fam, "%s", mono ? SYSTEM_MONO : SYSTEM_SANS);
     pango_font_description_set_family(fd, fam);
-    pango_font_description_set_absolute_size(fd, size * serif_scale(family) * PANGO_SCALE);
+    pango_font_description_set_absolute_size(fd, size * scale * PANGO_SCALE);
     pango_font_description_set_weight(fd, pango_weight(weight));
     if (style & 2) pango_font_description_set_style(fd, PANGO_STYLE_ITALIC);
-    int serif = serif_design(family, style);
+    if (stretch && !is_ui) {
+        char axes[24]; snprintf(axes, sizeof axes, "wdth=%d.%d", stretch / 10, stretch % 10);
+        pango_font_description_set_variations(fd, axes);
+    }
     if (is_ui || serif || (style & 4)) {
         PangoAttrList *al = pango_attr_list_new();
         if (serif) pango_attr_list_insert(al, pango_attr_line_height_new_absolute((int)lround(2444 / 2048. * size * PANGO_SCALE)));
-        if (is_ui) system_font(fd, al, utf8, 0, (int)strlen(utf8), size, pango_weight(weight), style, 0, NULL);
+        if (fitted && utf8) serif_tracking(al, utf8, 0, (int)strlen(utf8), size, pango_weight(weight), 0, &(struct serif_run){ 0 });
+        if (is_ui) system_font(fd, al, utf8, 0, (int)strlen(utf8), size, pango_weight(weight), style, stretch, 0, NULL);
         else if (style & TabularDigits) pango_attr_list_insert(al, pango_attr_font_features_new("tnum"));
         pango_layout_set_attributes(l, al);
         pango_attr_list_unref(al);
@@ -3457,9 +6311,10 @@ static PangoLayout *layout_for_family(const char *utf8, const char *family, doub
     pango_layout_set_text(l, utf8 ? utf8 : "", -1);
     if (style >> 9) pango_layout_set_spacing(l, (style >> 9) * (PANGO_SCALE / 64));
     set_visual_alignment(l, align);
-    text_width(l, maxw, lines, is_ui, style);
+    if (is_ui) l = ordered_label(l);
+    text_width(l, maxw, lines, is_ui || fitted, style);
     struct ui_pens pens;
-    const struct ui_pens *exact = is_ui && style_pens(&pens, size, pango_weight(weight), style) ? &pens : NULL;
+    const struct ui_pens *exact = is_ui && style_pens(&pens, size, pango_weight(weight), style, stretch) ? &pens : NULL;
     label_lines(l, lines, style, exact);
     if (is_ui && (style & BalanceLabel) && (style & BreakCharacters) != BreakCharacters && lines != 1 && pango_layout_get_width(l) > 0 && !pango_layout_is_ellipsized(l)) {
         if (!(style & Hyphenates)) fit_break(l, exact, maxw);
@@ -3472,8 +6327,10 @@ static double pixels_up(double v) { return ceil(v * px_scale - .0025) / px_scale
 static double pixel(double v) { return floor(v * px_scale + .501) / px_scale; }       /* halves up */
 /* At 10 and 11 pt, system text uses a whole-pixel origin and half-pixel advances. Colour glyphs and decorated runs need Pango's own drawing. */
 enum glyph_placement { GLYPH_WHOLE, GLYPH_HALF };
-static enum glyph_placement glyph_placement(const PangoGlyphItem *run) {
+static enum glyph_placement glyph_placement(const PangoGlyphItem *run, int *fixed) {
     PangoFontDescription *desc = pango_font_describe(run->item->analysis.font);
+    const char *family = pango_font_description_get_family(desc);
+    *fixed = family && !strcmp(family, "isim UI Mono");
     enum glyph_placement between = GLYPH_WHOLE;
     if (pango_font_description_get_size(desc) < 11.5 * px_scale * PANGO_SCALE) between = GLYPH_HALF;
     pango_font_description_free(desc);
@@ -3538,6 +6395,33 @@ static int decorated(const PangoGlyphItem *run) {
 static void show_letters(const PangoGlyphItem *run, double pen, int base) {
     PangoFont *font = run->item->analysis.font;
     const struct other_fit *fit = run_fit(run);
+    unsigned style = fit ? (unsigned)item_fit(run->item) : 0;
+    struct other_fit adjusted;
+    /* Pango scales both axes when condensing a script. Recover the
+       original em from its line-height attribute and undo the change
+       in height alone. Keep the same weight and baseline as at text
+       sizes. The ratio is part of the cached mask's identity. */
+    if (style / 10 == Arabic || style / 10 == ArabicReh) {
+        double size = item_int(run->item, PANGO_ATTR_ABSOLUTE_LINE_HEIGHT) * (2048. / (2444 * PANGO_SCALE));
+        double actual = font_points(font) / fit->scale;
+        if (size > 0 && actual > .9 * size && actual < 1.1 * size) {
+            unsigned restore = (unsigned)lround(size / actual * 16384);
+            double ratio = restore / 16384.;
+            adjusted = *fit;
+            adjusted.tall *= ratio;
+            adjusted.rise *= ratio;
+            adjusted.up *= ratio;
+            adjusted.base *= ratio;
+            adjusted.body *= ratio;
+            fit = &adjusted;
+            style |= restore << 10;
+        }
+    }
+    /* HarfBuzz mark anchors scale vertically along with their outlines. */
+    double y_scale = px_scale;
+    if (fit && (run->item->analysis.script == PANGO_SCRIPT_ARABIC || run->item->analysis.script == PANGO_SCRIPT_HEBREW ||
+                run->item->analysis.script == PANGO_SCRIPT_DEVANAGARI || run->item->analysis.script == PANGO_SCRIPT_THAI))
+        y_scale *= fit->tall;
     GHashTable *masks = font_masks(font);
     int n = run->glyphs->num_glyphs, x0 = G_MAXINT, y0 = G_MAXINT, x1 = G_MININT, y1 = G_MININT;
     struct { const struct mask *m; int x, y; } some[64], *all = n > 64 ? g_malloc((gsize)n * sizeof *some) : some;
@@ -3549,8 +6433,8 @@ static void show_letters(const PangoGlyphItem *run, double pen, int base) {
         all[i].m = NULL;
         pen += g->geometry.width * px_scale / PANGO_SCALE;
         if (g->glyph == PANGO_GLYPH_EMPTY) continue;
-        const struct mask *m = kept_mask(masks, font, g->glyph, fit, quarters & 3);
-        int y = base + (int)lround(g->geometry.y_offset * px_scale / PANGO_SCALE);
+        const struct mask *m = kept_mask(masks, font, g->glyph, fit, quarters & 3, style);
+        int y = base + (int)lround(g->geometry.y_offset * y_scale / PANGO_SCALE);
         if (!m->h || x + m->x >= cx1 || x + m->x + m->w <= cx0 || y + m->y >= cy1 || y + m->y + m->h <= cy0) continue;
         all[i].m = m; all[i].x = x; all[i].y = y;
         x0 = MIN(x0, x + m->x); x1 = MAX(x1, x + m->x + m->w); y0 = MIN(y0, y + m->y); y1 = MAX(y1, y + m->y + m->h);
@@ -3566,56 +6450,419 @@ static void show_letters(const PangoGlyphItem *run, double pen, int base) {
     if (s) cairo_surface_destroy(s);
     if (all != some) g_free(all);
 }
+static int emoji_lift(const PangoGlyphItem *run);
+/* Only take a whole, fitted colour run. Let Pango handle embedded shapes,
+   unknown glyphs, ellipses and mixed runs. Empty selectors carry no ink. */
+static int colour_emoji(const PangoGlyphItem *run) {
+    if (!run->glyphs->num_glyphs || !run->glyphs->glyphs[0].attr.is_color ||
+        !item_attr(run->item, PANGO_ATTR_ABSOLUTE_LINE_HEIGHT) || item_attr(run->item, PANGO_ATTR_SHAPE) ||
+        (run->item->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS)) return 0;
+    for (int i = 1; i < run->glyphs->num_glyphs; i++) {
+        const PangoGlyphInfo *g = run->glyphs->glyphs + i;
+        if (!g->attr.is_color && g->glyph != PANGO_GLYPH_EMPTY) return 0;
+    }
+    return 1;
+}
+static int flag_cluster(const char *p, const char *end) {
+    gunichar c = g_utf8_get_char(p);
+    if (c == 0x1f3f3 || c == 0x1f3f4) return 1;  /* white and black flag sequences */
+    if (c < 0x1f1e6 || c > 0x1f1ff) return 0;
+    const char *next = g_utf8_next_char(p);
+    if (next >= end) return 0;
+    c = g_utf8_get_char(next);
+    return c >= 0x1f1e6 && c <= 0x1f1ff;
+}
+/* A bitmap strike includes transparent margins. Fit its height to the
+   measured cell (roughly 88% ink plus margins, less for landscape flags).
+   Work in layout coordinates, keeping Pango's glyph IDs and positions.
+   Paint neighbours at the same scale together, with bounded scratch space. */
+static void show_bitmap_emoji(const PangoGlyphItem *run, cairo_scaled_font_t *scaled, const char *text, double x, double y) {
+    hb_font_t *hb = pango_font_get_hb_font(run->item->analysis.font);
+    hb_font_extents_t e = { 0 };
+    hb_font_get_h_extents(hb, &e);
+    double height = e.ascender - (double)e.descender, centre = (e.ascender + (double)e.descender) / 2;
+    cairo_glyph_t batch[32];
+    int n = 0;
+    double scale = 1, pen = 0;
+    cairo_translate(cr, x, y);
+    for (int i = 0; i < run->glyphs->num_glyphs; i++) {
+        const PangoGlyphInfo *g = run->glyphs->glyphs + i;
+        double left = pen + g->geometry.x_offset;
+        pen += g->geometry.width;
+        if (g->glyph == PANGO_GLYPH_EMPTY) continue;
+        int flag = flag_cluster(text + run->glyphs->log_clusters[i], text + run->item->length);
+        double advance = hb_font_get_glyph_h_advance(hb, g->glyph);
+        double ratio = height > 0 && advance > 0 ? CLAMP((flag ? .80 : .92) * advance / height, .8, 1.) : 1;
+        if (n && (scale != ratio || n == (int)G_N_ELEMENTS(batch))) {
+            cairo_show_glyphs(cr, batch, n);
+            n = 0;
+        }
+        if (!n) {
+            cairo_scale(cr, ratio / scale, ratio / scale);
+            cairo_set_scaled_font(cr, scaled);
+            scale = ratio;
+        }
+        double unit = scale * PANGO_SCALE;
+        batch[n++] = (cairo_glyph_t){ g->glyph, (left + (1 - scale) * advance / 2) / unit,
+                                     (g->geometry.y_offset - (1 - scale) * centre) / unit };
+    }
+    if (n) cairo_show_glyphs(cr, batch, n);
+}
+static void show_emoji(const PangoGlyphItem *run, const char *text, double x, double y) {
+    PangoFont *font = run->item->analysis.font;
+    y -= (run->y_offset + (double)emoji_lift(run)) / PANGO_SCALE;
+    /* Intrinsic colours bypass the source alpha. Composite the finished
+       run once, including on faces with several overlapping colour layers. */
+    double r, g, b, alpha;
+    if (cairo_pattern_get_rgba(cairo_get_source(cr), &r, &g, &b, &alpha) != CAIRO_STATUS_SUCCESS) alpha = 1;
+    if (alpha <= 0) return;
+    if (alpha < 1 || vibrant_text) {
+        PangoRectangle ink;
+        pango_glyph_string_extents(run->glyphs, font, &ink, NULL);
+        cairo_new_path(cr);
+        cairo_rectangle(cr, x + ink.x / (double)PANGO_SCALE - 2, y + ink.y / (double)PANGO_SCALE - 2,
+                        ink.width / (double)PANGO_SCALE + 4, ink.height / (double)PANGO_SCALE + 4);
+        cairo_clip(cr);
+        cairo_push_group(cr);
+        if (alpha < 1) cairo_set_source_rgb(cr, r, g, b);
+    }
+    cairo_scaled_font_t *scaled = PANGO_IS_CAIRO_FONT(font) && hb_ot_color_has_png(hb_font_get_face(pango_font_get_hb_font(font)))
+        ? pango_cairo_font_get_scaled_font(PANGO_CAIRO_FONT(font)) : NULL;
+    if (scaled && cairo_scaled_font_status(scaled) == CAIRO_STATUS_SUCCESS) {
+        show_bitmap_emoji(run, scaled, text + run->item->offset, x, y);
+    } else {
+        cairo_move_to(cr, x, y);
+        pango_cairo_show_glyph_string(cr, font, run->glyphs);
+    }
+    if (alpha < 1 || vibrant_text) {
+        cairo_pop_group_to_source(cr);
+        mark_intrinsic_alpha(alpha);
+        cairo_paint_with_alpha(cr, alpha);
+    }
+}
+/* Old FriBidi tables treat unassigned pictographs as strong Latin letters.
+   In RTL text this can divide a single emoji into several directional runs.
+   Only when a level change bisects an actual joined colour glyph, ask Pango
+   to shape it separately. Keep the original text, line breaks and indices. */
+static PangoLayout *isolated_run(const PangoGlyphItem *run) {
+    if (!run->glyphs->num_glyphs || run->glyphs->glyphs[0].glyph != PANGO_GLYPH_EMPTY) return NULL;
+    const PangoAttrShape *a = (const PangoAttrShape *)item_attr(run->item, PANGO_ATTR_SHAPE);
+    return a && a->copy_func == ref_emoji_cell && a->logical_rect.width ? a->data : NULL;
+}
+/* Read only the attributes overlapping this cell. Keep the iterator for
+   the next one so an RTL paragraph with many emoji stays linear. */
+static PangoLayout *isolated_emoji(PangoLayout *l, PangoAttrIterator *it, const char *text, int start, int end) {
+    PangoAttrList *attrs = pango_attr_list_new();
+    do {
+        int a, b;
+        pango_attr_iterator_range(it, &a, &b);
+        if (b <= start) continue;
+        if (a >= end) break;
+        GSList *active = pango_attr_iterator_get_attrs(it);
+        for (GSList *r = active; r; r = r->next) {
+            PangoAttribute *attr = r->data;
+            /* Carry an attribute through an intervening paint change once. */
+            if (a > start && attr->start_index < (unsigned)a) pango_attribute_destroy(attr);
+            else add_text_attr(attrs, attr, MAX((int)attr->start_index - start, 0), MIN(attr->end_index, (unsigned)end) - start);
+        }
+        g_slist_free(active);
+        if (b >= end) break;
+    } while (pango_attr_iterator_next(it));
+    PangoLayout *cell = pango_layout_new(optical_ctx);
+    pango_layout_set_font_description(cell, pango_layout_get_font_description(l));
+    pango_layout_set_attributes(cell, attrs);
+    pango_attr_list_unref(attrs);
+    pango_layout_set_text(cell, text + start, end - start);
+    return cell;
+}
+/* Bidi ordering restarts at a paragraph boundary. Keep the same character
+   indices in the original and the neutralized caret representation, even
+   when an object replacement occupies a different number of UTF-8 bytes. */
+static guint8 *emoji_levels(PangoLayout *layout, const char *text) {
+    int chars = pango_layout_get_character_count(layout);
+    if (!chars) return NULL;
+    guint8 *levels = g_new0(guint8, chars);
+    PangoDirection context = pango_context_get_base_dir(pango_layout_get_context(layout));
+    int rtl = context == PANGO_DIRECTION_RTL || context == PANGO_DIRECTION_WEAK_RTL;
+    gboolean automatic = pango_layout_get_auto_dir(layout);
+    const char *p = text;
+    int offset = 0, remaining = (int)strlen(text);
+    while (remaining) {
+        int end, next;
+        if (pango_layout_get_single_paragraph_mode(layout)) end = next = remaining;
+        else pango_find_paragraph_boundary(p, remaining, &end, &next);
+        if (next <= 0 || next > remaining || end < 0 || next < end) { g_free(levels); return NULL; }
+        int count = (int)g_utf8_strlen(p, end);
+        int separator = (int)g_utf8_strlen(p + end, next - end);
+        if (count > chars - offset || separator > chars - offset - count) { g_free(levels); return NULL; }
+        if (count) {
+            PangoDirection base = automatic ? (rtl ? PANGO_DIRECTION_WEAK_RTL : PANGO_DIRECTION_WEAK_LTR)
+                                            : (rtl ? PANGO_DIRECTION_RTL : PANGO_DIRECTION_LTR);
+            G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+            guint8 *part = pango_log2vis_get_embedding_levels(p, end, &base);
+            G_GNUC_END_IGNORE_DEPRECATIONS
+            if (!part) { g_free(levels); return NULL; }
+            memcpy(levels + offset, part, count);
+            g_free(part);
+            if (automatic) rtl = base == PANGO_DIRECTION_RTL;
+        }
+        offset += count + separator;
+        p += next;
+        remaining -= next;
+    }
+    if (offset != chars) { g_free(levels); return NULL; }
+    return levels;
+}
+static int text_pictograph(gunichar c, const char *from, const char *to) {
+    const char *second = g_utf8_next_char(from);
+    return second < to && g_utf8_get_char(second) == 0xfe0e && g_utf8_next_char(second) == to && is_emoji(c);
+}
+static int shape_emoji(PangoLayout *l, PangoAttrIterator *it, const char *text, const char *from, const char *to, PangoAttrList **changed) {
+    PangoLayout *cell = isolated_emoji(l, it, text, from - text, to - text);
+    PangoLayoutLine *line = pango_layout_get_line_readonly(cell, 0);
+    PangoGlyphItem *run = line && line->runs ? line->runs->data : NULL;
+    int text_variant = text_pictograph(g_utf8_get_char(from), from, to);
+    if (!run || line->runs->next || !run->glyphs->num_glyphs ||
+        (text_variant ? !has_outlines(run) : !colour_emoji(run))) {
+        g_object_unref(cell);
+        return 0;
+    }
+    if (!*changed) *changed = pango_attr_list_copy(pango_layout_get_attributes(l));
+    PangoRectangle ink, log;
+    pango_glyph_string_extents(run->glyphs, run->item->analysis.font, &ink, &log);
+    int second = g_utf8_next_char(from) - text;
+    add_text_attr(*changed, pango_attr_shape_new_with_data(&ink, &log, cell, ref_emoji_cell, g_object_unref),
+                  from - text, second);
+    if (second < to - text) {
+        if (text_variant) {
+            /* The selector belongs to the base glyph's face and must
+               not introduce a second advance or letter-spacing step. */
+            PangoFontDescription *face = pango_font_describe(run->item->analysis.font);
+            pango_font_description_unset_fields(face, PANGO_FONT_MASK_SIZE);
+            add_text_attr(*changed, pango_attr_font_desc_new(face), second, to - text);
+            pango_font_description_free(face);
+            add_text_attr(*changed, pango_attr_letter_spacing_new(0), second, to - text);
+        }
+        ink = (PangoRectangle){0};
+        log.width = 0;
+        add_text_attr(*changed, pango_attr_shape_new_with_data(&ink, &log, g_object_ref(cell), ref_emoji_cell, g_object_unref),
+                      second, to - text);
+    }
+    return 1;
+}
+/* Unassigned pictographs are strong L in older bidi tables. They can
+   move past adjacent words, or set the direction of the entire paragraph.
+   For itemization use a known neutral four-byte pictograph, and only when
+   a shape supplies the entire original glyph. This substitution preserves
+   character and UTF-8 offsets. It never reaches the caller's text. */
+static int strong_pictograph(gunichar c) {
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    return c >= 0x1f300 && is_emoji(c) && pango_unichar_direction(c) == PANGO_DIRECTION_LTR;
+    G_GNUC_END_IGNORE_DEPRECATIONS
+}
+static PangoLayout *emoji_display(PangoLayout *l) {
+    const char *text = pango_layout_get_text(l);
+    PangoAttrList *orig = pango_layout_get_attributes(l);
+    if (!orig || pango_layout_get_context(l) != optical_ctx || !strstr(text, "\xf0\x9f")) return NULL;
+    char *neutral = NULL;
+    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+        if (!strong_pictograph(g_utf8_get_char(p))) continue;
+        if (!neutral) neutral = g_strdup(text);
+        g_unichar_to_utf8(0x1f44b, neutral + (p - text));
+    }
+    if (!neutral) return NULL;
+    /* Pango gives the paragraphs before the first directional letter the
+       direction of that later letter. If it is right to left, their own
+       pictographs keep them left to right, so leave those in place. */
+    int lead = 0, length = (int)strlen(text);
+    PangoDirection first = PANGO_DIRECTION_NEUTRAL;
+    if (!pango_layout_get_single_paragraph_mode(l)) while (lead < length) {
+        int end, next;
+        pango_find_paragraph_boundary(text + lead, length - lead, &end, &next);
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        first = pango_find_base_dir(neutral + lead, end);
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        if (first != PANGO_DIRECTION_NEUTRAL || next <= 0) break;
+        lead += next;
+    }
+    if (first == PANGO_DIRECTION_RTL) memcpy(neutral, text, lead);
+    else lead = 0;
+    guint8 *levels = emoji_levels(l, text), *after = emoji_levels(l, neutral);
+    const PangoLogAttr *breaks = pango_layout_get_log_attrs_readonly(l, NULL);
+    int different = 0, count = pango_layout_get_character_count(l);
+    if (levels && after) for (int i = 0; i < count; i++) {
+        if (levels[i] == after[i]) continue;
+        /* Reversing a single grapheme between runs at lower levels
+           leaves it in the same place relative to the words around it. */
+        int low = MIN(levels[i], after[i]), next = i + 1;
+        while (next < count && !breaks[next].is_cursor_position &&
+               levels[next] == levels[i] && after[next] == after[i]) next++;
+        if (!breaks[i].is_cursor_position || !breaks[next].is_cursor_position ||
+            (i && MAX(levels[i - 1], after[i - 1]) > low) ||
+            (next < count && MAX(levels[next], after[next]) > low)) {
+            different = 1;
+            break;
+        }
+        i = next - 1;
+    }
+    g_free(levels);
+    g_free(after);
+    if (!different) { g_free(neutral); return NULL; }
+
+    PangoAttrList *changed = NULL;
+    PangoAttrIterator *it = pango_attr_list_get_iterator(orig);
+    int i = 0, replaced = 0;
+    for (const char *p = text; *p; i++, p = g_utf8_next_char(p)) {
+        if (p < text + lead || !strong_pictograph(g_utf8_get_char(p))) continue;
+        const char *from = p, *to = p;
+        int left = i;
+        while (left && !breaks[left].is_cursor_position) { from = g_utf8_prev_char(from); left--; }
+        do { to = g_utf8_next_char(to); i++; } while (*to && !breaks[i].is_cursor_position);
+        p = g_utf8_prev_char(to);
+        i--;
+        int a, b;
+        do {
+            pango_attr_iterator_range(it, &a, &b);
+            if (b > from - text) break;
+        } while (pango_attr_iterator_next(it));
+        const PangoAttrShape *shape = (const PangoAttrShape *)pango_attr_iterator_get(it, PANGO_ATTR_SHAPE);
+        int fitted = shape ? shape->copy_func == ref_emoji_cell : shape_emoji(l, it, text, from, to, &changed);
+        if (fitted) replaced = 1;
+        else memcpy(neutral + (from - text), from, to - from);
+    }
+    pango_attr_iterator_destroy(it);
+    PangoLayout *out = NULL;
+    if (replaced) {
+        out = pango_layout_copy(l);
+        pango_layout_set_text(out, neutral, -1);
+        if (changed) pango_layout_set_attributes(out, changed);
+        if ((text_base_dir(text) == PANGO_DIRECTION_RTL) != (text_base_dir(neutral) == PANGO_DIRECTION_RTL)) {
+            PangoAlignment align = pango_layout_get_alignment(l);
+            if (align != PANGO_ALIGN_CENTER) pango_layout_set_alignment(out, align == PANGO_ALIGN_LEFT ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT);
+        }
+        g_object_set_data(G_OBJECT(out), "isim-wider", g_object_get_data(G_OBJECT(l), "isim-wider"));
+    }
+    if (changed) pango_attr_list_unref(changed);
+    g_free(neutral);
+    return out;
+}
+/* Labels own a transient layout. TextKit instead keeps the original
+   layout and caches its visual counterpart by layout and context serial. */
+static PangoLayout *ordered_label(PangoLayout *l) {
+    PangoLayout *out = emoji_display(l);
+    if (!out) return l;
+    g_object_unref(l);
+    return out;
+}
+static void join_bidi_emoji(PangoLayout *l) {
+    const char *text = pango_layout_get_text(l);
+    if (!strstr(text, "\xf0\x9f") || (!strstr(text, "\u200d") && !strstr(text, "\xf0\x9f\x8f"))) return;
+    guint serial = pango_layout_get_serial(l);
+    if (GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(l), "isim-joined-emoji")) == serial) return;
+    guint8 *levels = emoji_levels(l, text);
+    if (!levels) return;
+    PangoAttrList *orig = pango_layout_get_attributes(l), *changed = NULL;
+    const PangoLogAttr *breaks = NULL;
+    PangoAttrIterator *it = NULL;
+    const char *p = text;
+    for (int i = 0; *p; i++, p = g_utf8_next_char(p)) {
+        if (!i || levels[i] == levels[i - 1]) continue;
+        if (!breaks) breaks = pango_layout_get_log_attrs_readonly(l, NULL);
+        if (breaks[i].is_cursor_position) continue;
+        const char *from = p, *to = p;
+        int left = i, right = i;
+        while (left && !breaks[left].is_cursor_position) { from = g_utf8_prev_char(from); left--; }
+        while (*to && !breaks[right].is_cursor_position) { to = g_utf8_next_char(to); right++; }
+        if (cluster_presentation(g_utf8_get_char(from), from, to) != Emoji || !orig) continue;
+        p = g_utf8_prev_char(to);
+        i = right - 1;
+        if (!it) it = pango_attr_list_get_iterator(orig);
+        shape_emoji(l, it, text, from, to, &changed);
+    }
+    if (it) pango_attr_iterator_destroy(it);
+    g_free(levels);
+    if (changed) {
+        pango_layout_set_attributes(l, changed);
+        pango_attr_list_unref(changed);
+    }
+    g_object_set_data(G_OBJECT(l), "isim-joined-emoji", GUINT_TO_POINTER(pango_layout_get_serial(l)));
+}
+static int own_paint(const PangoGlyphItem *run, int normal, int optical) {
+    return (normal && has_outlines(run)) || (optical && (colour_emoji(run) || isolated_run(run)));
+}
 static void offset_emoji(PangoLayoutLine *line, int direction);
-/* Draws a line of text on whole pixels. Pango only draws what has no outlines and the decorations, and everything where
-   the text is turned, scaled or not drawn as pixels. */
+/* Keep Pango in charge of decorations, unsupported faces and transformed
+   outlines. Position fitted strikes in the layout's coordinate system. */
 static void show_line(PangoLayoutLine *line, double x, double y) {
     cairo_matrix_t m; cairo_get_matrix(cr, &m);
     int letters = 0, rest = 0;
-    if (cairo_surface_get_type(cairo_get_group_target(cr)) == CAIRO_SURFACE_TYPE_IMAGE && !m.xy && !m.yx && fabs(m.xx - px_scale) < 1e-6 && fabs(m.yy - px_scale) < 1e-6)
+    int optical = pango_layout_get_context(line->layout) == optical_ctx;
+    int normal = cairo_surface_get_type(cairo_get_group_target(cr)) == CAIRO_SURFACE_TYPE_IMAGE &&
+                 !m.xy && !m.yx && fabs(m.xx - px_scale) < 1e-6 && fabs(m.yy - px_scale) < 1e-6;
+    if (normal || optical)
         for (GSList *r = line->runs; r; r = r->next) {
-            int own = has_outlines(r->data);
+            int own = own_paint(r->data, normal, optical);
             if (own) letters += ((PangoGlyphItem *)r->data)->glyphs->num_glyphs;
             if (!own || decorated(r->data)) rest = 1;
         }
     if (rest || !letters) {
         PangoGlyph *kept = letters ? g_new(PangoGlyph, letters) : NULL;
         int n = 0;
-        for (GSList *r = line->runs; kept && r; r = r->next) if (has_outlines(r->data)) {
+        for (GSList *r = line->runs; kept && r; r = r->next) if (own_paint(r->data, normal, optical)) {
             PangoGlyphString *s = ((PangoGlyphItem *)r->data)->glyphs;
             for (int i = 0; i < s->num_glyphs; i++) { kept[n++] = s->glyphs[i].glyph; s->glyphs[i].glyph = PANGO_GLYPH_EMPTY; }
         }
         cairo_move_to(cr, x, y);
         /* Emoji alignment is in layout coordinates, even when a transform rules out pixel snapping. */
-        int optical = pango_layout_get_context(line->layout) == optical_ctx;
         if (optical) offset_emoji(line, -1);
         pango_cairo_show_layout_line(cr, line);
         if (optical) offset_emoji(line, 1);
         n = 0;
-        for (GSList *r = line->runs; kept && r; r = r->next) if (has_outlines(r->data)) {
+        for (GSList *r = line->runs; kept && r; r = r->next) if (own_paint(r->data, normal, optical)) {
             PangoGlyphString *s = ((PangoGlyphItem *)r->data)->glyphs;
             for (int i = 0; i < s->num_glyphs; i++) s->glyphs[i].glyph = kept[n++];
         }
         g_free(kept);
     }
     if (!letters) return;
-    double pen = x * m.xx + m.x0;
+    double pen = x * m.xx + m.x0, emoji_x = x;
     int base = (int)lround(y * m.yy + m.y0);
     for (GSList *r = line->runs; r; r = r->next) {
         const PangoGlyphItem *run = r->data;
-        if (has_outlines(run)) {
+        PangoLayout *cell = optical ? isolated_run(run) : NULL;
+        if (normal && has_outlines(run)) {
             cairo_save(cr);
             run_colour(run);
             cairo_identity_matrix(cr);
             show_letters(run, pen, base);
             cairo_restore(cr);
+        } else if (optical && (cell || colour_emoji(run))) {
+            const PangoGlyphItem *ink = cell ? pango_layout_get_line_readonly(cell, 0)->runs->data : run;
+            cairo_save(cr);
+            run_colour(run);
+            /* A separately shaped glyph inherits the snapped pen of its
+               layout cell. Its own glyph offsets still belong to the ink. */
+            double dx = cell ? run->glyphs->glyphs[0].geometry.x_offset : 0;
+            double x0 = emoji_x + (run->start_x_offset + dx) / PANGO_SCALE;
+            if (cell && !colour_emoji(ink)) {
+                if (normal) {
+                    cairo_identity_matrix(cr);
+                    show_letters(ink, pen + dx * px_scale / PANGO_SCALE, base);
+                } else {
+                    cairo_move_to(cr, x0, y);
+                    pango_cairo_show_layout_line(cr, pango_layout_get_line_readonly(cell, 0));
+                }
+            } else show_emoji(ink, pango_layout_get_text(cell ? cell : line->layout), x0, y);
+            cairo_restore(cr);
         }
-        pen += pango_glyph_string_get_width(run->glyphs) * px_scale / PANGO_SCALE;
+        int width = pango_glyph_string_get_width(run->glyphs);
+        pen += width * px_scale / PANGO_SCALE;
+        emoji_x += (width + (double)run->start_x_offset + run->end_x_offset) / PANGO_SCALE;
     }
 }
-/* A colour emoji's centre sits about a third of the text size above the baseline. Its
-   advance determines the fallback face's size, so the bitmap can sit too low in display
-   text. Lift only the ink, leaving the line height, advance and larger body emoji alone. */
+/* Centre colour ink on the capitals. A bitmap strike can sit high in
+   small text and low in display text. Adjust both directions without
+   moving the baseline, caret or fitted line box. */
 static int emoji_lift(const PangoGlyphItem *run) {
     if (!run->glyphs->num_glyphs || !run->glyphs->glyphs[0].attr.is_color) return 0;
     for (GSList *a = run->item->analysis.extra_attrs; a; a = a->next) {
@@ -3624,7 +6871,7 @@ static int emoji_lift(const PangoGlyphItem *run) {
         hb_font_extents_t ext;
         if (!hb_font_get_h_extents(pango_font_get_hb_font(run->item->analysis.font), &ext)) break;
         double em = ((PangoAttrInt *)attr)->value * (2048. / 2444);
-        return (int)lround(fmax(0, em / 3 - (ext.ascender + (double)ext.descender) / 2));
+        return (int)lround((em * (1443. / 2048) - ext.ascender - ext.descender) / 2);
     }
     return 0;
 }
@@ -3650,28 +6897,39 @@ static void snap_undo(PangoLayoutLine *line) {
     }
     snapped.n = 0;
 }
-static int style_pens(struct ui_pens *pens, double size, int weight, int style) {
+static int style_pens(struct ui_pens *pens, double size, int weight, int style, int stretch) {
     if (style & Monospaced) return 0;
     ui_pens_for(pens, size, weight, style & Italic ? UIItalic : style & RoundedDesign ? UIRounded : UIText, (style & TabularDigits) != 0);
+    /* Scale only the em used for advances and kerning. Keep optical size and point tracking. */
+    if (stretch) pens->size *= stretch / 1000.;
     return 1;
 }
 /* How far each letter's exact pen is from where the layout has it, in Pango units: the faces hold whole units of the font.
-   Returns how many letters that is known for. */
+   Returns one offset per glyph and, when the entire line is known, one for its end after the last glyph. */
 static int pens_away(PangoLayoutLine *line, const struct ui_pens *pens, double *away) {
     if (!pens || line->length >= MostPens) return 0;
     const char *text = pango_layout_get_text(line->layout);
     double at = 0, exact = 0, last = 0;
     gunichar earlier = 0, before = 0;
-    int count = 0;
+    int count = 0, complete = 1;
     for (GSList *r = line->runs; r; r = r->next) {
         PangoGlyphItem *run = r->data;
         for (int i = 0; i < run->glyphs->num_glyphs && count < MostPens; i++) {
             const PangoGlyphInfo *g = &run->glyphs->glyphs[i];
             gunichar c = run->item->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS ? 0x2026 : g_utf8_get_char(text + run->item->offset + run->glyphs->log_clusters[i]);
+            /* An invisible selector has no pen of its own. Keep the base
+               for the next kerning pair, retaining one offset per glyph. */
+            if (g->glyph == PANGO_GLYPH_EMPTY && !g->geometry.width && (c == 0xfe0e || c == 0xfe0f)) {
+                if (!r->next && i + 1 == run->glyphs->num_glyphs) at += selector_bearing(line);
+                away[count] = count ? away[count - 1] : 0;
+                count++;
+                continue;
+            }
             double now = at + g->geometry.x_offset, step = before ? ui_step(pens, earlier, before, c) * PANGO_SCALE : -1;
             double kern = !pens->tabular && ui_raised_colon(earlier, before, c) ? ui_raised_kern(pens, c) * PANGO_SCALE : 0, off = fabs(step - (now - last));
             /* a letter of another font, or with spacing of its own, is where the layout puts it */
             int known = step >= 0 && fmin(off, fabs(step - kern - (now - last))) <= .1 * PANGO_SCALE / px_scale;
+            if (count && !known) complete = 0;
             exact += known ? step : now - last;
             last = now;
             away[count++] = exact - now;
@@ -3679,7 +6937,26 @@ static int pens_away(PangoLayoutLine *line, const struct ui_pens *pens, double *
             earlier = before; before = c;
         }
     }
+    /* The last glyph has no following origin to compare against. Pango omitted half
+       the tracking at either end, which the caller puts back when measuring. As
+       between letters, keep the layout's advance for a different face or spacing. */
+    if (complete && count && count < MostPens && line->resolved_dir == PANGO_DIRECTION_LTR) {
+        double step = ui_step(pens, earlier, before, 0) * PANGO_SCALE;
+        double own = at - last + round(pens->tracking * PANGO_SCALE);
+        if (step >= 0 && fabs(step - own) <= .1 * PANGO_SCALE / px_scale)
+            away[count++] = exact - last + step - own;
+    }
     return count;
+}
+/* Square fallback faces keep their original cell advance when we add
+   weight. Alternating rounded advances can close the smaller gaps
+   between the thicker stems. Snap the start once and let the quarter-
+   pixel masks in show_letters preserve the spacing of the whole run. */
+static int expanded_cells(const PangoGlyphItem *run) {
+    int id = item_fit(run->item), face = id / 10;
+    if (id % 10 <= 4 || (face != Ideographs && face != Kana && face != Syllables)) return 0;
+    const struct other_fit *fit = run_fit(run);
+    return (fit->across > 0 || fit->up > 0) && has_outlines(run);
 }
 static void snap_glyphs(PangoLayoutLine *line, double x, double ahead, const struct ui_pens *pens) {
     double unit = PANGO_SCALE / px_scale, pen = x * PANGO_SCALE, away[MostPens];
@@ -3688,23 +6965,42 @@ static void snap_glyphs(PangoLayoutLine *line, double x, double ahead, const str
     int n = 0, all = 0;
     snapped.n = 0;
     for (GSList *r = line->runs; r; r = r->next) all += ((PangoGlyphItem *)r->data)->glyphs->num_glyphs;
+    /* A fully measured line starting at the left edge has no Pango rounding in
+       its pen positions. Even a fraction just below a pixel belongs to its left. */
+    int precise = count > all && !ahead;
     if (all > snapped.room) {
         int *by = realloc(snapped.by, 2 * (size_t)all * sizeof *by);
         if (!by) return;
         snapped.by = by; snapped.room = 2 * all;
     }
+    int cells = 0;
+    double cell_offset = 0;
     for (GSList *r = line->runs; r; r = r->next) {
         PangoGlyphItem *run = r->data;
-        enum glyph_placement between = glyph_placement(run);
+        int fixed;
+        enum glyph_placement between = glyph_placement(run, &fixed);
+        /* Pango divides a cell's extra space between both bearings.
+           Shift its ink to put the gap on the requested side, unless
+           the line break already removed the leading half. */
+        int inset = run->item->offset == line->start_index || (run->item->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS)
+            ? 0 : item_int(run->item, inset_class.type);
+        /* Fixed cells have an integral advance in Pango units at integral point sizes. They can
+           land just below a pixel, so skip the tolerance used for rounded proportional advances. */
+        double tolerance = precise || fixed ? 1e-8 : .02;
+        int next_cells = between == GLYPH_WHOLE && expanded_cells(run);
+        if (next_cells && !cells) cell_offset = floor(pen / unit + tolerance) * unit - pen;
+        cells = next_cells;
         for (int i = 0; i < run->glyphs->num_glyphs; i++, n++) {
             PangoGlyphGeometry *g = &run->glyphs->glyphs[i].geometry;
             double at = pen + g->x_offset, real = n < count ? at + away[n] - ahead * error : at;
+            real += inset;
             double target = real;
-            if (between == GLYPH_HALF) {
+            if (cells) target += cell_offset;
+            else if (between == GLYPH_HALF) {
                 if (!n) lean = floor(real / unit + .02) * unit - real;
-                target = floor((real + lean) / unit * 2 + .02) * unit / 2;
+                target = floor((real + lean) / unit * 2 + tolerance) * unit / 2;
             } else if (between == GLYPH_WHOLE) {
-                target = floor(real / unit + (n < count ? .002 : .02)) * unit;
+                target = floor(real / unit + (n < count && !precise ? .002 : tolerance)) * unit;
             }
             snapped.by[n] = (int)lround(target - at);
             g->x_offset += snapped.by[n];
@@ -3740,15 +7036,48 @@ static void measure_context(void) {
     pango_cairo_update_context(mcr, pctx);
     sync_optical_context(mcr, 1);
 }
+/* Keep just the dimensions of recently measured short system labels. No
+   layout, guest pointer or font is retained. Intermediate optical sizes can
+   pick a different nearest face after the slots fill, so only cache faces
+   with a guaranteed slot (see ui_family). */
+struct label_size {
+    guint serial;
+    double scale, size, maxw, width, height;
+    int weight, style, lines;
+    char text[128];
+};
 ISIM_GUEST_ABI void isim_text_measure_f(const char *utf8, const char *family, double size, double weight, int mono, double maxw, int lines, double *w, double *h) {
+    static _Thread_local struct label_size labels[32];
+    static _Thread_local unsigned next_label;
     measure_context();
+    guint serial = 0;
+    int stable = size <= 17 || size >= 28 || (mono & Monospaced) || (mono & (Italic | RoundedDesign)) == RoundedDesign;
+    if (stable && (mono & OpticalSizing) && (!family || !*family) && utf8 && *utf8 && w != h && strnlen(utf8, sizeof labels[0].text) < sizeof labels[0].text) {
+        serial = pango_context_get_serial(optical_ctx);      /* includes changes to the font map */
+        for (unsigned i = 0; i < G_N_ELEMENTS(labels); i++) {
+            const struct label_size *v = &labels[i];
+            if (v->serial == serial && v->scale == px_scale && v->size == size && v->maxw == maxw &&
+                v->weight == pango_weight(weight) && v->style == mono && v->lines == lines && !strcmp(v->text, utf8)) {
+                *w = v->width; *h = v->height;
+                return;
+            }
+        }
+    }
     PangoLayout *l = layout_for_family(utf8, family, size, weight, mono, maxw, lines, 0);
     PangoRectangle log; pango_layout_get_extents(l, NULL, &log);
     *w = (double)log.width / PANGO_SCALE; *h = (double)log.height / PANGO_SCALE;
-    if (pango_layout_get_context(l) == optical_ctx) {          /* UIKit rounds up to whole pixels */
+    if (serif_design(family, mono)) {
+        *w = optical_width(l, *w, maxw, NULL, 0);
+        *h = pixels_up(serif_height(l, size));
+    } else if (pango_layout_get_context(l) == optical_ctx) {          /* UIKit rounds up to whole pixels */
         struct ui_pens pens;
-        *w = optical_width(l, *w, maxw, utf8 && *utf8 && style_pens(&pens, size, pango_weight(weight), mono) ? &pens : NULL, 0); *h = pixels_up(*h - lines_excess(l, size, 1));
-    } else { *w = ceil(*w); *h = serif_design(family, mono) ? pixels_up(*h) : ceil(*h); }
+        *w = optical_width(l, *w, maxw, utf8 && *utf8 && style_pens(&pens, size, pango_weight(weight), mono, plain_stretch(family)) ? &pens : NULL, 0); *h = pixels_up(*h - lines_excess(l, size, 1));
+    } else { *w = ceil(*w); *h = ceil(*h); }
+    if (serial && g_utf8_validate(utf8, -1, NULL)) {
+        struct label_size *v = &labels[next_label++ % G_N_ELEMENTS(labels)];
+        *v = (struct label_size){ serial, px_scale, size, maxw, *w, *h, pango_weight(weight), mono, lines, { 0 } };
+        g_strlcpy(v->text, utf8, sizeof v->text);
+    }
     g_object_unref(l);
 }
 ISIM_GUEST_ABI void isim_text_end_point_f(const char *utf8, const char *family, double size, double weight, int mono, double maxw, double *x, double *y) {
@@ -3763,9 +7092,18 @@ ISIM_GUEST_ABI void isim_text_end_point_f(const char *utf8, const char *family, 
         pango_layout_index_to_line_x(l, end, 0, &line, &line_x);
         /* Like line_start, draw_box places every left-aligned line at zero in a fixed width.
            index_to_pos includes Pango's paragraph offset when the direction changes. */
-        if (pango_layout_get_context(l) == optical_ctx && pango_layout_get_width(l) >= 0) *x = line_x / (double)PANGO_SCALE;
+        int serif = serif_design(family, mono);
+        if ((serif || pango_layout_get_context(l) == optical_ctx) && pango_layout_get_width(l) >= 0) *x = line_x / (double)PANGO_SCALE;
+        if (serif) *y = serif_top(l, size, line);
+        else if (pango_layout_get_context(l) == optical_ctx) {
+            if (line) line_metrics(l, size, 1, NULL, y);
+            else *y = 0;
+        }
         const PangoLayoutLine *last = pango_layout_get_line_readonly(l, line);
-        if (*x > 0 && last && last->length) *x += .5 * (letter_spacing_at(attrs, last->start_index) + letter_spacing_at(attrs, end - 1)) / PANGO_SCALE;
+        if (*x > 0 && last && last->length) {
+            double spacing = .5 * (letter_spacing_at(attrs, last->start_index) + letter_spacing_at(attrs, end - 1)) / PANGO_SCALE;
+            *x += visual_spacing(last, spacing);
+        }
     }
     g_object_unref(l);
 }
@@ -3816,6 +7154,13 @@ static void text_bitmap_end(struct text_bitmap *t) {
     cairo_save(cr);
     cairo_translate(cr, t->left, t->corner + t->tall * (t->top - t->corner));
     cairo_scale(cr, 1 / px_scale, t->tall / px_scale);
+    /* Move colour coverage with a scaled, rotated or subpixel text layer. */
+    cairo_surface_t *mask = vibrant_text ? isim_host_intrinsic_mask(t->surface) : NULL;
+    if (mask) {
+        cairo_set_source_surface(cr, mask, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+        mark_intrinsic();
+    }
     cairo_set_source_surface(cr, t->surface, 0, 0);
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
     cairo_paint(cr);
@@ -3838,15 +7183,71 @@ static void text_ink_end(int ink) {
     isim_host_pop_ink(ink);
     cairo_restore(cr);
 }
+/* Place the baseline at UIFont's ascent, independent of the substitute face. */
+static double serif_baseline(PangoLayout *l, double size, int line) {
+    /* With explicit line spacing, each line is offset from the first
+       snapped baseline. Rounding the cumulative offset up once prevents
+       downward drift in a long paragraph. */
+    double top = serif_top(l, size, line), ascent = 1950 / 2048. * size;
+    return pango_layout_get_spacing(l) > 0 ? pixel(ascent) + pixels_up(top) : pixel(top + ascent);
+}
+static void draw_serif(PangoLayout *l, double x, double y, double size, int align) {
+    PangoLayoutIter *it = pango_layout_get_iter(l);
+    double ahead = align == 1 ? .5 : align == 2;
+    int n = 0;
+    do {
+        PangoRectangle box; pango_layout_iter_get_line_extents(it, NULL, &box);
+        PangoLayoutLine *line = pango_layout_iter_get_line_readonly(it);
+        double left = x + line_start(l, line, &box, ahead), baseline = y + serif_baseline(l, size, n++);
+        if (pango_layout_get_context(l) == optical_ctx) show_line(line, left + serif_lead(line, size), baseline);
+        else {
+            cairo_move_to(cr, left, baseline);
+            pango_cairo_show_layout_line(cr, line);
+        }
+    } while (pango_layout_iter_next_line(it));
+    pango_layout_iter_free(it);
+}
+/* Direct system text can contain a colour symbol or an isolated
+   emoji cell as well. Give those the same ink and alpha as TextKit. */
+static int has_colour_run(PangoLayout *l) {
+    if (pango_layout_get_context(l) != optical_ctx) return 0;
+    for (GSList *p = pango_layout_get_lines_readonly(l); p; p = p->next)
+        for (GSList *r = ((PangoLayoutLine *)p->data)->runs; r; r = r->next)
+            if (colour_emoji(r->data) || isolated_run(r->data)) return 1;
+    return 0;
+}
+ISIM_GUEST_ABI void isim_tl_draw(void *t, double x, double y, const double *rgba);
 ISIM_GUEST_ABI void isim_text_draw_f(const char *utf8, const char *family, double x, double y, double w, double size, double weight, int mono, int align, int lines, const double *rgba) {
     if (!pctx) text_context(cr);
     pango_cairo_update_context(cr, pctx);
     if (mono & OpticalSizing) sync_optical_context(cr, 0);
     PangoLayout *l = layout_for_family(utf8, family, size, weight, mono, w, lines, align);
     cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
-    cairo_move_to(cr, x, y);
-    pango_cairo_show_layout(cr, l);
+    if (serif_design(family, mono)) draw_serif(l, x, y, size, align);
+    else if (has_colour_run(l)) isim_tl_draw(l, x, y, rgba);
+    else {
+        cairo_move_to(cr, x, y);
+        pango_cairo_show_layout(cr, l);
+    }
     g_object_unref(l);
+}
+static double snapped_baseline(double y) { return floor(y * px_scale + .5065) / px_scale; }
+/* The system's heavier title stroke is about three fifths of a weight step.
+   Use the same variable face so the shaped glyph indices remain valid. */
+static void show_graded_line(PangoLayoutLine *line, double x, double y, double size, int weight) {
+    PangoContext *ctx = pango_layout_get_context(line->layout);
+    g_autoptr(PangoFont) nominal = pango_context_load_font(ctx, pango_layout_get_font_description(line->layout));
+    g_autoptr(PangoFontDescription) fd = pango_font_description_new();
+    g_autoptr(PangoAttrList) attrs = pango_attr_list_new();
+    system_font(fd, attrs, "", 0, 0, size, weight + 60, OpticalSizing, 0, 0, NULL);
+    g_autoptr(PangoFont) strong = pango_context_load_font(ctx, fd);
+    struct ink_grade saved = ink_grade;
+    if (nominal && strong && nominal != strong &&
+        hb_face_get_glyph_count(hb_font_get_face(pango_font_get_hb_font(nominal))) ==
+        hb_face_get_glyph_count(hb_font_get_face(pango_font_get_hb_font(strong))))
+        ink_grade = (struct ink_grade){ nominal, strong };
+    show_line(line, x, y);
+    ink_grade = saved;
 }
 /* Measure and draw a centered UIKit system line box with a single Pango
    layout. Measure at the drawing transform, including scaled sheets, and
@@ -3855,6 +7256,8 @@ ISIM_GUEST_ABI void isim_text_draw_box(const char *text, const double box[4], do
                                        int style, int align, int lines, const double *rgba) {
     if (!pctx) text_context(cr);
     struct text_bitmap bitmap = { 0 };
+    int grade = (unsigned)align - IsimBoxGrade <= 2;
+    if (grade) align &= 7;
     double x = box[0], y = box[1], room = box[3];
     int ink = text_ink_begin(x, y, box[2], box[3], size, rgba);
     if (style & OpticalSizing) {
@@ -3870,17 +7273,23 @@ ISIM_GUEST_ABI void isim_text_draw_box(const char *text, const double box[4], do
        fallback font made taller keeps the extra room above its baseline. */
     int logical;
     pango_layout_get_size(l, NULL, &logical);
-    if (style & OpticalSizing) logical -= (int)(lines_excess(l, size, 1) * PANGO_SCALE);
+    int label = (style & BalanceLabel) && !(style & Hyphenates) && !pango_layout_get_spacing(l);
+    int gaps = label ? pango_layout_get_line_count(l) - 1 : 0;
+    double advance = 0;
+    if (style & OpticalSizing) logical -= (int)(line_metrics(l, size, 1, gaps > 1 ? &advance : NULL, NULL) * PANGO_SCALE);
     double height = pixels_up(logical / (double)PANGO_SCALE);
     if (style & Hyphenates) room = fmin(room, height);        /* SwiftUI text starts at the top of its frame */
     double top = pixel(.5 * fmax(0, room - height));
     PangoLayoutIter *it = pango_layout_get_iter(l);
     PangoRectangle own; pango_layout_iter_get_line_extents(it, NULL, &own);
     int plain = plain_line(it, own.height, size, style & OpticalSizing);
-    double first = line_baseline(it, &own, style & OpticalSizing ? size : 0, 1), origin = 0;
+    double first = line_baseline(it, &own, style & OpticalSizing ? size : 0, 1);
+    double origin = top + (plain ? pixel(.952 * size) : pixel(first));
     cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
     struct ui_pens pens;
-    int exact_pens = style_pens(&pens, size, pango_weight(weight), style);
+    int stretch = box_stretch(align);
+    if (stretch) align &= 7;
+    int exact_pens = style_pens(&pens, size, pango_weight(weight), style, stretch);
     int n = 0;
     double excess = 0, spacing = pango_layout_get_spacing(l) / (double)PANGO_SCALE;
     /* Centre a UIKit label once. All its lines share the same pixel-aligned top.
@@ -3890,22 +7299,37 @@ ISIM_GUEST_ABI void isim_text_draw_box(const char *text, const double box[4], do
        height in whole pixels. */
     double pitch = 2444 / 2048. * size + spacing;
     if (fabs(pitch - round(pitch)) > .01) pitch = pixels_up(2444 / 2048. * size) + spacing;
+    int evenly = plain && spacing != 0;
+    /* Spread the pixel distance between a uniform UILabel's first and last
+       baselines over its gaps. Round each offset once, not each advance. */
+    if (plain && advance > 0 && logical / (double)PANGO_SCALE <= room) {
+        double last = snapped_baseline(exact + gaps * advance);
+        pitch = (last - origin) / gaps;
+        evenly = 1;
+    }
     do {
         PangoRectangle line; pango_layout_iter_get_line_extents(it, NULL, &line);
         double baseline = line_baseline(it, &line, style & OpticalSizing ? size : 0, 1);
-        if (n) baseline -= excess;
+        if (n) {
+            baseline -= excess;
+            /* A blank or tall fallback line breaks the regular pitch. Keep its
+               measured offset, and carry the difference through later lines. */
+            if (evenly && spacing && !plain_line(it, line.height, size, style & OpticalSizing)) evenly = 0;
+            if (evenly) baseline = first + pixel(n * pitch);
+            else if (plain && logical / (double)PANGO_SCALE <= room) baseline = snapped_baseline(exact + baseline - first) - origin + first;
+            else baseline = floor((origin + baseline - first) * px_scale + .2) / px_scale - origin + first;
+        }
+        n++;
         if (style & OpticalSizing) excess += line_excess(it, line.height, size, 1);
-        if (!n++) origin = top + (plain ? pixel(.952 * size) : pixel(first));
-        else if (plain && spacing != 0) baseline = first + pixel((n - 1) * pitch);
-        else if (plain && logical / (double)PANGO_SCALE <= room) baseline = floor((exact + baseline - first) * px_scale + .5065) / px_scale - origin + first;
-        else baseline = floor((origin + baseline - first) * px_scale + .2) / px_scale - origin + first;
         double from = line.x / (double)PANGO_SCALE;
         if (style & OpticalSizing) {
             double ahead = align == 1 ? .5 : align == 2;
             from = line_start(l, pango_layout_iter_get_line_readonly(it), &line, ahead);
             snap_glyphs(pango_layout_iter_get_line(it), from, ahead, exact_pens ? &pens : NULL);
         }
-        show_line(pango_layout_iter_get_line_readonly(it), x + from, y + origin + baseline - first);
+        PangoLayoutLine *row = pango_layout_iter_get_line_readonly(it);
+        if (grade && style == OpticalSizing) show_graded_line(row, x + from, y + origin + baseline - first, size, pango_weight(weight));
+        else show_line(row, x + from, y + origin + baseline - first);
         if (style & OpticalSizing) snap_undo(pango_layout_iter_get_line(it));
     } while (pango_layout_iter_next_line(it));
     pango_layout_iter_free(it);
@@ -4309,7 +7733,10 @@ static void draw_chrome(void) {
 }
 
 static void apply_corner_mask(void) {
-    if (dev.corner_radius <= 0) return;
+    /* The bezel belongs to the displayed device, outside the rectangular
+       screen image captured by a standalone headless run. The shell and
+       its clients still draw a device, even when running headless. */
+    if (dev.corner_radius <= 0 || (headless && !shell_mode && client_sock < 0)) return;
     cairo_save(cr);
     cairo_rectangle(cr, 0, 0, dev.width, dev.height);
     rounded_panel(0, 0, dev.width, dev.height, dev.corner_radius);
@@ -4367,13 +7794,13 @@ static int ctl_fd = -2;
 static size_t script_len;
 /* hang diagnostics: a watchdog thread notices commands waiting in the control FIFO that the main thread has not read
    for ISIM_HANG_DUMP seconds (default 8 x ISIM_WAIT_SCALE; 0: off) and prints every thread's stack once per stall */
-static long long ctl_last_poll_ms;                 /* monotonic ms of the main thread's last control_poll */
+static long long ctl_progress_ms;                 /* last control poll or completed command, in monotonic ms */
 static void *ctl_watchdog(void *arg) {
     double limit = *(double *)arg; int reported = 0; long long seen = 0;
     pthread_setname_np(pthread_self(), "isim-watchdog");
     for (;;) {
         sleep(1);
-        long long last = __atomic_load_n(&ctl_last_poll_ms, __ATOMIC_ACQUIRE);
+        long long last = __atomic_load_n(&ctl_progress_ms, __ATOMIC_ACQUIRE);
         if (last != seen) { seen = last; reported = 0; }
         double idle = now() - last / 1e3;
         struct pollfd p = { ctl_fd, POLLIN, 0 };
@@ -4405,7 +7832,6 @@ static void control_poll(void) {
         if (ctl_fd >= 0 && limit > 0 && !pthread_create(&t, NULL, ctl_watchdog, &limit)) pthread_detach(t);
     }
     if (ctl_fd < 0) return;
-    __atomic_store_n(&ctl_last_poll_ms, (long long)(now() * 1e3), __ATOMIC_RELEASE);
     char buf[4096]; ssize_t n;
     while ((n = read(ctl_fd, buf, sizeof buf)) > 0) {
         size_t off = script_pos ? (size_t)(script_pos - script) : script_len;
@@ -4491,11 +7917,15 @@ void isim_control_state(void) {
     char next[81] = ""; size_t pos = script && script_pos ? (size_t)(script_pos - script) : 0;
     if (script_pos) for (int i = 0; i < 80 && script_pos[i]; i++) next[i] = script_pos[i] == '\n' ? '|' : script_pos[i];
     fprintf(stderr, "isim: control state: fifo %d, script %zu bytes, at %zu (%s), next \"%s\", resume in %.2f s, %d pending, drag %d, "
-            "last FIFO read %.2f s ago, client %d\n", ctl_fd, script_len, pos, script_pos ? "set" : "null", next,
-            script_resume - now(), npending, sdrag.on, now() - __atomic_load_n(&ctl_last_poll_ms, __ATOMIC_ACQUIRE) / 1e3, client_sock >= 0);
+            "last control progress %.2f s ago, client %d\n", ctl_fd, script_len, pos, script_pos ? "set" : "null", next,
+            script_resume - now(), npending, sdrag.on, now() - __atomic_load_n(&ctl_progress_ms, __ATOMIC_ACQUIRE) / 1e3, client_sock >= 0);
 }
 static int script_step(struct isim_event *ev) {
     control_poll();
+next_command:
+    /* A long script can make progress without reading the FIFO. Leave new
+       requests in the pipe until the event loop checks its deadline. */
+    if (ctl_fd >= 0) __atomic_store_n(&ctl_progress_ms, (long long)(now() * 1e3), __ATOMIC_RELEASE);
     if (ld.on && !npending) {                 /* scripted long-press drag (host_input.inc) */
         ld_tick();
         if (npending) { *ev = pending[0]; memmove(pending, pending + 1, --npending * sizeof *pending); ev->timestamp = isim_time(); return 1; }
@@ -4817,7 +8247,7 @@ static int script_step(struct isim_event *ev) {
     else if (input_script_cmd(cmd, args)) {}
     else if (chrome_script_cmd(cmd, args)) {}
     else fprintf(stderr, "isim host: bad script command near '%s'\n", cmd);
-    return script_step(ev);
+    goto next_command;
 }
 
 static int button_down;
@@ -4991,16 +8421,13 @@ cairo_t *isim_host_swap_cairo(cairo_t *n) { cairo_t *o = thread_cr; thread_cr = 
 /* ---- offscreen drawing (UIGraphicsBeginImageContext / UIGraphicsImageRenderer): a stack of image surfaces
    that temporarily replace the screen as the drawing target, one stack per thread ---- */
 static _Thread_local cairo_t *cr_stack[16]; static _Thread_local int cr_depth;
-static _Thread_local struct glass_ground *ground_stack[16];                      /* the panes there, where there are any */
 int isim_image_from_surface(cairo_surface_t *src);
 ISIM_GUEST_ABI int isim_gfx_offscreen_begin(double w, double h, double scale, int opaque) {
     if (cr_depth >= 16 || w <= 0 || h <= 0) return 0;
     int pw = (int)ceil(w * scale), ph = (int)ceil(h * scale);
     cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
-    if (glass_ground.n && (ground_stack[cr_depth] = malloc(sizeof glass_ground))) { *ground_stack[cr_depth] = glass_ground; glass_ground.n = glass_ground.covers = 0; }
     cr_stack[cr_depth++] = thread_cr;
     thread_cr = cairo_create(s); cairo_surface_destroy(s);
-    if (glass_ground.on == thread_cr) glass_ground_clear();      /* an earlier context at the same address */
     if (opaque) { cairo_set_source_rgb(cr, 0, 0, 0); cairo_paint(cr); }
     cairo_scale(cr, scale, scale);
     return 1;
@@ -5010,21 +8437,125 @@ ISIM_GUEST_ABI void isim_gfx_offscreen_end(void) {
     if (!cr_depth) return;
     cairo_destroy(thread_cr);
     thread_cr = cr_stack[--cr_depth];
-    glass_ground_clear();
-    if (ground_stack[cr_depth]) { glass_ground = *ground_stack[cr_depth]; free(ground_stack[cr_depth]); ground_stack[cr_depth] = NULL; }
 }
 ISIM_GUEST_ABI int isim_gfx_offscreen_depth(void) { return cr_depth; }
 
 /* ---- attributed text: Pango markup (spans carry font, colour, kerning, underline, strike, rise) ---- */
-struct optical { double largest; int even, same, weight, style; }; /* largest size; even: all text is system text of this size; same: and has this font, no kerning */
+/* even: all text uses the system line box at this size. same: it can also
+   share the bundled face's pens. ui and serif count only surviving spans. */
+struct optical { double largest; int even, same, weight, style, stretch, spacing, ui, serif, fitted; };
+static int uniform_serif(const struct optical *found) { return found->serif && found->even && !found->ui; }
+static int markup_pens(struct ui_pens *pens, const struct optical *found) {
+    if (!found->same || !style_pens(pens, found->largest, found->weight, found->style, found->stretch)) return 0;
+    pens->tracking += found->spacing / (double)PANGO_SCALE;
+    return 1;
+}
+/* Colour changes may split a cursive join or a conjunct. Keep one set of
+   font attributes across them so Pango shapes the syllable before dividing
+   it into runs to paint. Inherited marks and join controls need the same
+   script context as the base, even when coloured separately. */
+static enum other_face joined_script_part(gunichar c) {
+    GUnicodeScript script = g_unichar_get_script(c);
+    if (script == G_UNICODE_SCRIPT_DEVANAGARI) return Devanagari;
+    if (script == G_UNICODE_SCRIPT_HEBREW) return Hebrew;
+    if (script == G_UNICODE_SCRIPT_THAI) return Thai;
+    if (script == G_UNICODE_SCRIPT_ARABIC || c == 0x0640 || (c >= 0x0600 && c <= 0x06ff && g_unichar_ismark(c))) return Arabic;
+    if (c == 0x200c || c == 0x200d) return OtherScript;
+    return SystemFace;
+}
+static int inherited_mark(gunichar c) {
+    return g_unichar_ismark(c) && g_unichar_get_script(c) == G_UNICODE_SCRIPT_INHERITED;
+}
+/* Colour changes cannot split a join, selector, modifier, flag tag or
+   keycap. These cluster boundaries also apply to monospaced text. */
+static int joined_emoji(gunichar a, gunichar b) {
+    if (a == 0x200d || b == 0x200d || b == 0xfe0e || b == 0xfe0f || b == 0x20e3 ||
+        (b >= 0xe0020 && b <= 0xe007f)) return 1;
+    GUnicodeBreakType next = g_unichar_break_type(b);
+    return next == G_UNICODE_BREAK_EMOJI_MODIFIER ||
+           (next == G_UNICODE_BREAK_REGIONAL_INDICATOR && g_unichar_break_type(a) == next);
+}
+static int inside_joined_script(const char *start, const char *p, enum other_face *base, int mono) {
+    /* Ending a spacing run on a selector gives its invisible glyph one
+       extra half-bearing. Carry the spacing through to the next character. */
+    if ((unsigned char)p[-1] >= 128) {
+        gunichar prev = g_utf8_get_char(g_utf8_prev_char(p));
+        if (prev == 0xfe0e || prev == 0xfe0f) return 1;
+    }
+    if (mono) return (unsigned char)*p >= 128 && joined_emoji(g_utf8_get_char(g_utf8_prev_char(p)), g_utf8_get_char(p));
+    /* A change of ink must not remove the space at either edge of
+       an ideographic letter, including before a Latin character. */
+    if (g_ascii_isalnum(*p) && (unsigned char)p[-1] >= 128) {
+        const char *q = g_utf8_prev_char(p);
+        while (q > start && g_unichar_ismark(g_utf8_get_char(q))) q = g_utf8_prev_char(q);
+        if (ideographic_letter(g_utf8_get_char(q))) return 1;
+    }
+    if ((unsigned char)*p < 128) return 0;
+    gunichar a = g_utf8_get_char(g_utf8_prev_char(p)), b = g_utf8_get_char(p);
+    if (ideographic_letter(b) && (g_ascii_isalnum(p[-1]) || ideographic_letter(a))) return 1;
+    /* Keep one shaper across jamo, kana voicing marks (including
+       halfwidth) and inherited accents such as the Vedic stress marks.
+       Shape Thai across colour changes too, including the spacing letter
+       SARA AM which reorders with preceding marks. */
+    GUnicodeScript script = g_unichar_get_script(a);
+    if (script == G_UNICODE_SCRIPT_HANGUL && g_unichar_get_script(b) == script) return 1;
+    if ((script == G_UNICODE_SCRIPT_HIRAGANA || script == G_UNICODE_SCRIPT_KATAKANA) &&
+        (b == 0x3099 || b == 0x309a || b == 0xff9e || b == 0xff9f)) return 1;
+    enum other_face left = joined_script_part(a), right = joined_script_part(b);
+    /* An entire stack can be coloured one mark at a time. Look back
+       within this span only, carrying its base across paint boundaries. */
+    if (inherited_mark(a)) {
+        const char *q = g_utf8_prev_char(p);
+        while (q > start) {
+            q = g_utf8_prev_char(q);
+            gunichar c = g_utf8_get_char(q);
+            if (!inherited_mark(c)) { *base = joined_script_part(c); break; }
+        }
+        if (*base == Devanagari || *base == Thai || *base == Arabic || *base == Hebrew) left = *base;
+    }
+    *base = left;
+    /* The fallback face and tracking belong to the whole cluster. Keep an inherited mark or selector
+       with its base (even an ASCII keycap), and colour joined emoji only after shaping. */
+    if (inherited_mark(b) || joined_emoji(a, b)) return 1;
+    /* Shape accents across paint boundaries, including stacks of marks.
+       A variation selector has combining class zero. */
+    if (inherited_mark(b) && g_unichar_combining_class(b) && (inherited_mark(a) ||
+        (g_unichar_isalpha(a) && (script == G_UNICODE_SCRIPT_LATIN || script == G_UNICODE_SCRIPT_GREEK ||
+                                 script == G_UNICODE_SCRIPT_CYRILLIC)))) return 1;
+    return left && right && (left != OtherScript || right != OtherScript) &&
+           (left == right || left == OtherScript || right == OtherScript);
+}
+struct system_span {
+    int start, end, weight, style, stretch, spacing, slant;
+    double size;
+    const char *features;
+};
+static void shape_span(PangoAttrList *result, const char *text, const struct system_span *s) {
+    PangoFontDescription *desc = pango_font_description_new();
+    system_font(desc, result, text, s->start, s->end, s->size, s->weight, s->style, s->stretch,
+                s->spacing / (double)PANGO_SCALE, s->features);
+    /* Keep slant on the shaped span. Repeating an identical style at
+       every ink change can split a keycap, modifier or joiner sequence.
+       An upright colour face can still override the surrounding slant. */
+    if (s->slant != PANGO_STYLE_NORMAL) pango_font_description_set_style(desc, s->slant);
+    /* A fallback family may start at the first byte of this span.
+       Give it precedence over the span's default family there too. */
+    PangoAttribute *font = pango_attr_font_desc_new(desc);
+    font->start_index = s->start; font->end_index = s->end;
+    pango_attr_list_insert_before(result, font);
+    pango_font_description_free(desc);
+}
 /* Match UIKit's attributed system text to the plain-text shaper. Flatten
    overlapping span ranges first so named faces and explicit kerning win.
    Pango offsets refer to decoded UTF-8, independent of the markup tags. */
-static PangoAttrList *optical_spans(PangoAttrList *input, const char *text, struct optical *found) {
+static PangoAttrList *optical_spans(PangoAttrList *input, const char *text, struct optical *found, int modern) {
     if (!input || !*text) return NULL;
     int length = (int)strlen(text), adjusted = 0;
     found->even = found->same = 1;
     PangoAttrList *result = pango_attr_list_new();
+    struct system_span pending = { 0 };
+    struct serif_run previous = { 0 };
+    enum other_face base = SystemFace;
     PangoAttrIterator *iter = pango_attr_list_get_iterator(input);
     do {
         int start, end; pango_attr_iterator_range(iter, &start, &end);
@@ -5033,60 +8564,109 @@ static PangoAttrList *optical_spans(PangoAttrList *input, const char *text, stru
         PangoAttrString *family = (PangoAttrString *)pango_attr_iterator_get(iter, PANGO_ATTR_FAMILY);
         PangoAttrSize *size = (PangoAttrSize *)pango_attr_iterator_get(iter, PANGO_ATTR_SIZE);
         int adjust = family && g_str_has_prefix(family->value, "system-ui") && size;
-        if (!adjust) found->even = found->same = 0;
+        /* Scale the effective size once, including inherited sizes and spans split by
+           decorations. Only UIKit's modern markup identifies its system default. */
+        int serif = family && size && g_str_has_prefix(family->value, "New York,");
+        PangoAttrInt *slant = (PangoAttrInt *)pango_attr_iterator_get(iter, PANGO_ATTR_STYLE);
+        PangoAttrInt *w = (PangoAttrInt *)pango_attr_iterator_get(iter, PANGO_ATTR_WEIGHT);
+        PangoAttrInt *kern = (PangoAttrInt *)pango_attr_iterator_get(iter, PANGO_ATTR_LETTER_SPACING);
+        PangoAttrString *features = (PangoAttrString *)pango_attr_iterator_get(iter, PANGO_ATTR_FONT_FEATURES);
+        int fitted = serif && modern && serif_scale(family->value) != 1 && (!slant || slant->value == PANGO_STYLE_NORMAL);
+        if (serif) {
+            double points = size->size / (double)PANGO_SCALE;
+            if (fitted) {
+                found->fitted = 1;
+                serif_tracking(result, text, start, end, points, w ? w->value : 400, kern ? kern->value : 0,
+                               features && strstr(features->value, "kern=0") ? NULL : &previous);
+            }
+            if (!modern || (adjusted && points != found->largest)) found->even = 0;
+            found->same = 0;
+            found->serif = adjusted = 1;
+            found->largest = fmax(found->largest, points);
+            if (modern) {
+                int height = (int)lround(fmin(G_MAXINT, 2444 / 2048. * size->size));
+                add_text_attr(result, pango_attr_line_height_new_absolute(height), start, end);
+            }
+        } else if (!adjust) found->even = found->same = 0;
         else {
-            PangoAttrInt *w = (PangoAttrInt *)pango_attr_iterator_get(iter, PANGO_ATTR_WEIGHT);
-            PangoFontDescription *desc = pango_font_description_new();
-            PangoAttrInt *kern = (PangoAttrInt *)pango_attr_iterator_get(iter, PANGO_ATTR_LETTER_SPACING);
-            PangoAttrInt *slant = (PangoAttrInt *)pango_attr_iterator_get(iter, PANGO_ATTR_STYLE);
-            PangoAttrString *features = (PangoAttrString *)pango_attr_iterator_get(iter, PANGO_ATTR_FONT_FEATURES);
+            found->ui = 1;
             int style = (strstr(family->value, " mono") ? Monospaced : 0) | (strstr(family->value, " rounded") ? RoundedDesign : 0) |
                         (slant && slant->value != PANGO_STYLE_NORMAL ? Italic : 0) | (features && strstr(features->value, "tnum") ? TabularDigits : 0);
             double points = size->size / (double)PANGO_SCALE;
             int weight = w ? w->value : 400;
+            int stretch = system_stretch(family->value);
             if (adjusted && points != found->largest) found->even = 0;
-            if (kern || (adjusted && (points != found->largest || weight != found->weight || style != found->style))) found->same = 0;
+            int spacing = kern ? kern->value : 0;
+            /* Uniform letter spacing adds to every step. Explicitly disabled pair
+               kerning and spans with different settings still use the shaped layout. */
+            if ((features && strstr(features->value, "kern=0")) ||
+                (adjusted && (points != found->largest || weight != found->weight || style != found->style ||
+                              stretch != found->stretch || spacing != found->spacing))) found->same = 0;
+            found->spacing = spacing; found->stretch = stretch;
             adjusted = 1; found->largest = fmax(found->largest, points); found->weight = weight; found->style = style;
-            system_font(desc, result, text, start, end, points, weight, style,
-                        kern ? kern->value / (double)PANGO_SCALE : 0, features ? features->value : NULL);
-            add_text_attr(result, pango_attr_font_desc_new(desc), start, end);
-            pango_font_description_free(desc);
+            const char *settings = features ? features->value : NULL;
+            int face_style = slant ? slant->value : PANGO_STYLE_NORMAL;
+            if (pending.end && pending.end == start && pending.size == points && pending.weight == weight &&
+                pending.style == style && pending.slant == face_style && pending.stretch == stretch &&
+                pending.spacing == spacing && !g_strcmp0(pending.features, settings))
+                pending.end = end;
+            else {
+                if (pending.end) shape_span(result, text, &pending);
+                pending = (struct system_span){ start, end, weight, style, stretch, spacing, face_style, points, settings };
+                base = SystemFace;
+            }
+            if (end <= start || end == length || !inside_joined_script(text + start, text + end, &base, style & Monospaced)) {
+                shape_span(result, text, &pending);
+                pending.end = 0;
+            }
         }
         GSList *attrs = pango_attr_iterator_get_attrs(iter);
         for (GSList *p = attrs; p; p = p->next) {
             PangoAttribute *attr = p->data;
             PangoAttrType type = attr->klass->type;
-            if (adjust && (type == PANGO_ATTR_FAMILY || type == PANGO_ATTR_SIZE || type == PANGO_ATTR_WEIGHT ||
-                           type == PANGO_ATTR_LETTER_SPACING || type == PANGO_ATTR_FONT_FEATURES))
+            if (serif) {
+                /* Match layout_for_family even on a host with only the bundled fonts. An unresolved
+                   generic serif can otherwise pick a monospace face instead of the system fallback. */
+                if (type == PANGO_ATTR_FAMILY) {
+                    char *cascade = g_strconcat(family->value, "," SYSTEM_SANS, NULL);
+                    pango_attribute_destroy(attr);
+                    attr = pango_attr_family_new(cascade);
+                    g_free(cascade);
+                }
+                /* Match the truncation in pango_font_description_set_absolute_size. */
+                if (type == PANGO_ATTR_SIZE) ((PangoAttrSize *)attr)->size = (int)fmin(G_MAXINT, size->size * serif_scale(family->value));
+                if (type == PANGO_ATTR_RISE || type == PANGO_ATTR_BASELINE_SHIFT || type == PANGO_ATTR_SHAPE ||
+                    type == PANGO_ATTR_LINE_HEIGHT || type == PANGO_ATTR_ABSOLUTE_LINE_HEIGHT) found->even = 0;
+            }
+            if ((fitted && type == PANGO_ATTR_LETTER_SPACING) ||
+                (adjust && (type == PANGO_ATTR_FAMILY || type == PANGO_ATTR_SIZE || type == PANGO_ATTR_WEIGHT ||
+                            type == PANGO_ATTR_LETTER_SPACING || type == PANGO_ATTR_FONT_FEATURES || type == PANGO_ATTR_STYLE)))
                 pango_attribute_destroy(attr);
             else add_text_attr(result, attr, start, end);
         }
         g_slist_free(attrs);
     } while (pango_attr_iterator_next(iter));
     pango_attr_iterator_destroy(iter);
+    if (pending.end) shape_span(result, text, &pending);
     if (adjusted) return result;
     pango_attr_list_unref(result);
     return NULL;
 }
-static PangoLayout *layout_markup_size(const char *markup, double maxw, int lines, int align, double spacing, struct optical *found) {
+static PangoLayout *layout_markup_storage(const char *markup, double maxw, int lines, int align, double spacing, struct optical *found, int retained) {
     *found = (struct optical){ 0 };
     /* The outer default font may be overridden for every character.
-       Only use fractional advances when a system-font run survives. */
+       Only surviving system or fitted serif runs need fractional advances. */
     PangoAttrList *attrs = NULL, *optical = NULL;
     char *text = NULL;
     GError *error = NULL;
     if (!pango_parse_markup(markup ? markup : "", -1, 0, &attrs, &text, NULL, &error)) {
         g_warning("Invalid text markup: %s", error->message);
         g_error_free(error);
-    } else if (markup && strstr(markup, "font_family=\"system-ui")) {
-        optical = optical_spans(attrs, text, found);
+    } else if (markup) {
+        int modern = strstr(markup, "font_family=\"system-ui") != NULL;
+        if (modern || strstr(markup, "font_family=\"New York,")) optical = optical_spans(attrs, text, found, modern);
     }
-    struct serif_spans serif = { 0 };                              /* a span names its family and its size */
-    if (markup && strstr(markup, "font_family=\"New York,") && (optical || attrs)) {
-        PangoAttrList *spans = optical ? optical : attrs;
-        pango_attr_list_filter(spans, serif_span, &serif); pango_attr_list_filter(spans, serif_size, &serif);
-    }
-    int use_optical = optical != NULL;
+    int use_optical = found->ui || found->fitted;
     PangoLayout *l = layout_for_family("", NULL, 17, 400, use_optical ? OpticalSizing : 0, 0, 0, align & 7);
     pango_layout_set_text(l, text ? text : "", -1);
     pango_layout_set_attributes(l, optical ? optical : attrs);
@@ -5095,10 +8675,14 @@ static PangoLayout *layout_markup_size(const char *markup, double maxw, int line
     g_free(text);
     set_visual_alignment(l, align);
     if (spacing > 0) pango_layout_set_spacing(l, (int)(spacing * PANGO_SCALE));
+    if (!retained && use_optical) l = ordered_label(l);
     text_width(l, maxw, lines, use_optical, align);
     struct ui_pens pens;
-    label_lines(l, lines, align, found->same && style_pens(&pens, found->largest, found->weight, found->style) ? &pens : NULL);
+    label_lines(l, lines, align, markup_pens(&pens, found) ? &pens : NULL);
     return l;
+}
+static PangoLayout *layout_markup_size(const char *markup, double maxw, int lines, int align, double spacing, struct optical *found) {
+    return layout_markup_storage(markup, maxw, lines, align, spacing, found, 0);
 }
 static PangoLayout *layout_markup(const char *markup, double maxw, int lines, int align, double spacing) {
     struct optical ignored;
@@ -5110,9 +8694,13 @@ ISIM_GUEST_ABI void isim_text_measure_markup(const char *markup, double maxw, in
     PangoLayout *l = layout_markup_size(markup, maxw, lines, align, spacing, &found);
     PangoRectangle log; pango_layout_get_extents(l, NULL, &log);
     *w = (double)log.width / PANGO_SCALE; *h = (double)log.height / PANGO_SCALE;
-    if (pango_layout_get_context(l) == optical_ctx) {
+    if (uniform_serif(&found)) {
+        *w = optical_width(l, *w, maxw, NULL, align & ExactSize);
+        *h = serif_height(l, found.largest);
+        if (!(align & ExactSize)) *h = pixels_up(*h);
+    } else if (pango_layout_get_context(l) == optical_ctx) {
         struct ui_pens pens;
-        *w = optical_width(l, *w, maxw, found.same && style_pens(&pens, found.largest, found.weight, found.style) ? &pens : NULL, align & ExactSize);
+        *w = optical_width(l, *w, maxw, markup_pens(&pens, &found) ? &pens : NULL, align & ExactSize);
         *h -= lines_excess(l, found.largest, found.even);
         if (!(align & ExactSize)) *h = pixels_up(*h);
     } else { *w = ceil(*w - .02); *h = ceil(*h - .02); }
@@ -5121,10 +8709,23 @@ ISIM_GUEST_ABI void isim_text_measure_markup(const char *markup, double maxw, in
 /* how far the glyphs' ink reaches above the layout's top and below its bottom (tall scripts, stacked marks) */
 ISIM_GUEST_ABI void isim_text_ink_markup(const char *markup, double maxw, int lines, int align, double spacing, double *above, double *below) {
     measure_context();
-    PangoLayout *l = layout_markup(markup, maxw, lines, align, spacing);
-    PangoRectangle ink, log; pango_layout_get_extents(l, &ink, &log);
-    *above = fmax(0, ceil((double)(log.y - ink.y) / PANGO_SCALE));
-    *below = fmax(0, ceil((double)((ink.y + ink.height) - (log.y + log.height)) / PANGO_SCALE));
+    struct optical found;
+    PangoLayout *l = layout_markup_size(markup, maxw, lines, align, spacing, &found);
+    if (uniform_serif(&found)) {
+        double height = serif_height(l, found.largest);
+        *above = *below = 0;
+        int n = 0;
+        for (GSList *r = pango_layout_get_lines_readonly(l); r; r = r->next) {
+            PangoRectangle ink; pango_layout_line_get_extents(r->data, &ink, NULL);
+            double top = serif_baseline(l, found.largest, n++) + ink.y / (double)PANGO_SCALE;
+            *above = fmax(*above, ceil(-top));
+            *below = fmax(*below, ceil(top + ink.height / (double)PANGO_SCALE - height));
+        }
+    } else {
+        PangoRectangle ink, log; pango_layout_get_extents(l, &ink, &log);
+        *above = fmax(0, ceil((double)(log.y - ink.y) / PANGO_SCALE));
+        *below = fmax(0, ceil((double)((ink.y + ink.height) - (log.y + log.height)) / PANGO_SCALE));
+    }
     g_object_unref(l);
 }
 ISIM_GUEST_ABI void isim_text_draw_markup(const char *markup, double x, double y, double w, int lines, int align, double spacing, const double *rgba) {
@@ -5134,6 +8735,12 @@ ISIM_GUEST_ABI void isim_text_draw_markup(const char *markup, double x, double y
     struct optical found;
     PangoLayout *l = layout_markup_size(markup, w, lines, align, spacing, &found);
     double markup_size = found.largest;
+    if (uniform_serif(&found)) {
+        cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
+        draw_serif(l, x, y, markup_size, align & 7);
+        g_object_unref(l);
+        return;
+    }
     if (pango_layout_get_context(l) != optical_ctx && w > 0) {     /* legacy drawing-metrics tolerance */
         PangoLayout *one = layout_markup(markup, 0, 1, align & BalanceLabel, spacing);
         PangoRectangle log; pango_layout_get_extents(one, NULL, &log); g_object_unref(one);
@@ -5144,7 +8751,7 @@ ISIM_GUEST_ABI void isim_text_draw_markup(const char *markup, double x, double y
         /* the same pixel rules as isim_text_draw_box */
         struct text_bitmap bitmap;
         struct ui_pens pens;
-        int exact = found.same && style_pens(&pens, markup_size, found.weight, found.style), to = align & 7;
+        int exact = markup_pens(&pens, &found), to = align & 7;
         PangoRectangle all; pango_layout_get_extents(l, NULL, &all);
         double wide = fmax(w, all.width / (double)PANGO_SCALE);
         int ink = text_ink_begin(x, y, wide, all.height / (double)PANGO_SCALE, markup_size, rgba);
@@ -5162,11 +8769,12 @@ ISIM_GUEST_ABI void isim_text_draw_markup(const char *markup, double x, double y
             PangoRectangle line; pango_layout_iter_get_line_extents(it, NULL, &line);
             double baseline = line_baseline(it, &line, markup_size, found.even);
             if (n) baseline -= excess;
+            if (evenly && !plain_line(it, line.height, markup_size, found.even)) evenly = 0;
             excess += line_excess(it, line.height, markup_size, found.even);
             if (!n++) {
                 int plain = plain_line(it, line.height, markup_size, found.even);
                 baseline = origin = plain ? pixel(.952 * markup_size) : pixel(first);
-                evenly = plain && pango_layout_get_spacing(l) > 0;
+                evenly = plain && found.even && pango_layout_get_spacing(l) > 0;
             } else if (evenly) baseline = origin + pixel((n - 1) * (pixels_up(2444 / 2048. * markup_size) + pango_layout_get_spacing(l) / (double)PANGO_SCALE));
             else baseline = floor((origin + baseline - first) * px_scale + .2) / px_scale;
             double ahead = to == 1 ? .5 : to == 2;
@@ -5193,8 +8801,12 @@ ISIM_GUEST_ABI void *isim_tl_create(const char *markup, double maxw, int align, 
     measure_context();
     /* Attachment shapes, tab stops and indents can change the line
        length after shaping. Only apply the fit check to ordinary text. */
-    PangoLayout *l = layout_markup(markup, 0, 0, align, spacing);
-    text_width(l, maxw, 0, pango_layout_get_context(l) == optical_ctx && !n && !indent, 0);
+    struct optical found;
+    PangoLayout *l = layout_markup_storage(markup, 0, 0, align, spacing, &found, 1);
+    int optical = pango_layout_get_context(l) == optical_ctx && !n && !indent;
+    text_width(l, maxw, 0, optical, 0);
+    struct ui_pens pens;
+    if (optical && markup_pens(&pens, &found)) fit_single_line(l, &pens);
     if (indent != 0) pango_layout_set_indent(l, (int)(indent * PANGO_SCALE));
     if (n > 0) {
         PangoAttrList *old = pango_layout_get_attributes(l);
@@ -5228,32 +8840,175 @@ ISIM_GUEST_ABI void isim_tl_set_tabs(void *t, int n, const double *pos, const in
     pango_tab_array_free(ta);
 }
 ISIM_GUEST_ABI void isim_tl_free(void *t) { if (t) g_object_unref((PangoLayout *)t); }
+static PangoLayout *display_text(PangoLayout *l);
 ISIM_GUEST_ABI void isim_tl_size(void *t, double *w, double *h) {
+    t = display_text(t);
     PangoRectangle log; pango_layout_get_extents((PangoLayout *)t, NULL, &log);
     *w = (double)log.width / PANGO_SCALE; *h = (double)log.height / PANGO_SCALE;
 }
-ISIM_GUEST_ABI int isim_tl_line_count(void *t) { return pango_layout_get_line_count((PangoLayout *)t); }
-/* line i: its byte range, its logical rect (x y w h, layout coordinates) and baseline */
-ISIM_GUEST_ABI void isim_tl_line(void *t, int i, int *start, int *len, double *r, double *baseline) {
-    PangoLayoutIter *it = pango_layout_get_iter((PangoLayout *)t);
-    for (int k = 0; k < i && pango_layout_iter_next_line(it); k++) {}
+ISIM_GUEST_ABI int isim_tl_line_count(void *t) { return pango_layout_get_line_count(display_text(t)); }
+/* TextKit asks for each line in turn. A new Pango iterator per line
+   recomputes extents and walks the list from the start each time. Keep
+   the integer metrics on the layout, never the iterator (it owns a ref). */
+struct tl_line { int start, len, x, y0, width, y1, baseline; };
+struct tl_lines { guint serial; struct tl_line line[]; };
+static struct tl_line tl_metrics(PangoLayoutIter *it) {
     PangoLayoutLine *line = pango_layout_iter_get_line_readonly(it);
     PangoRectangle log; pango_layout_iter_get_line_extents(it, NULL, &log);
     int y0, y1; pango_layout_iter_get_line_yrange(it, &y0, &y1);
-    *start = line->start_index; *len = line->length;
-    r[0] = (double)log.x / PANGO_SCALE; r[1] = (double)y0 / PANGO_SCALE; r[2] = (double)log.width / PANGO_SCALE; r[3] = (double)(y1 - y0) / PANGO_SCALE;
-    *baseline = (double)pango_layout_iter_get_baseline(it) / PANGO_SCALE;
+    return (struct tl_line){ line->start_index, line->length, log.x, y0, log.width, y1, pango_layout_iter_get_baseline(it) };
+}
+static struct tl_line tl_line_at(PangoLayout *l, int i) {
+    int count = pango_layout_get_line_count(l);                   /* sync any changes to the context first */
+    i = CLAMP(i, 0, count - 1);
+    struct tl_lines *all = g_object_get_data(G_OBJECT(l), "isim-lines");
+    guint serial = pango_layout_get_serial(l);
+    if (all && all->serial == serial) return all->line[i];
+    if (all) g_object_set_data(G_OBJECT(l), "isim-lines", NULL);
+    PangoLayoutIter *it = pango_layout_get_iter(l);
+    /* First-line probes and layouts too large to cache use the iterator directly. */
+    gsize bytes;
+    if (!i || !g_size_checked_mul(&bytes, (gsize)count, sizeof *all->line) ||
+        !g_size_checked_add(&bytes, bytes, sizeof *all) || !(all = g_try_malloc(bytes))) {
+        for (int k = 0; k < i && pango_layout_iter_next_line(it); k++) {}
+        struct tl_line one = tl_metrics(it);
+        pango_layout_iter_free(it);
+        return one;
+    }
+    all->serial = serial;
+    int n = 0;
+    do { all->line[n++] = tl_metrics(it); } while (pango_layout_iter_next_line(it));
     pango_layout_iter_free(it);
+    g_object_set_data_full(G_OBJECT(l), "isim-lines", all, g_free);
+    return all->line[i];
+}
+/* line i: its byte range, its logical rect (x y w h, layout coordinates) and baseline */
+ISIM_GUEST_ABI void isim_tl_line(void *t, int i, int *start, int *len, double *r, double *baseline) {
+    struct tl_line line = tl_line_at(display_text(t), i);
+    *start = line.start; *len = line.len;
+    r[0] = (double)line.x / PANGO_SCALE; r[1] = (double)line.y0 / PANGO_SCALE;
+    r[2] = (double)line.width / PANGO_SCALE; r[3] = (double)(line.y1 - line.y0) / PANGO_SCALE;
+    *baseline = (double)line.baseline / PANGO_SCALE;
+}
+/* TextKit asks for several glyphs in the same layout. Invalidate both
+   the byte length and any resolved directions when the layout changes. */
+struct emoji_indices {
+    PangoLayout *display;
+    int checked;
+    guint layout, context;
+    int bytes;
+    guint8 *levels;
+};
+static void release_emoji_indices(gpointer value) {
+    struct emoji_indices *cache = value;
+    g_free(cache->levels);
+    g_clear_object(&cache->display);
+    g_free(cache);
+}
+static struct emoji_indices *layout_indices(PangoLayout *l) {
+    guint serial = pango_layout_get_serial(l);
+    guint context = pango_context_get_serial(pango_layout_get_context(l));
+    struct emoji_indices *cache = g_object_get_data(G_OBJECT(l), "isim-emoji-indices");
+    if (cache && cache->layout == serial && cache->context == context) return cache;
+    if (!cache) {
+        cache = g_new0(struct emoji_indices, 1);
+        g_object_set_data_full(G_OBJECT(l), "isim-emoji-indices", cache, release_emoji_indices);
+    }
+    g_clear_pointer(&cache->levels, g_free);
+    g_clear_object(&cache->display);
+    *cache = (struct emoji_indices){ .layout = serial, .context = context, .bytes = (int)strlen(pango_layout_get_text(l)) };
+    return cache;
+}
+static PangoLayout *display_text(PangoLayout *l) {
+    struct emoji_indices *cache = layout_indices(l);
+    if (!cache->checked) {
+        cache->display = emoji_display(l);
+        cache->checked = 1;
+    }
+    return cache->display ? cache->display : l;
+}
+/* Old bidi tables can also assign a strong direction to the first
+   pictograph itself. Resolve those as neutral objects for caret queries.
+   This is a direction-only scratch buffer, never a shaping or paint input. */
+static int emoji_caret_rtl(PangoLayout *l, const char *text, int index, const char *from, const char *to) {
+    const char *p = from;
+    for (; p < to; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (strong_pictograph(c)) break;
+    }
+    if (p == to) return 0;
+    struct emoji_indices *cache = layout_indices(l);
+    if (!cache->levels) {
+        char *neutral = g_strdup(text), *out = neutral;
+        for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+            gunichar ch = g_utf8_get_char(p);
+            if (ch >= 0x1f300 && is_emoji(ch)) ch = 0xfffc;
+            out += g_unichar_to_utf8(ch, out);
+        }
+        *out = 0;
+        cache->levels = emoji_levels(l, neutral);
+        g_free(neutral);
+    }
+    return cache->levels && (cache->levels[index] & 1);
+}
+/* A single grapheme may span several bidi items or fallback glyphs.
+   Return its full signed advance for every byte queried within the cell. */
+static int emoji_index_rect(PangoLayout *l, int *byte, PangoRectangle *pos) {
+    int length = layout_indices(l)->bytes;
+    *byte = CLAMP(*byte, 0, length);
+    if (*byte == length) return 0;
+    const char *text = pango_layout_get_text(l), *from = text + *byte;
+    while (from > text && ((unsigned char)*from & 0xc0) == 0x80) from--;
+    *byte = (int)(from - text);
+    if ((unsigned char)*from < 128 && (unsigned char)from[1] < 128) return 0;
+    const PangoLogAttr *breaks = pango_layout_get_log_attrs_readonly(l, NULL);
+    int first = g_utf8_pointer_to_offset(text, from);
+    while (first && !breaks[first].is_cursor_position) { from = g_utf8_prev_char(from); first--; }
+    const char *to = g_utf8_next_char(from);
+    int last = first + 1;
+    while (*to && !breaks[last].is_cursor_position) { to = g_utf8_next_char(to); last++; }
+    gunichar c = g_utf8_get_char(from);
+    if (cluster_presentation(c, from, to) != Emoji && !text_pictograph(c, from, to)) return 0;
+    *byte = from - text;
+    pango_layout_index_to_pos(l, *byte, pos);
+    if (last - first > 1) {
+        /* Without a ligature Pango can return only the first component's
+           width, even for a selection. Count all advances in the cluster. */
+        int line, x, width = 0;
+        pango_layout_index_to_line_x(l, *byte, FALSE, &line, &x);
+        PangoLayoutLine *row = pango_layout_get_line_readonly(l, line);
+        for (GSList *p = row ? row->runs : NULL; p; p = p->next) {
+            PangoGlyphItem *run = p->data;
+            int at = run->item->offset;
+            if (at >= to - text || at + run->item->length <= *byte) continue;
+            for (int i = 0; i < run->glyphs->num_glyphs; i++) {
+                int cluster = at + run->glyphs->log_clusters[i];
+                if (cluster >= *byte && cluster < to - text) width += run->glyphs->glyphs[i].geometry.width;
+            }
+        }
+        if (width > abs(pos->width)) pos->width = pos->width < 0 ? -width : width;
+    }
+    if (pos->width > 0 && emoji_caret_rtl(l, text, first, from, to)) {
+        pos->x += pos->width;
+        pos->width = -pos->width;
+    }
+    return last - first;
 }
 /* the rect of the character at a byte offset (its leading edge for an insertion point) */
 ISIM_GUEST_ABI void isim_tl_index_rect(void *t, int byte, double *r) {
-    PangoRectangle pos; pango_layout_index_to_pos((PangoLayout *)t, byte, &pos);
+    t = display_text(t);
+    PangoRectangle pos;
+    if (!emoji_index_rect(t, &byte, &pos)) pango_layout_index_to_pos(t, byte, &pos);
     r[0] = (double)pos.x / PANGO_SCALE; r[1] = (double)pos.y / PANGO_SCALE; r[2] = (double)pos.width / PANGO_SCALE; r[3] = (double)pos.height / PANGO_SCALE;
 }
 /* the byte offset of the character under a point; trailing: how far past it (in characters) the point is */
 ISIM_GUEST_ABI int isim_tl_index_at(void *t, double x, double y, int *trailing) {
+    t = display_text(t);
     int idx = 0, tr = 0;
     pango_layout_xy_to_index((PangoLayout *)t, (int)(x * PANGO_SCALE), (int)(y * PANGO_SCALE), &idx, &tr);
+    PangoRectangle r;
+    int count = emoji_index_rect(t, &idx, &r);
+    if (count) tr = r.width && (x * PANGO_SCALE - r.x) / r.width >= .5 ? count : 0;
     if (trailing) *trailing = tr;
     return idx;
 }
@@ -5267,6 +9022,7 @@ ISIM_GUEST_ABI void isim_tl_draw(void *t, double x, double y, const double *rgba
     } else if (sync_optical_context(cr, 0)) {
         pango_layout_context_changed(l);
     }
+    l = display_text(l);
     cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
     if (context != optical_ctx) {
         cairo_move_to(cr, x, y);
@@ -5303,6 +9059,7 @@ ISIM_GUEST_ABI void isim_image_draw_symbol(int hd, double x, double y, double w,
 ISIM_GUEST_ABI int isim_image_symbol_layers(int hd);
 ISIM_GUEST_ABI int isim_image_symbol_size(int hd, double pt, int weight, int scale, double size[3]);
 ISIM_GUEST_ABI void isim_image_draw_symbol_layered(int hd, double x, double y, double w, double h, const double *rgba2, double alpha, int weight);
+ISIM_GUEST_ABI void isim_image_draw_symbol_palette(int hd, double x, double y, double w, double h, const double *rgba3, double alpha, int weight);
 ISIM_GUEST_ABI int isim_image_is_template(int hd);
 ISIM_GUEST_ABI void isim_image_free(int hd);
 ISIM_GUEST_ABI void isim_image_draw_part(int hd, double sx, double sy, double sw, double sh, double x, double y, double w, double h, int nearest, const double *blend, double factor, double alpha);
@@ -5563,13 +9320,14 @@ static const struct shim isim_table[] = {
     H(isim_diag_process_start), H(isim_sample_thread), H(isim_sample_main_stack), H(isim_launch_stack),
     H(isim_device_metrics), H(isim_set_phone_compatibility_mode), H(isim_os_version), H(isim_display_open), H(isim_frame_begin), H(isim_frame_end), H(isim_time),
     H(isim_gfx_save), H(isim_gfx_restore), H(isim_gfx_translate), H(isim_gfx_scale), H(isim_gfx_clip_rounded),
-    H(isim_gfx_fill_rounded), H(isim_gfx_stroke_rounded), H(isim_gfx_fill_ellipse), H(isim_gfx_push_group), H(isim_gfx_pop_group),
+    H(isim_gfx_fill_rounded), H(isim_gfx_stroke_rounded), H(isim_gfx_fill_ellipse),
+    H(isim_gfx_push_group), H(isim_gfx_pop_group), H(isim_gfx_vibrant_text),
     H(isim_path_begin), H(isim_path_move), H(isim_path_line), H(isim_path_curve), H(isim_path_arc), H(isim_path_close),
     H(isim_path_rect), H(isim_path_corners), H(isim_gfx_corner_curve), H(isim_gfx_corner_room), H(isim_path_fill), H(isim_path_stroke), H(isim_path_set_line_style), H(isim_path_set_fill_rule), H(isim_path_gradient),
     H(isim_text_measure), H(isim_text_end_point), H(isim_text_draw), H(isim_text_measure_f), H(isim_text_end_point_f), H(isim_text_draw_f),
     H(isim_font_register), H(isim_font_register_listed), H(isim_font_app_face), H(isim_font_lookup), H(isim_font_has_char), H(isim_set_status_bar_style), H(isim_set_status_bar_hidden), H(isim_next_event), H(isim_text_input), H(isim_capture_buttons),
     H(isim_bundle_path), H(isim_post_wakeup), H(isim_open_url), H(isim_shell_present), H(isim_shell_request),
-    H(isim_image_load), H(isim_image_load_data), H(isim_image_symbol), H(isim_image_symbol_variable), H(isim_image_draw), H(isim_image_is_template), H(isim_image_free), H(isim_image_draw_part), H(isim_image_pixel_size), H(isim_image_draw_symbol), H(isim_image_symbol_layers), H(isim_image_symbol_size), H(isim_image_draw_symbol_layered),
+    H(isim_image_load), H(isim_image_load_data), H(isim_image_symbol), H(isim_image_symbol_variable), H(isim_image_draw), H(isim_image_is_template), H(isim_image_free), H(isim_image_draw_part), H(isim_image_pixel_size), H(isim_image_draw_symbol), H(isim_image_symbol_layers), H(isim_image_symbol_size), H(isim_image_draw_symbol_layered), H(isim_image_draw_symbol_palette),
     H(isim_gfx_backdrop_material), H(isim_gfx_backdrop_tone), H(isim_gfx_backdrop_tones), H(isim_text_draw_box),
     H(isim_gfx_rotate), H(isim_gfx_concat), H(isim_gfx_clip_path), H(isim_gfx_get_alpha), H(isim_gfx_backdrop_blur), H(isim_gfx_set_blend), H(isim_gfx_pop_group_masked),
     H(isim_audio_available), H(isim_audio_buffer_create), H(isim_audio_buffer_release), H(isim_audio_play), H(isim_audio_stop),
@@ -5603,6 +9361,7 @@ static const struct shim isim_table[] = {
     H(isim_xcui_launch), H(isim_xcui_running), H(isim_xcui_send), H(isim_xcui_snapshot), H(isim_xcui_screenshot), H(isim_xcui_terminate_all), H(isim_xcui_free), H(isim_xcui_terminate),
     H(isim_gamepad_poll), H(isim_gamepad_rumble), H(isim_gamepad_battery), H(isim_gamepad_set_light), H(isim_gamepad_motion), H(isim_gamepad_effect), H(isim_mouse_poll), H(isim_image_create_bgra), H(isim_image_update_bgra),
     H(isim_image_draw_quad), H(isim_gfx_pop_group_shadow), H(isim_gfx_push_shadow_group), H(isim_gfx_pop_shadow_group), H(isim_gfx_glass), H(isim_gfx_screen_snapshot), H(isim_gfx_pop_group_tinted),
+    H(isim_gfx_sheet_material),
     H(isim_gfx_pop_group_filtered), H(isim_gfx_pop_group_shaded), H(isim_set_home_indicator_autohide), H(isim_set_deferred_system_edges), H(isim_gfx_glass_shapes), H(isim_gfx_glass_ground),
     H(isim_icu_version), H(isim_icu_collate), H(isim_icu_date_format), H(isim_icu_date_parse), H(isim_icu_date_pattern),
     H(isim_icu_date_symbols), H(isim_icu_cal_fields), H(isim_icu_cal_date), H(isim_icu_cal_add), H(isim_icu_cal_limit),

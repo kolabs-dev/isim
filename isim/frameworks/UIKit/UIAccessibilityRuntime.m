@@ -359,6 +359,53 @@ static BOOL is_element(id e) {
     return [super accessibilityFrame];
 }
 @end
+/* SwiftUI buttons and toggles are semantic elements, independent of the UIKit controls used to
+   draw them. Keep one element per control across layout passes. Read its geometry, state and
+   actions from the control so scrolling, transforms and value changes take effect immediately. */
+@interface __IsimSwiftUIControlElement : UIAccessibilityElement
+@end
+@implementation __IsimSwiftUIControlElement
+- (CGRect)accessibilityFrame { return [self.accessibilityContainer accessibilityFrame]; }
+- (CGRect)accessibilityFrameInContainerSpace { return ((UIView *)self.accessibilityContainer).bounds; }
+- (CGPoint)accessibilityActivationPoint { return [self.accessibilityContainer accessibilityActivationPoint]; }
+- (NSString *)accessibilityLabel { return [self.accessibilityContainer accessibilityLabel]; }
+- (NSString *)accessibilityValue { id v = self.accessibilityContainer; return [v accessibilityValue] ?: default_value(v); }
+- (NSString *)accessibilityHint { return [self.accessibilityContainer accessibilityHint]; }
+- (UIAccessibilityTraits)accessibilityTraits { return effective_traits(self.accessibilityContainer); }
+- (BOOL)accessibilityRespondsToUserInteraction { return [self.accessibilityContainer accessibilityRespondsToUserInteraction]; }
+- (NSArray *)accessibilityCustomActions { return [self.accessibilityContainer accessibilityCustomActions]; }
+- (BOOL)accessibilityActivate {
+    UIControl *v = self.accessibilityContainer;
+    if (!v.enabled || v.accessibilityElementsHidden) return NO;
+    BOOL (^action)(void) = objc_getAssociatedObject(v, &k_act_handler);
+    return (action && action()) || [v accessibilityActivate];
+}
+- (BOOL)accessibilityElementIsFocused { return [self.accessibilityContainer accessibilityElementIsFocused]; }
+@end
+
+static __IsimSwiftUIControlElement *control_element(id v) {
+    if (!v) return nil;
+    NSArray *elements = objc_getAssociatedObject(v, &k_elements);
+    return elements.count == 1 && [elements.firstObject isKindOfClass:__IsimSwiftUIControlElement.class] ? elements.firstObject : nil;
+}
+NSString *isim_ui_accessibility_identifier(id e) {
+    return control_element(e).accessibilityIdentifier ?: ([e respondsToSelector:@selector(accessibilityIdentifier)] ? [e accessibilityIdentifier] : nil);
+}
+@implementation UIControl (IsimSwiftUIAccessibility)
+- (void)_isim_setSwiftUIAccessibilityIdentifier:(NSString *)identifier {
+    __IsimSwiftUIControlElement *element = control_element(self);
+    if (!element) {
+        // The control is the container even when no identifier was requested. An
+        // explicit accessibility container supplied by a custom control takes priority.
+        if (self.accessibilityElements) { self.accessibilityIdentifier = identifier; return; }
+        element = [[__IsimSwiftUIControlElement alloc] initWithAccessibilityContainer:self];
+        self.accessibilityElements = @[element];
+        self.isAccessibilityElement = NO;
+    }
+    element.accessibilityIdentifier = identifier;
+}
+@end
+
 @implementation UIAccessibilityCustomAction { NSAttributedString *_isimAttributedName; }
 @synthesize image = _image, category = _category;
 - (instancetype)initWithName:(NSString *)n target:(id)t selector:(SEL)s { if ((self = [super init])) { _name = [n copy]; _target = t; _selector = s; } return self; }
@@ -416,7 +463,11 @@ static NSArray *flatten_groups(NSArray *g) {
 static NSArray *collect(id node, BOOL top) {
     if ([node isKindOfClass:[UIView class]] && !visible(node)) return @[];
     if (!top && [node accessibilityElementsHidden]) return @[];
-    NSArray *explicitElems = [node accessibilityElements];
+    /* Track the backing control internally: it owns the action, rotor and focus handlers.
+       Expose the stable semantic element to accessibility clients and focus notifications. */
+    __IsimSwiftUIControlElement *control = control_element(node);
+    if (control && ![node shouldGroupAccessibilityChildren]) return is_element(control) ? @[node] : @[];
+    NSArray *explicitElems = control ? nil : [node accessibilityElements];
     if (explicitElems) {
         NSMutableArray *g = [NSMutableArray array];
         for (id e in explicitElems) {
@@ -549,7 +600,7 @@ NSString *isim_ui_accessibility_description(id e, BOOL withHint) {
     return s;
 }
 NSString *isim_ui_accessibility_dump(UIView *v) {
-    if (!is_element(v)) return nil;
+    if (!is_element(control_element(v) ?: (id)v)) return nil;
     NSString *d = isim_ui_accessibility_description(v, NO);
     return d.length ? d : nil;
 }
@@ -596,7 +647,7 @@ static __weak id vo_focus;
 static __strong id vo_focus_strong __attribute__((unused));      /* non-view elements (UIAccessibilityElement) are owned by their containers */
 static BOOL vo_was_running;
 
-id isim_ui_voiceover_focus(void) { return vo_focus; }
+id isim_ui_voiceover_focus(void) { id e = vo_focus; return control_element(e) ?: e; }
 @implementation NSObject (UIAccessibilityFocusState)
 - (BOOL)accessibilityElementIsFocused { return UIAccessibilityIsVoiceOverRunning() && vo_focus == self; }
 @end
@@ -616,6 +667,7 @@ static void draw_cursor(void) {
     isim_ui_set_needs_display();
 }
 static void focus(id e, BOOL announce) {
+    if ([e isKindOfClass:__IsimSwiftUIControlElement.class]) e = [e accessibilityContainer];
     id old = vo_focus;
     if (old && old != e) {
         [old accessibilityElementDidLoseFocus];
@@ -627,7 +679,7 @@ static void focus(id e, BOOL announce) {
         [e accessibilityElementDidBecomeFocused];
         void (^h)(BOOL) = objc_getAssociatedObject(e, &k_focus_handler);
         if (h) h(YES);
-        [NSNotificationCenter.defaultCenter postNotificationName:UIAccessibilityElementFocusedNotification object:nil userInfo:@{ UIAccessibilityFocusedElementKey: e }];
+        [NSNotificationCenter.defaultCenter postNotificationName:UIAccessibilityElementFocusedNotification object:nil userInfo:@{ UIAccessibilityFocusedElementKey: control_element(e) ?: e }];
     }
     draw_cursor();
     if (e && announce) speak(isim_ui_accessibility_description(e, YES));
@@ -1030,7 +1082,7 @@ void isim_ui_voiceover_command(NSString *c) {
         id found = nil;
         for (id e in isim_ui_accessibility_elements()) {
             for (id x = e; x && !found; x = [x isKindOfClass:[UIView class]] ? [(UIView *)x superview] : [x respondsToSelector:@selector(accessibilityContainer)] ? [x accessibilityContainer] : nil)
-                if ([[x accessibilityIdentifier] isEqualToString:ident]) found = e;
+                if ([isim_ui_accessibility_identifier(x) isEqualToString:ident]) found = e;
             if (found) break;
         }
         if (found) focus(found, YES); else NSLog(@"isim: VoiceOver focus: no element %@", ident);

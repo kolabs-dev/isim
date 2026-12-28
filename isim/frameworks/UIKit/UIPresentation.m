@@ -22,6 +22,7 @@
 #include <objc/message.h>
 #import <UIKit/UIPresentationController.h>
 #import <UIKit/UISplitViewController.h>
+#include <isim_host_cg.h>
 #include <math.h>
 
 UITransitionContextViewControllerKey const UITransitionContextFromViewControllerKey = @"UITransitionContextFromViewController";
@@ -167,7 +168,7 @@ static BOOL compact_width(UIView *v) { CGFloat w = v.window ? v.window.bounds.si
 /* ---- sheets ---- */
 @interface __IsimDetentContext : NSObject <UISheetPresentationControllerDetentResolutionContext>
 @property (nonatomic, strong) UITraitCollection *containerTraitCollection;
-@property (nonatomic) CGFloat maximumDetentValue;
+@property (nonatomic) CGFloat maximumDetentValue, mediumValue;
 @end
 @implementation __IsimDetentContext @end
 
@@ -175,6 +176,33 @@ static BOOL compact_width(UIView *v) { CGFloat w = v.window ? v.window.bounds.si
 static CGFloat medium_lift(void) {
     return isim_ui_glass() && isim_ui_device()->safe_bottom > 0 ? 22 : 0;
 }
+/* Floating sheets lay out at the container width and scale the finished card about its centre.
+   Keep detents in unscaled, bottom-safe-area-excluding points. Only the drag and dimming positions
+   are in window coordinates. A large sheet touches the edges and has no transform. */
+static BOOL glass_phone_sheet(void) {
+    return isim_ui_glass() && UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+}
+static const CGFloat sheet_margin = 8;
+static CGFloat sheet_scale(CGFloat width) { return width > 2 * sheet_margin ? 1 - 2 * sheet_margin / width : 1; }
+static CGFloat sheet_medium_value(CGFloat height, CGFloat width, CGFloat bottom, CGFloat lift) {
+    CGFloat scale = sheet_scale(width), margin = scale < 1 ? sheet_margin : 0;
+    return round((floor(height / 2) + lift - margin) / scale) - bottom;
+}
+static CGFloat sheet_top(CGFloat height, CGFloat width, CGFloat largeTop, CGFloat bottom, CGFloat value, CGFloat pixels) {
+    if (value >= height - largeTop - bottom) return largeTop;
+    CGFloat model = round((value + bottom) * pixels) / pixels;
+    if (model >= height - largeTop) return largeTop;
+    CGFloat scale = sheet_scale(width), margin = scale < 1 ? sheet_margin : 0;
+    CGFloat top = height - margin - model * scale;
+    // In a short landscape container the last few points can fall in presentedFrame's inset ramp.
+    // There margin = top - largeTop, so solve for it with the corresponding scale.
+    if (top < largeTop + margin && model < width) {
+        margin = (height - largeTop - model) / (2 * (1 - model / width));
+        return largeTop + margin;
+    }
+    return top;
+}
+
 @implementation UISheetPresentationControllerDetent {
     CGFloat (^_resolver)(id<UISheetPresentationControllerDetentResolutionContext>);
     int _kind;                                      /* 0 medium, 1 large, 2 custom */
@@ -190,7 +218,10 @@ static CGFloat medium_lift(void) {
 - (CGFloat)resolvedValueInContext:(id<UISheetPresentationControllerDetentResolutionContext>)c {
     CGFloat max = c.maximumDetentValue;
     if (_kind == 1) return max;
-    if (_kind == 0) return floor(isim_ui_device()->height / 2) + medium_lift();
+    if (_kind == 0) {
+        if ([c isKindOfClass:__IsimDetentContext.class]) return ((__IsimDetentContext *)c).mediumValue;
+        return floor(isim_ui_device()->height / 2) + medium_lift();
+    }
     CGFloat v = _resolver ? _resolver(c) : max;
     return v == UISheetPresentationControllerDetentInactive ? v : fmin(max, fmax(0, v));
 }
@@ -202,10 +233,14 @@ static CGFloat medium_lift(void) {
 @end
 @interface __IsimPresentation : NSObject
 - (void)sheetDetentsChanged:(BOOL)animated;
+- (CGRect)presentedFrame;
 @end
 
 @implementation UISheetPresentationController
 @dynamic delegate;
+- (CGRect)frameOfPresentedViewInContainerView {
+    return self._isim_p && glass_phone_sheet() ? [self._isim_p presentedFrame] : [super frameOfPresentedViewInContainerView];
+}
 - (instancetype)initWithPresentedViewController:(UIViewController *)presented presentingViewController:(UIViewController *)presenting {
     if ((self = [super initWithPresentedViewController:presented presentingViewController:presenting])) {
         self._isim_style = UIModalPresentationPageSheet;
@@ -359,32 +394,302 @@ static char kSheetPlacement;
 @end
 
 @interface __IsimGrabber : UIView
+@property (nonatomic) BOOL indicatorHidden, systemBackground;
 @end
 @implementation __IsimGrabber
 - (void)_isim_drawContent {
+    if (_indicatorHidden) return;
     double c[4]; isim_ui_rgba(UIColor.tertiaryLabelColor, c); CGSize s = self.bounds.size;
-    if (isim_ui_glass() && isim_ui_style() == UIUserInterfaceStyleDark) c[3] *= 1.22;     /* iOS 26: a little brighter on dark sheets */
-    isim_gfx_fill_rounded(0, 0, s.width, s.height, s.height / 2, c); }
+    BOOL dark = isim_ui_style() == UIUserInterfaceStyleDark;
+    // Over a system sheet the handle adds light in dark mode and subtracts
+    // it in light mode. A custom background still uses the label colour.
+    isim_gfx_save();
+    if (_systemBackground && !UIAccessibilityIsReduceTransparencyEnabled() && !UIAccessibilityIsDarkerSystemColorsEnabled()) {
+        if (!dark) for (int i = 0; i < 3; ++i) c[i] = 1 - c[i];
+        isim_gfx_set_blend(dark ? 1 : 6);
+    } else if (isim_ui_glass() && dark) c[3] *= 1.22;
+    isim_gfx_fill_rounded(0, 0, s.width, s.height, s.height / 2, c);
+    isim_gfx_restore();
+}
 @end
+
+/* SwiftUI supplies its preferences through the sheet's delegate. A nil colour asks for the
+   system material. UIKit controllers keep their own backgrounds, including transparent ones. */
+@protocol __IsimSheetPreferences <NSObject>
+@property (nonatomic, readonly) UIColor *_isim_sheetBackground;
+@end
+
+static UIColor *sheet_page_background(void) {
+    static UIColor *color;
+    if (!color) color = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        if (traits.userInterfaceStyle != UIUserInterfaceStyleDark) return UIColor.systemBackgroundColor;
+        if (traits.accessibilityContrast == UIAccessibilityContrastHigh) return UIColor.secondarySystemBackgroundColor;
+        // The elevated sheet's dark surface is slightly less blue than systemGray6.
+        return [UIColor colorWithRed:28 / 255. green:28 / 255. blue:29 / 255. alpha:1];
+    }];
+    return color;
+}
+
+/* Keep the shadow and side lines outside the card. A dark fill underneath
+   the entire sheet would bleed through its antialiased boundary. */
+static void sheet_exterior(CGRect b, const double *radii, double reach) {
+    CGRect outer = CGRectInset(b, -reach, -reach);
+    isim_path_begin(); isim_path_rect(outer.origin.x, outer.origin.y, outer.size.width, outer.size.height, 0);
+    isim_path_corners(b.origin.x, b.origin.y, b.size.width, b.size.height, radii);
+    isim_path_set_fill_rule(1); isim_gfx_clip_path();
+}
 
 /* The outline of a floating iOS 26 sheet, behind it: in light mode a thin dark line down its sides that fades around the
    corners, and hardly any above and below. The view is as large as the sheet and a point larger on each side. */
-@interface __IsimSheetEdge : UIView
-@property (nonatomic) CGFloat topRadius, bottomRadius;
-@end
-@implementation __IsimSheetEdge
-- (void)_isim_drawContent {
-    if (isim_ui_style() == UIUserInterfaceStyleDark) return;
-    CGRect b = CGRectInset(self.bounds, 1, 1);
-    double px = 1 / isim_ui_device()->scale, radii[] = { _topRadius, _topRadius, _bottomRadius, _bottomRadius };
-    const struct { double x, y, alpha; } lines[] = { { 2 * px, 0, .21 }, { px, 0, .33 }, { px, px, .05 } };
-    int curve = isim_gfx_corner_curve(2);
+static void sheet_outline(CGRect b, const double *radii, double px) {
+    const struct { double x, y, alpha; } lines[] = { { 2 * px, 0, .21 }, { px, 0, .29 }, { px, .5, .06 } };
     for (int i = 0; i < 3; i++) {
         CGRect r = CGRectInset(b, -lines[i].x, -lines[i].y);
         isim_path_begin();
         isim_path_corners(r.origin.x, r.origin.y, r.size.width, r.size.height, radii);
         isim_path_fill((double[]){ 0, 0, 0, lines[i].alpha });
     }
+}
+
+/* Like the inner lens on a glass card, the lip picks up a second sample
+   further into the sheet. Its band is measured in points, including when
+   a sheet is resized. Only the toned backdrop should bend, never its content. */
+struct sheet_lens { CGSize size; double top, bottom; BOOL dark; };
+static inline int sheet_clamp_i(double v, int lo, int hi) {
+    if (!(v > lo)) return lo;
+    if (!(v < hi)) return hi;
+    return (int)v;
+}
+static void sheet_refract(void *context, uint32_t *pixels, int w, int h, int stride, double x0, double y0, double scale) {
+    const struct sheet_lens *c = context;
+    double hx = c->size.width * .5, hy = c->size.height * .5;
+    double band = MIN(20, MIN(hx, hy));
+    if (band < 1 || !(scale > 0)) return;
+    double inv = 1 / scale;
+    // Read untouched samples by walking inwards on both axes. Split at the
+    // actual centre of the card, even as it slides partly off screen.
+    int midX = sheet_clamp_i(ceil((hx - x0) * scale - .5), 0, w);
+    int midY = sheet_clamp_i(ceil((hy - y0) * scale - .5), 0, h);
+    int leftMin = sheet_clamp_i(floor(-x0 * scale), 0, midX);
+    int leftBand = sheet_clamp_i(ceil((band - x0) * scale), leftMin, midX);
+    int rightMax = sheet_clamp_i(ceil((c->size.width - x0) * scale), midX, w);
+    int rightBand = sheet_clamp_i(floor((c->size.width - band - x0) * scale), midX, rightMax);
+    for (int row = 0; row < h; ++row) {
+        int j = row < midY ? row : h - 1 - (row - midY);
+        double y = y0 + (j + .5) * inv - hy, dy = hy - fabs(y);
+        double r = MIN(MIN(hx, hy), y < 0 ? c->top : c->bottom);
+        if (dy < 0) continue;
+        BOOL fullRow = dy < MAX(band, r);
+        int l0 = leftMin, l1 = fullRow ? midX : leftBand;
+        int r0 = fullRow ? midX : rightBand, r1 = rightMax;
+        int left = l1 - l0, right = r1 - r0;
+        for (int col = 0; col < left + right; ++col) {
+            int i = col < left ? l0 + col : r1 - 1 - (col - left);
+            double x = x0 + (i + .5) * inv - hx, dx = hx - fabs(x);
+            if (dx < 0) continue;
+            double depth = MIN(dx, dy), nx = dx < dy, ny = 1 - nx;
+            if (dx < r && dy < r) {
+                double u = r - dx, v = r - dy, d = sqrt(u*u + v*v);
+                depth = MAX(0, r - d);
+                nx = u / d; ny = v / d;
+            }
+            if (depth >= band || depth < 0) continue;
+            double t = 1 - depth / band, shift = 3 * band * (1 - sqrt(1 - t*t));
+            int mx = (int)MIN((double)w, MIN(fabs(x) * scale, shift * nx * scale + .5));
+            int my = (int)MIN((double)h, MIN(fabs(y) * scale, shift * ny * scale + .5));
+            int sx = i + (x < 0 ? mx : -mx), sy = j + (y < 0 ? my : -my);
+            if ((unsigned)sx >= (unsigned)w || (unsigned)sy >= (unsigned)h) continue;
+            uint32_t *to = pixels + (size_t)j * stride + i;
+            uint32_t a = *to, b = pixels[(size_t)sy * stride + sx];
+            if (a == b || ((a & b) >> 24) != 255) continue;
+            uint32_t result = 0xff000000;
+            for (int k = 0; k < 24; k += 8) {
+                int start = (a >> k) & 255, next = (b >> k) & 255;
+                double share = c->dark ? (next > start ? .057 : .478) : (next > start ? .414 : .017);
+                result |= (uint32_t)(start + (next - start) * share + .5) << k;
+            }
+            *to = result;
+        }
+    }
+}
+
+/* When a partial redraw or ancestor clip trims the sheet, cairo_push_group()
+   clips the intermediate backdrop surface to the clip bounds, starving both
+   the backdrop filter and sheet_refract()'s inward sample reach (up to 3*band).
+   Snapshot the full on-surface sheet region offscreen, run the exact same
+   material + refraction + rim pass there without the caller's clip, and copy
+   the result back under the caller's clip. */
+static void sheet_material_rim(CGRect b, const double *radii, BOOL dark);
+static BOOL sheet_clipped_material(UIView *view, CGRect b, CGRect clip, const double *radii,
+                                   struct sheet_lens *lens, double sigma, const double *tone,
+                                   BOOL dark, BOOL *ok) {
+    for (UIView *v = view; v; v = v.superview)
+        if (v.alpha < .999 || v.layer.mask) return NO;
+    CGContextRef cg = isim_cg_current_context();
+    if (!cg) return NO;
+    double m[7];
+    isim_cg_get_ctm(m);
+    if (!(m[0] > 0 && m[3] > 0 && fabs(m[0] - m[3]) < 1e-6 &&
+          fabs(m[1]) < 1e-6 && fabs(m[2]) < 1e-6 && m[6] > 0)) return NO;
+    double scale = m[0];
+    int sh = (int)lround(m[6]), sw = 0;
+    size_t bw = CGBitmapContextGetWidth(cg);
+    if (bw > 0) sw = (int)bw;
+    else if (!isim_gfx_offscreen_depth()) sw = (int)lround(isim_ui_device()->width * isim_ui_device()->scale);
+    else {
+        int full = isim_gfx_offscreen_snapshot();
+        if (full) {
+            double fw = 0, fh = 0;
+            isim_image_pixel_size(full, &fw, &fh);
+            isim_image_free(full);
+            sw = (int)lround(fw);
+        }
+    }
+    if (sw <= 0 || sh <= 0) return NO;
+
+    double bx0 = scale * b.origin.x + m[4], by0 = scale * b.origin.y + m[5];
+    double bx1 = scale * CGRectGetMaxX(b) + m[4], by1 = scale * CGRectGetMaxY(b) + m[5];
+    if (!isfinite(bx0 + by0 + bx1 + by1)) return NO;
+    int px0 = (int)floor(fmax(0, fmin(sw, bx0))), py0 = (int)floor(fmax(0, fmin(sh, by0)));
+    int px1 = (int)ceil(fmax(0, fmin(sw, bx1))), py1 = (int)ceil(fmax(0, fmin(sh, by1)));
+    if (px1 <= px0 || py1 <= py0) { *ok = YES; return YES; }
+
+    double cx0 = scale * CGRectGetMinX(clip) + m[4], cy0 = scale * CGRectGetMinY(clip) + m[5];
+    double cx1 = scale * CGRectGetMaxX(clip) + m[4], cy1 = scale * CGRectGetMaxY(clip) + m[5];
+    if (cx0 <= px0 + .01 && cy0 <= py0 + .01 && cx1 >= px1 - .01 && cy1 >= py1 - .01) return NO;
+
+    int pw = px1 - px0, ph = py1 - py0;
+    if ((long)pw * ph > 40000000L) return NO;
+    double rx = (px0 - m[4]) / scale, ry = (py0 - m[5]) / scale;
+    int snap = isim_gfx_screen_snapshot(rx, ry, (pw - 1e-6) / scale, (ph - 1e-6) / scale);
+    if (!snap) return NO;
+    if (!isim_gfx_offscreen_begin(pw, ph, 1, 0)) { isim_image_free(snap); return NO; }
+    isim_gfx_set_blend(5);
+    isim_image_draw(snap, 0, 0, pw, ph, NULL, 1);
+    isim_gfx_set_blend(0);
+    isim_image_free(snap);
+
+    isim_gfx_scale(scale, scale);
+    isim_gfx_translate(-rx, -ry);
+    isim_path_begin(); isim_path_corners(1, 1, b.size.width, b.size.height, radii); isim_gfx_clip_path();
+    isim_gfx_push_group();
+    BOOL material = isim_gfx_sheet_material(1, 1, b.size.width, b.size.height, sigma, tone, px0, py0);
+    isim_gfx_pop_group_shaded(material ? sheet_refract : NULL, lens, 0, 1, 1, 1, b.size.width, b.size.height);
+    if (material) sheet_material_rim(b, radii, dark);
+    int shaded = material ? isim_gfx_offscreen_snapshot() : 0;
+    isim_gfx_offscreen_end();
+    if (!shaded) { *ok = NO; return YES; }
+    isim_gfx_save();
+    isim_gfx_translate(rx, ry);
+    isim_gfx_scale(1 / scale, 1 / scale);
+    isim_gfx_set_blend(5);
+    isim_image_draw(shaded, 0, 0, pw, ph, NULL, 1);
+    isim_gfx_restore();
+    isim_image_free(shaded);
+    *ok = YES;
+    return YES;
+}
+
+/* The material has a soft inner shadow offset down the panel, with a bright
+   reflection at both horizontal edges. Follow the card's actual contour, even
+   when the bottom corners track the screen and the top corners do not. */
+static void sheet_material_rim(CGRect b, const double *radii, BOOL dark) {
+    double x = b.origin.x, y = b.origin.y, w = b.size.width, h = b.size.height;
+    if (MIN(w, h) > 4) {
+        double inner[4];
+        for (int i = 0; i < 4; ++i) inner[i] = MAX(0, radii[i] - 2);
+        isim_path_begin(); isim_path_corners(x + 2, y + 10, w - 4, h - 4, inner);
+        // Approximate the falloff with nested strokes of equal optical density.
+        if (dark) isim_path_stroke(20, (double[]){ 0, 0, 0, .02 });
+        else {
+            const double widths[] = { 6, 10, 15, 21 };
+            for (int i = 0; i < 4; ++i) isim_path_stroke(widths[i], (double[]){ 0, 0, 0, .004 });
+        }
+    }
+    // The bright reflection is just under a point wide. Fade it round the corners.
+    isim_path_begin(); isim_path_corners(x, y, w, h, radii);
+    const double edge[] = { 1, 1, 1, dark ? .108 : 1, 1, 1, 1, 0 };
+    const double crest[] = { 1, 1, 1, dark ? .087 : .066, 1, 1, 1, 0 };
+    const double glow[] = { 1, 1, 1, dark ? .10 : .82, 1, 1, 1, dark ? .035 : .30,
+                            1, 1, 1, dark ? .01 : .09, 1, 1, 1, 0 };
+    for (int i = 0; i < 2; ++i) {
+        double start = i ? y + h : y, sign = i ? -1 : 1;
+        double reach = MIN(h / 2, MAX(1, radii[2 * i]));
+        isim_path_gradient(1, 0, (double[]){ x, start, x, start + sign * reach }, 2, (double[]){ 0, 1 }, edge, 1, dark ? 1.76 : 1.92, NULL);
+        isim_gfx_save();
+        if (!dark) isim_gfx_set_blend(1);
+        isim_path_gradient(1, 0, (double[]){ x, start, x, start + sign * reach }, 2, (double[]){ 0, 1 }, crest, 1, 1.08, NULL);
+        isim_gfx_restore();
+        isim_path_gradient(1, 0, (double[]){ x, start, x, start + sign * MIN(8, h / 2) },
+                           4, (double[]){ 0, .25, .5, 1 }, glow, 1, 16, NULL);
+    }
+}
+
+@interface __IsimSheetEdge : UIView
+@property (nonatomic) CGFloat topRadius, bottomRadius;
+@property (nonatomic) BOOL material;
+@end
+@implementation __IsimSheetEdge
+- (void)_isim_drawContent {
+    BOOL dark = isim_ui_style() == UIUserInterfaceStyleDark;
+    CGRect b = CGRectInset(self.bounds, 1, 1);
+    double px = 1 / isim_ui_device()->scale, radii[] = { _topRadius, _topRadius, _bottomRadius, _bottomRadius };
+    if (_material) {
+        // Read the dimmed page before casting the shadow. The small blur leaves underlying shapes visible.
+        if (CGRectIsEmpty(b)) return;
+        int curve = isim_gfx_corner_curve(1);
+        CGContextRef cg = isim_cg_current_context();
+        CGRect clip = cg ? CGContextGetClipBoundingBox(cg) : b;
+        CGRect vis = CGRectIntersection(clip, b);
+        if (!CGRectIsNull(vis) && !CGRectIsEmpty(vis)) {
+            // Attenuate luminance more than chroma, and ease off the lift in bright areas of a dark sheet.
+            const double lightTone[] = { .53, .96, -.49, .03, 0 }, darkTone[] = { .1255, 1.18, -.255, -.33, .11 };
+            double sigma = dark ? 3.2 : 3.1;
+            const double *tone = dark ? darkTone : lightTone;
+            BOOL material = !UIAccessibilityIsReduceTransparencyEnabled();
+            BOOL handled = NO;
+            if (material && !CGRectContainsRect(clip, CGRectInset(b, .01, .01))) {
+                struct sheet_lens lens = { b.size, _topRadius, _bottomRadius, dark };
+                handled = sheet_clipped_material(self, b, clip, radii, &lens, sigma, tone, dark, &material);
+            }
+            if (!handled || !material) {
+                isim_gfx_save();
+                isim_path_begin(); isim_path_corners(1, 1, b.size.width, b.size.height, radii); isim_gfx_clip_path();
+                if (!handled && material) {
+                    struct sheet_lens lens = { b.size, _topRadius, _bottomRadius, dark };
+                    isim_gfx_push_group();
+                    material = isim_gfx_sheet_material(1, 1, b.size.width, b.size.height, sigma, tone, 0, 0);
+                    isim_gfx_pop_group_shaded(material ? sheet_refract : NULL, &lens, 0, 1, 1, 1, b.size.width, b.size.height);
+                }
+                if (!material) {
+                    double fill[4]; isim_ui_rgba(sheet_page_background(), fill);
+                    isim_gfx_fill_rounded(1, 1, b.size.width, b.size.height, 0, fill);
+                } else {
+                    sheet_material_rim(b, radii, dark);
+                }
+                isim_gfx_restore();
+            }
+        }
+        // A translucent sheet must not see its own shadow or the filled edge underneath it.
+        isim_gfx_save();
+        const double blur = 34, offset = 9;
+        sheet_exterior(b, radii, 2 * blur);
+        isim_gfx_push_shadow_group(blur, 0, offset);
+        isim_path_begin(); isim_path_corners(1, 1, b.size.width, b.size.height, radii);
+        isim_path_fill((double[]){0, 0, 0, 1});
+        isim_gfx_pop_shadow_group((double[]){0, 0, 0, .12}, blur, 0, offset);
+        // The same side outline as an opaque card, clipped outside the translucent material.
+        if (!dark) sheet_outline(b, radii, px);
+        isim_gfx_restore();
+        isim_gfx_corner_curve(curve);
+        return;
+    }
+    if (dark) return;
+    int curve = isim_gfx_corner_curve(1);
+    isim_gfx_save();
+    sheet_exterior(b, radii, MAX(2 * px, .5));
+    sheet_outline(b, radii, px);
+    isim_gfx_restore();
     isim_gfx_corner_curve(curve);
 }
 @end
@@ -429,6 +734,7 @@ enum { P_FULL, P_SHEET, P_POPOVER, P_FORMCARD };          /* layout kinds */
 @property (nonatomic, strong) id<UIViewControllerInteractiveTransitioning> interaction;
 @property (nonatomic) CGFloat sheetTop, dragStartTop;
 @property (nonatomic) BOOL dismissing, presentingNow;
+@property (nonatomic, weak) id<__IsimSheetPreferences> swiftUISheet;
 @property (nonatomic, strong) UIView *covered;                  /* the covered presenter's view, and its place during a transition */
 @property (nonatomic, weak) UIView *coveredSuper; @property (nonatomic) NSUInteger coveredIndex;
 @property (nonatomic) CGRect coveredBounds; @property (nonatomic) CGPoint coveredCenter;
@@ -481,12 +787,16 @@ static UIView *top_view(UIViewController *vc);
     __IsimDetentContext *ctx = [__IsimDetentContext new];
     ctx.containerTraitCollection = _container.traitCollection;
     CGFloat H = [self H], large = H - [self largeTop];
-    ctx.maximumDetentValue = large;
+    BOOL glass = glass_phone_sheet();
+    CGFloat width = _container.bounds.size.width, bottom = glass ? _container.window.safeAreaInsets.bottom : 0;
+    ctx.maximumDetentValue = MAX(0, large - bottom);
+    ctx.mediumValue = glass ? sheet_medium_value(H, width, bottom, medium_lift()) : floor(isim_ui_device()->height / 2) + medium_lift();
     NSMutableArray *out = [NSMutableArray array];
     for (UISheetPresentationControllerDetent *d in s.detents ?: @[[UISheetPresentationControllerDetent largeDetent]]) {
         CGFloat v = [d resolvedValueInContext:ctx];
         if (v == UISheetPresentationControllerDetentInactive || v <= 0) continue;
-        [out addObject:@[@(H - v), d.identifier ?: @""]];
+        CGFloat top = glass ? sheet_top(H, width, [self largeTop], bottom, v, isim_ui_device()->scale) : H - v;
+        [out addObject:@[@(top), d.identifier ?: @""]];
     }
     if (!out.count) [out addObject:@[@(H - large), UISheetPresentationControllerDetentIdentifierLarge]];
     [out sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[0] compare:b[0]]; }];
@@ -502,7 +812,7 @@ static UIView *top_view(UIViewController *vc);
     CGRect b = _container.bounds;
     switch (_kind) {
     case P_SHEET: {
-        CGFloat inset = isim_ui_glass() && _sheetTop > [self largeTop] ? MIN(8, _sheetTop - [self largeTop]) : 0;
+        CGFloat inset = isim_ui_glass() && _sheetTop > [self largeTop] ? MIN(sheet_margin, _sheetTop - [self largeTop]) : 0;
         return CGRectMake(inset, _sheetTop, b.size.width - 2*inset, MAX(0, b.size.height - _sheetTop - inset));
     }
     case P_FORMCARD: {
@@ -542,14 +852,33 @@ static UIView *top_view(UIViewController *vc);
     // The floating sheet keeps its full layout width. Scale its entire contents about the centre.
     if (isim_ui_glass() && f.size.width > 0) {
         CGFloat width = MAX(f.size.width, _container.bounds.size.width), scale = f.size.width / width;
-        CGFloat height = round(f.size.height / scale), bottom = CGRectGetMaxY(f);      /* whole points before scaling */
+        CGFloat pixels = glass_phone_sheet() ? isim_ui_device()->scale : 1;
+        CGFloat height = round(f.size.height * pixels / scale) / pixels, bottom = CGRectGetMaxY(f);
         CGFloat radius = isim_ui_device()->corner_radius, preferred = [self sheet].preferredCornerRadius;
         _edge.hidden = scale == 1;
-        v.layer.shadowOpacity = _edge.hidden ? 0 : .12;     /* only a floating sheet casts a shadow */
+        if (_swiftUISheet) {
+            UIColor *background = _swiftUISheet._isim_sheetBackground;
+            _grabber.systemBackground = !background;
+            _edge.material = !background && !_edge.hidden;
+            v.backgroundColor = background ?: (_edge.material ? UIColor.clearColor : sheet_page_background());
+            if (background) _edge.hidden = YES;    /* explicit transparent backgrounds must see through the card */
+            // The hosting controller's root should still reserve the full local home-indicator inset.
+            // UIView already reserves the part of that inset intersecting the transformed card.
+            CGFloat safe = _container.window.safeAreaInsets.bottom;
+            CGFloat extra = MAX(0, safe - MAX(0, safe - f.origin.x) / scale);
+            _presented.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 0, extra, 0);
+            v.layer.cornerRadius = preferred >= 0 ? preferred : 38;
+        }
+        v.layer.shadowOpacity = _edge.hidden || _edge.material ? 0 : .12;     /* only a floating sheet casts a shadow */
         _edge.frame = CGRectInset(CGRectMake(f.origin.x, bottom - height * scale, f.size.width, height * scale), -1, -1);
-        if (preferred > 0 || radius <= 0) _edge.topRadius = _edge.bottomRadius = v.layer.cornerRadius * scale;
-        else {                                                             /* the lower corners follow the screen's */
-            CGFloat lower = MAX(v.layer.cornerRadius, radius - f.origin.x);
+        BOOL attached = glass_phone_sheet() && scale == 1 && preferred < 0;
+        if (preferred > 0 || (_swiftUISheet && preferred == 0) || (radius <= 0 && !attached)) {
+            if (_swiftUISheet) { UICornerConfiguration *none = nil; v.cornerConfiguration = none; }
+            _edge.topRadius = _edge.bottomRadius = v.layer.cornerRadius * scale;
+        } else {
+            // A floating card follows the screen's corners. At full width the
+            // sheet fills its window all the way to the bottom edge.
+            CGFloat lower = attached ? 0 : MAX(v.layer.cornerRadius, radius - f.origin.x);
             v.cornerConfiguration = [UICornerConfiguration configurationWithUniformTopRadius:[UICornerRadius fixedRadius:v.layer.cornerRadius]
                                                                          uniformBottomRadius:[UICornerRadius fixedRadius:lower]];
             _edge.topRadius = v.layer.cornerRadius * scale; _edge.bottomRadius = lower * scale;
@@ -562,14 +891,17 @@ static UIView *top_view(UIViewController *vc);
     v.frame = f;
     if (isim_ui_glass()) {
         CGFloat px = isim_ui_device()->scale, grip = 60 * grown, start = CGRectGetMidY(f) - f.size.height * grown / 2;
-        _grabber.frame = CGRectMake(CGRectGetMidX(f) - grip / 2, round((start + 6 * grown) * px) / px, grip, 4);
+        // Snap the two edges separately after scaling the four-point grabber with the card.
+        CGFloat y = round((start + 6 * grown) * px) / px, end = round((start + 10 * grown) * px) / px;
+        _grabber.frame = CGRectMake(CGRectGetMidX(f) - grip / 2, y, grip, end - y);
     } else _grabber.frame = CGRectMake(floor(CGRectGetMidX(f) - 18), top + 5, 36, 5);
     NSArray *tops = [self detentTops];
     CGFloat H = [self H], smallest = [tops.lastObject[0] doubleValue], large = [tops.firstObject[0] doubleValue];
     /* dimming: off at or below the largest undimmed detent, ramping up towards the next larger detent */
     NSString *und = [self sheet].largestUndimmedDetentIdentifier;
     CGFloat dim;
-    if (und) {
+    if (_swiftUISheet && [und isEqualToString:UISheetPresentationControllerDetentIdentifierLarge]) dim = 0;
+    else if (und) {
         CGFloat ut = [self topForIdentifier:und], next = ut;
         for (NSArray *t in tops) if ([t[0] doubleValue] < ut - 0.5) next = [t[0] doubleValue];
         dim = ut - next < 1 ? 0 : [self dimMax] * fmin(1, fmax(0, (ut - top) / (ut - next)));
@@ -594,7 +926,8 @@ static UIView *top_view(UIViewController *vc);
     CGFloat top = [self topForIdentifier:[self sheet].selectedDetentIdentifier];
     if (animated) isim_ui_animate(0.45, 0, 0, 1, 0.9, 0, ^{ [self applySheetTop:top]; }, nil);
     else [UIView performWithoutAnimation:^{ [self applySheetTop:top]; }];
-    _grabber.hidden = ![self sheet].prefersGrabberVisible;
+    _grabber.indicatorHidden = ![self sheet].prefersGrabberVisible;
+    _grabber.hidden = !_swiftUISheet && _grabber.indicatorHidden;
 }
 - (BOOL)passesTouchesAt:(CGPoint)pt {
     if (_kind == P_SHEET) return _dim.alpha < 0.01;
@@ -939,12 +1272,20 @@ UIViewController *isim_ui_presentation_host(UIViewController *vc, UIModalPresent
     UIView *c = _container, *v = _presented.view;
     UISheetPresentationController *s = [self sheet];
     s._isim_p = self;
+    // The app can replace the public delegate after presentation. Read SwiftUI's
+    // private preferences only from the provider that supplied them.
+    id provider = s.delegate;
+    if (isim_ui_glass() && [provider respondsToSelector:@selector(_isim_sheetBackground)]) _swiftUISheet = provider;
     _dim = [[UIView alloc] initWithFrame:c.bounds];
     _dim.backgroundColor = UIColor.blackColor; _dim.alpha = 0;
     _dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [c addSubview:_dim];
+    if (_swiftUISheet) {
+        _dim.accessibilityIdentifier = @"sheet-dim";
+        v.accessibilityIdentifier = @"sheet-card";
+    }
     v.autoresizingMask = UIViewAutoresizingNone;
-    [v.layer _isim_setPanelCurve:isim_ui_glass()];
+    [v.layer _isim_setPanelCurve:NO];
     v.layer.cornerRadius = s.preferredCornerRadius > 0 ? s.preferredCornerRadius : isim_ui_glass() ? 38 : 10; v.layer.cornerCurve = kCACornerCurveContinuous; v.clipsToBounds = YES;   /* iOS 26: rounder sheets */
     v.layer.shadowColor = UIColor.blackColor.CGColor; v.layer.shadowOpacity = 0.12; v.layer.shadowRadius = 3; v.layer.shadowOffset = CGSizeMake(0, -1);
     if (isim_ui_glass()) {
@@ -955,8 +1296,10 @@ UIViewController *isim_ui_presentation_host(UIViewController *vc, UIModalPresent
     [c addSubview:v];
     _grabber = [__IsimGrabber new];
     _grabber.userInteractionEnabled = NO;
-    _grabber.hidden = !s.prefersGrabberVisible;
-    _grabber.accessibilityIdentifier = @"isim-sheet-grabber";
+    // Preserve SwiftUI's scriptable drag target even when only the visual indicator is hidden.
+    _grabber.indicatorHidden = !s.prefersGrabberVisible;
+    _grabber.hidden = !_swiftUISheet && _grabber.indicatorHidden;
+    _grabber.accessibilityIdentifier = _swiftUISheet ? @"sheet-grabber" : @"isim-sheet-grabber";
     [c addSubview:_grabber];
     _drag = [[__IsimSheetDrag alloc] initWithTarget:self action:@selector(sheetDragged:)];
     _drag.presentation = self;
@@ -1157,10 +1500,12 @@ UIViewController *isim_ui_presentation_host(UIViewController *vc, UIModalPresent
     if (phase == UITouchPhaseBegan) {
         UIScrollView *held = nil;
         _ignoring = ![self.presentation dragAcceptsTouch:touch heldScroll:&held];
-        if (!_ignoring && held) { held.scrollEnabled = NO; self.heldScroll = held; }
+        // Only restore scrolling if this gesture actually disabled it.
+        if (!_ignoring && held.scrollEnabled) { held.scrollEnabled = NO; self.heldScroll = held; }
     }
     if (!_ignoring) [super _isim_touch:touch phase:phase event:event];
-    if (phase == UITouchPhaseEnded && self.heldScroll && (self.state == UIGestureRecognizerStatePossible || self.state == UIGestureRecognizerStateFailed)) {
+    if ((phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) && self.heldScroll &&
+        (self.state == UIGestureRecognizerStatePossible || self.state == UIGestureRecognizerStateFailed)) {
         self.heldScroll.scrollEnabled = YES; self.heldScroll = nil;
     }
 }

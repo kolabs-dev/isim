@@ -61,6 +61,16 @@ struct SymbolsPage: View {
             }
             .font(.system(size: 60))
             HStack(spacing: 24) {
+                Image(systemName: "heart.circle.fill").symbolRenderingMode(.palette)
+                    .foregroundStyle(.red, .green, .blue).accessibilityIdentifier("three-styles")
+                Image(systemName: "person.2.fill").foregroundStyle(.red, .green).accessibilityIdentifier("auto-palette")
+                Image(systemName: "person.2.fill").symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.red, .green).accessibilityIdentifier("explicit-mono")
+                Image(systemName: "bell.badge.fill").symbolRenderingMode(.multicolor)
+                    .foregroundStyle(.blue).accessibilityIdentifier("tinted-badge")
+            }
+            .font(.system(size: 38))
+            HStack(spacing: 24) {
                 Image(systemName: "star").accessibilityIdentifier("star-plain")
                 Image(systemName: "star").symbolVariant(.fill).accessibilityIdentifier("star-fill")
                 Image(systemName: "star").symbolVariant(.circle).accessibilityIdentifier("star-circle")

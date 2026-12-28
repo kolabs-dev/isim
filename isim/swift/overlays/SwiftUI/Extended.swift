@@ -342,7 +342,6 @@ final class _EffectNode: _WrapperNode {
     var scale = CGSize(width: 1, height: 1), scaleAnchor = UnitPoint.center
     var rotation = 0.0, rotationAnchor = UnitPoint.center
     var hitTesting = true
-    var zIndexValue = 0.0
     var shadow: (UIColor, CGFloat, CGFloat, CGFloat)?
     override var layoutPriority: Double { child.layoutPriority }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
@@ -375,8 +374,20 @@ final class _OffsetNode: _WrapperNode {
     init(path: String, dx: CGFloat, dy: CGFloat, child: _Node) { self.dx = dx; self.dy = dy; super.init(path: path, child: child) }
     override var layoutPriority: Double { child.layoutPriority }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
-    // the offset moves this node's own view, so the content is drawn and hit-tested at the new position
-    override func place(_ rect: CGRect) { frame = rect.offsetBy(dx: dx, dy: dy); child.place(CGRect(origin: .zero, size: rect.size)) }
+    // The offset moves this node's own view, so the content is drawn and hit-tested at the new position.
+    private var origin = CGPoint.zero
+    override func place(_ rect: CGRect) {
+        origin = rect.origin
+        frame = rect.offsetBy(dx: dx, dy: dy)
+        child.place(CGRect(origin: .zero, size: rect.size))
+    }
+    // Apply the offset after placing the view on screen. At half pixels, adding
+    // it in local coordinates can round the other way. Respect any later placement
+    // (such as right-to-left mirroring) on the affected axis.
+    func screenOrigin(in parent: CGPoint) -> CGPoint {
+        CGPoint(x: frame.minX == origin.x + dx ? (parent.x + origin.x) + dx : parent.x + frame.minX,
+                y: frame.minY == origin.y + dy ? (parent.y + origin.y) + dy : parent.y + frame.minY)
+    }
 }
 
 extension View {
@@ -396,7 +407,13 @@ extension View {
         _modify { ctx, c in let e = _EffectNode(path: ctx.path, child: _resolve(c, ctx.child("hit"))); e.hitTesting = enabled; return e }
     }
     public func zIndex(_ value: Double) -> some View {
-        _modify { ctx, c in let e = _EffectNode(path: ctx.path, child: _resolve(c, ctx.child("z"))); e.zIndexValue = value; return e }
+        _modify { ctx, c in
+            // A trait on a Group or ForEach applies to each sibling. Wrapping the
+            // group in a new view would turn its contents into a separate layout.
+            let node = _resolve(c, ctx.child("z"))
+            for item in _flatten([node]) { item.stackingOrder = value.isNaN ? 0 : value }
+            return node
+        }
     }
     // shadow, blur and colour filters: VisualEffects.swift
     public func flipsForRightToLeftLayoutDirection(_ enabled: Bool) -> some View {
@@ -545,7 +562,11 @@ final class _ScrollNode: _WrapperNode {
     /// from the bars it runs under (_runUnderBars)
     var barInsets = UIEdgeInsets.zero
     var tracksTitle = false
-    init(path: String, axes: Axis.Set, indicators: Bool, child: _Node) { self.axes = axes; self.indicators = indicators; super.init(path: path, child: child) }
+    init(path: String, axes: Axis.Set, indicators: Bool, child: _Node) {
+        self.axes = axes; self.indicators = indicators
+        super.init(path: path, child: child)
+        stackingOrder = 0                         // scroll content belongs to its own container
+    }
     func contentProposal(_ p: _Proposal) -> _Proposal {
         _Proposal(width: axes.contains(.horizontal) ? nil : p.width, height: axes.contains(.vertical) ? nil : p.height)
     }
@@ -694,10 +715,11 @@ struct _AnyButtonStyle {
     let make: @MainActor (ButtonStyleConfiguration) -> any View
     var contentOnly = false             // takes touches only where the label is (_takesTouch): plain buttons and an app's own style
     var centers = true                  // the lines of the label's text; plain buttons and an app's own style leave them alone
+    var tintsLabel = false              // a borderless button takes its tint even without a border
 }
 extension View {
     public func buttonStyle<S: ButtonStyle>(_ style: S) -> some View {
-        _env { $0._buttonStyle = _AnyButtonStyle(make: { style.makeBody(configuration: $0) }, contentOnly: true, centers: !_isimGlassLook) }
+        _env { $0._primitiveButtonStyle = nil; $0._buttonStyle = _AnyButtonStyle(make: { style.makeBody(configuration: $0) }, contentOnly: true, centers: !_isimGlassLook) }
     }
 }
 /// The built-in styles are primitive styles, as on iOS. Applied with `.buttonStyle(_:)` they draw through the
@@ -724,7 +746,7 @@ public struct PlainButtonStyle: PrimitiveButtonStyle, _BuiltinButtonStyle {
 public struct BorderlessButtonStyle: PrimitiveButtonStyle, _BuiltinButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View { _button(configuration) }
-    var _look: _AnyButtonStyle? { _AnyButtonStyle(make: { _dimmedLabel($0) }) }
+    var _look: _AnyButtonStyle? { _AnyButtonStyle(make: { _dimmedLabel($0) }, tintsLabel: true) }
 }
 public struct DefaultButtonStyle: PrimitiveButtonStyle, _BuiltinButtonStyle {
     public init() {}
@@ -779,6 +801,13 @@ final class _RepresentableState<R: UIViewRepresentable>: _AnyStorage {
     let view: R.UIViewType
     let coordinator: R.Coordinator
     init(view: R.UIViewType, coordinator: R.Coordinator) { self.view = view; self.coordinator = coordinator }
+    deinit {
+        // The storage lifetime spans fitting, mounting and subsequent updates.
+        // A graph can also be released off the main thread.
+        let view = view, coordinator = coordinator
+        if Thread.isMainThread { MainActor.assumeIsolated { R.dismantleUIView(view, coordinator: coordinator) } }
+        else { DispatchQueue.main.async { R.dismantleUIView(view, coordinator: coordinator) } }
+    }
 }
 final class _RepresentableNode<R: UIViewRepresentable>: _Node {
     let rep: R, env: EnvironmentValues, key: String
@@ -788,30 +817,100 @@ final class _RepresentableNode<R: UIViewRepresentable>: _Node {
         super.init(path: path, children: [])
     }
     var state: _RepresentableState<R> {
-        graph.usedKeys.insert(key)
-        if let s = graph.storage[key] as? _RepresentableState<R> { return s }
-        let coord = rep.makeCoordinator()
-        let v = rep.makeUIView(context: UIViewRepresentableContext(coordinator: coord, environment: env, transaction: env._transaction))
-        let s = _RepresentableState<R>(view: v, coordinator: coord)
-        graph.storage[key] = s
+        graph.representableState(key) {
+            let coord = rep.makeCoordinator()
+            let v = rep.makeUIView(context: UIViewRepresentableContext(coordinator: coord, environment: env, transaction: env._transaction))
+            return _RepresentableState<R>(view: v, coordinator: coord)
+        }
+    }
+    // The represented view can acquire its intrinsic content size in updateUIView
+    // (for example when it is given an image). Proposals can repeat during a layout.
+    // Update once on this node, including when it is mounted without measurement.
+    private var didUpdate = false
+    private func updatedState() -> _RepresentableState<R> {
+        let s = state
+        if !didUpdate {
+            didUpdate = true
+            rep.updateUIView(s.view, context: UIViewRepresentableContext(coordinator: s.coordinator, environment: env,
+                                                                       transaction: env._transaction))
+        }
         return s
     }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
-        let s0 = state
-        if let own = rep.sizeThatFits(ProposedViewSize(width: p.width, height: p.height), uiView: s0.view,
-                                      context: UIViewRepresentableContext(coordinator: s0.coordinator, environment: env)) { return own }
-        // like SwiftUI: the proposed size; views with an intrinsic size use it where nothing is proposed
-        let v = s0.view
-        let i = v.intrinsicContentSize
-        return CGSize(width: p.width.map { min($0, 1e6) } ?? (i.width > 0 ? i.width : 10),
-                      height: p.height.map { min($0, 1e6) } ?? (i.height > 0 ? i.height : 10))
+        let s = updatedState(), v = s.view
+        if let own = rep.sizeThatFits(ProposedViewSize(width: p.width, height: p.height), uiView: v,
+                                      context: UIViewRepresentableContext(coordinator: s.coordinator, environment: env,
+                                                                         transaction: env._transaction)) { return own }
+        var i = v.intrinsicContentSize
+        // UIImageView reports its full image size. Compare the proposal and the
+        // intrinsic size in alignment coordinates, undoing frame(for:) below.
+        if _isimGlassLook, let insets = _SymbolPlacement(v)?.image.alignmentRectInsets {
+            if i.width > 0 { i.width -= insets.left + insets.right }
+            if i.height > 0 { i.height -= insets.top + insets.bottom }
+        }
+        // A proposal can stretch an ordinary image but cannot compress it below
+        // its intrinsic size. Respect the view's priorities independently per axis.
+        func fit(_ proposed: CGFloat?, _ natural: CGFloat, horizontal: Bool) -> CGFloat {
+            guard let proposed else { return natural > 0 ? natural : 10 }
+            let offer = min(proposed, 1e6)
+            guard _isimGlassLook, natural > 0, natural.isFinite else { return offer }
+            let priority = (UILayoutPriority.defaultLow.rawValue + UILayoutPriority.defaultHigh.rawValue) / 2
+            if offer < natural && v.contentCompressionResistancePriority(for: horizontal ? .horizontal : .vertical).rawValue > priority { return natural }
+            if offer > natural && v.contentHuggingPriority(for: horizontal ? .horizontal : .vertical).rawValue > priority { return natural }
+            return offer
+        }
+        return CGSize(width: fit(p.width, i.width, horizontal: true), height: fit(p.height, i.height, horizontal: false))
+    }
+    private(set) var symbolMirrorOffset: CGFloat?
+    override func place(_ rect: CGRect) {
+        let symbol = _SymbolPlacement(updatedState().view)
+        frame = symbol?.frame(for: rect) ?? rect
+        // Mirror the alignment rect, keeping the image's physical left and right
+        // bearings. Use the actual overhangs even if the frame shrank to zero.
+        symbolMirrorOffset = symbol == nil ? nil : (frame.maxX - rect.maxX) - (rect.minX - frame.minX)
     }
     override func mountView(_ g: _Graph) -> UIView {
-        let s = state
+        let s = updatedState()
         g.mountedKeys.insert(viewKey)
         if g.views[viewKey] !== s.view { g.views[viewKey]?.removeFromSuperview(); g.views[viewKey] = s.view }
-        rep.updateUIView(s.view, context: UIViewRepresentableContext(coordinator: s.coordinator, environment: env, transaction: env._transaction))
         return s.view
+    }
+}
+
+// SwiftUI proposes the alignment rectangle. A represented UIImageView draws the
+// configured image in a frame that extends to its bearings, which may be negative.
+@MainActor protocol _RepresentedSymbol {
+    var symbolMirrorOffset: CGFloat? { get }
+    func symbolBaseline(in size: CGSize) -> CGFloat?
+}
+extension _RepresentableNode: _RepresentedSymbol {
+    func symbolBaseline(in size: CGSize) -> CGFloat? { _SymbolPlacement(updatedState().view)?.baseline(in: size) }
+}
+@MainActor private struct _SymbolPlacement {
+    let view: UIImageView, image: UIImage
+    init?(_ represented: UIView) {
+        guard let view = represented as? UIImageView else { return nil }
+        guard var image = (view.isHighlighted ? view.highlightedImage : nil) ?? view.image, image.isSymbolImage else { return nil }
+        if let config = view.preferredSymbolConfiguration { image = image.applyingSymbolConfiguration(config) ?? image }
+        self.view = view; self.image = image
+    }
+    func frame(for rect: CGRect) -> CGRect {
+        let i = image.alignmentRectInsets
+        return CGRect(x: rect.minX - i.left, y: rect.minY - i.top,
+                      width: max(0, rect.width + i.left + i.right), height: max(0, rect.height + i.top + i.bottom))
+    }
+    func baseline(in size: CGSize) -> CGFloat? {
+        guard let offset = image.baselineOffsetFromBottom, image.size.width > 0, image.size.height > 0 else { return nil }
+        let r = frame(for: CGRect(origin: .zero, size: size))
+        let y = image.size.height / 2 - offset
+        switch view.contentMode {
+        case .top, .topLeft, .topRight: return r.minY + image.size.height - offset
+        case .bottom, .bottomLeft, .bottomRight: return r.maxY - offset
+        case .scaleAspectFit, .scaleToFill: return r.midY + y * min(r.width / image.size.width, r.height / image.size.height)
+        case .scaleAspectFill: return r.midY + y * max(r.width / image.size.width, r.height / image.size.height)
+        case .redraw: return r.maxY - offset * r.height / image.size.height
+        default: return r.midY + y
+        }
     }
 }
 
@@ -839,12 +938,10 @@ final class _VCRepresentableNode<R: UIViewControllerRepresentable>: _Node {
     init(path: String, rep: R, env: EnvironmentValues, graph: _Graph) { self.rep = rep; self.env = env; self.graph = graph; key = path + "#uivc"; super.init(path: path, children: []) }
     final class State: _AnyStorage { let vc: R.UIViewControllerType; let coord: R.Coordinator; init(_ v: R.UIViewControllerType, _ c: R.Coordinator) { vc = v; coord = c } }
     var state: State {
-        graph.usedKeys.insert(key)
-        if let s = graph.storage[key] as? State { return s }
-        let c = rep.makeCoordinator()
-        let s = State(rep.makeUIViewController(context: UIViewControllerRepresentableContext(coordinator: c, environment: env)), c)
-        graph.storage[key] = s
-        return s
+        graph.representableState(key) {
+            let c = rep.makeCoordinator()
+            return State(rep.makeUIViewController(context: UIViewControllerRepresentableContext(coordinator: c, environment: env)), c)
+        }
     }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         let s = state
@@ -873,23 +970,30 @@ extension Image {
 final class _AspectNode: _WrapperNode {
     let ratio: CGFloat?, fill: Bool
     init(path: String, ratio: CGFloat?, fill: Bool, child: _Node) { self.ratio = ratio; self.fill = fill; super.init(path: path, child: child) }
-    func aspect() -> CGFloat? {
-        if let r = ratio { return r }
-        let s = child.sizeThatFits(.unspecified)
-        return s.width > 0 && s.height > 0 ? s.width / s.height : nil
-    }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
-        guard let r = aspect() else { return child.sizeThatFits(p) }
-        let ideal = child.sizeThatFits(.unspecified)
-        let pw = p.width.map { min($0, 1e6) }, ph = p.height.map { min($0, 1e6) }
+        guard p.width != nil || p.height != nil else { return child.sizeThatFits(.unspecified) }
+        let r: CGFloat
+        if let ratio { r = ratio }
+        else {
+            let ideal = child.sizeThatFits(.unspecified)
+            guard ideal.height > 0 else { return child.sizeThatFits(p) }
+            r = ideal.width / ideal.height
+        }
+        guard r > 0, r.isFinite else { return child.sizeThatFits(p) }
+        let pw = p.width.map { max(0, min($0, 1e6)) }, ph = p.height.map { max(0, min($0, 1e6)) }
+        // An aspect modifier proposes a size. A fixed image can decline it,
+        // while a resizable one accepts even a fill larger than the parent.
+        let size: CGSize
         switch (pw, ph) {
         case let (w?, h?):
-            if fill { return w / h > r ? CGSize(width: w, height: w / r) : CGSize(width: h * r, height: h) }
-            return w / h > r ? CGSize(width: h * r, height: h) : CGSize(width: w, height: w / r)
-        case let (w?, nil): return CGSize(width: w, height: w / r)
-        case let (nil, h?): return CGSize(width: h * r, height: h)
-        default: return ideal
+            let useWidth = fill ? w >= h * r : w <= h * r
+            size = useWidth ? CGSize(width: w, height: w / r) : CGSize(width: h * r, height: h)
+        case let (w?, nil): size = CGSize(width: w, height: w / r)
+        case let (nil, h?): size = CGSize(width: h * r, height: h)
+        default: return child.sizeThatFits(.unspecified)
         }
+        guard size.width.isFinite, size.height.isFinite else { return child.sizeThatFits(p) }
+        return child.sizeThatFits(_Proposal(width: size.width, height: size.height))
     }
     override func place(_ rect: CGRect) { frame = rect; child.place(CGRect(origin: .zero, size: rect.size)) }
 }
