@@ -261,7 +261,7 @@ NSNotificationName const UIScreenReferenceDisplayModeStatusDidChangeNotification
 - (UIView *)view {
     if (!_view) {
         [self loadView];
-        if (!_view) return nil;   /* A controller can install its view later via setView: (SDL). */
+        if (!_view) return nil;   /* loadView can defer assigning the view. */
         [_view _isim_setViewController:self];
         [self viewDidLoad];
     }

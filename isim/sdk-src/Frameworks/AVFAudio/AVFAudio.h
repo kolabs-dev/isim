@@ -1,4 +1,6 @@
 #pragma once
+/* isim AVFAudio for Objective-C: the classes are in the AVFoundation Swift overlay, so AVFAudio.framework
+ * re-exports AVFoundation.framework. AVFoundation.h imports this header for the audio session and engine. */
 #if !defined(__swift__)
 #import <AVFAudio/AVAudioSession.h>
 #import <AVFAudio/AVAudioTypes.h>

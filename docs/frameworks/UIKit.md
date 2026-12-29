@@ -23,7 +23,6 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
-| `CAEAGLLayer` and `EAGLContext` presentation | 🟡 | ≤17 | Adapted. Surfaceless EGL contexts and pixel readback into the layer. The optional SDL3 test verifies OpenGL ES 2 presentation and input on iPhone and iPad. No ES 1 contexts or full extension coverage. |
 | `UIApplicationMain`, `@main` app delegate | ✅ | ≤17 | Xcode App template lifecycle |
 | `UIApplicationDelegate` launch/active/background/terminate callbacks | ✅ | ≤17 | apps background and resume from the home screen |
 | Scene manifest, `UIWindowSceneDelegate`, `UIWindowScene` | ✅ | ≤17 | one scene on iPhone; several on iPad with `UIApplicationSupportsMultipleScenes` (next row) |
@@ -63,7 +62,7 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
-| `UIViewController` lifecycle (`loadView`, `viewDidLoad`, appear/disappear, layout callbacks) | ✅ | ≤17 | A deferred `loadView` leaves the view unloaded until assigned. Verified by test_window_input. |
+| `UIViewController` lifecycle (`loadView`, `viewDidLoad`, appear/disappear, layout callbacks) | ✅ | ≤17 | adapted: when `loadView` defers assigning the view, `view` returns `nil` until the controller sets it. Tested (test_window_input) |
 | Child view-controller containment | ✅ | ≤17 | |
 | `init(nibName:bundle:)` / storyboard-instantiated controllers | ✅ | ≤17 | `init(nibName:bundle:)` loads `<Name>.nib` (explicit name, else one named after the class / class minus "Controller"), `nibName`/`nibBundle`, `init?(coder:)` through an IB coder (Swift classes that only implement `init(coder:)` work: UIKit initializers run without dispatching to app overrides), lazy storyboard views, `storyboard`, `performSegue(withIdentifier:sender:)`, `shouldPerformSegue`, `prepare(for:sender:)`, unwind (`canPerformUnwindSegueAction`, `@IBAction func x(_ segue:)`); tested (HelloStoryboards). `allowedChildrenForUnwinding` / `unwind(for:towards:)` are not consulted |
 | `UIStoryboard`, `UIStoryboardSegue`, `UINib`, `Bundle.loadNibNamed`, `awakeFromNib` | ✅ | ≤17 | `UIStoryboard(name:bundle:)`, `instantiateInitialViewController(creator:)`, `instantiateViewController(withIdentifier:)` / `(identifier:creator:)` (a nil creator result falls back to the storyboard's class), storyboard references (tested), segue kinds show/push/showDetail/presentation/modal (+ modal styles)/popover (anchored to `popoverAnchorView` / bar button item, arrow directions; tested), embed, relationship (root/viewControllers), unwind, custom segue classes (unverified), `@IBSegueAction` (`destinationCreationSelector`, coder / sender / identifier forms; tested); triggered by controls, bar button items, gesture recognizers, table/collection cell selection; size-class variations (constraint and subview masks, font/colour overrides per width/height class, applied again when the size classes change; tested by turning an iPhone); `UINib(nibName:bundle:).instantiate(withOwner:options:)` with external objects (unverified), `register(_:forCellReuseIdentifier:)` for nibs and storyboard prototypes; tested (HelloStoryboards). isim compiles the XML sources with its own ibtool: Apple's binary nibs (`nibWithData` of compiled nibs) are not read |

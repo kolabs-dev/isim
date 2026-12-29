@@ -10,7 +10,6 @@
 
 static void say(NSString *s) { NSLog(@"GamesObjC: %@", s); }
 
-// SDL installs its own view after checking for an existing one.
 @interface DeferredViewController : UIViewController
 @end
 @implementation DeferredViewController
