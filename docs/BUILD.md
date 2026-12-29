@@ -15,6 +15,9 @@ Ninja runs a step only when one of its inputs changed and runs independent steps
 pool sized by memory). A build with nothing to do takes about 0.15 s; one changed framework file recompiles that file
 and relinks.
 
+The OpenGL ES bridge uses the host's Khronos headers (`libegl1-mesa-dev`, `libgles2-mesa-dev` on Ubuntu).
+At runtime it loads `libEGL.so.1` on demand and uses surfaceless EGL for OpenGL ES 2 and 3 contexts.
+
 ## The graph (`isim/buildlib/`)
 
 | File | Builds |

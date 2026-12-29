@@ -23,6 +23,7 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
+| `CAEAGLLayer` and `EAGLContext` presentation | 🟡 | ≤17 | Adapted. Surfaceless EGL contexts and pixel readback into the layer. The optional SDL3 test verifies OpenGL ES 2 presentation and input on iPhone and iPad. No ES 1 contexts or full extension coverage. |
 | `UIApplicationMain`, `@main` app delegate | ✅ | ≤17 | Xcode App template lifecycle |
 | `UIApplicationDelegate` launch/active/background/terminate callbacks | ✅ | ≤17 | apps background and resume from the home screen |
 | Scene manifest, `UIWindowSceneDelegate`, `UIWindowScene` | ✅ | ≤17 | one scene on iPhone; several on iPad with `UIApplicationSupportsMultipleScenes` (next row) |
