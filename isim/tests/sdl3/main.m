@@ -17,13 +17,13 @@ SDL_AppResult SDL_AppInit(void **state, int argc, char **argv)
         fprintf(stderr, "SDL initialization failed: %s\n", SDL_GetError());
         return SDL_APP_FAILURE;
     }
-    renderer = SDL_CreateRenderer(window, "opengles2");
+    renderer = SDL_CreateRenderer(window, NULL);
     int w, h;
     if (!renderer || !SDL_GetWindowSize(window, &w, &h) || !draw(0, 0, 255)) {
         fprintf(stderr, "SDL rendering failed: %s\n", SDL_GetError());
         return SDL_APP_FAILURE;
     }
-    fprintf(stderr, "SDL %d %s %dx%d\n", SDL_GetVersion(), SDL_GetCurrentVideoDriver(), w, h);
+    fprintf(stderr, "SDL %d %s %dx%d %s\n", SDL_GetVersion(), SDL_GetCurrentVideoDriver(), w, h, SDL_GetRendererName(renderer));
     return SDL_APP_CONTINUE;
 }
 
