@@ -5,6 +5,7 @@
  * functions run on the CPU; Apple-compiled metallibs (GPU code) cannot run. */
 #import "MTLPrivate.h"
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 #include <isim_host.h>
 #include <stdio.h>
 #include <string.h>
@@ -294,6 +295,45 @@ static id<MTLLibrary> library_at(NSString *path, NSError **error) {
     return source ? compile_source(source, nil, error) : nil;
 }
 
+/* A framework can ship both an embedded GPU library and its Metal sources. Only use the CPU
+ * build beside that image if the entire public function table matches, including stages. */
+static id<MTLLibrary> embedded_library(const uint8_t *bytes, size_t size) {
+    if (size < 96 || memcmp(bytes, "MTLB\x01\0\x02\0", 8)) return nil;
+    const char *image = dyld_image_path_containing_address(bytes);
+    if (!image || image != dyld_image_path_containing_address(bytes + size - 1)) return nil;
+    // The 88-byte header points to a count, length-prefixed function records and a final ENDT.
+    uint64_t length, offset, tableSize;
+    memcpy(&length, bytes + 16, 8);
+    memcpy(&offset, bytes + 24, 8);
+    memcpy(&tableSize, bytes + 32, 8);
+    if (length != size || offset != 88 || tableSize > size - 96) return nil;
+    uint32_t count;
+    memcpy(&count, bytes + offset, 4);
+    if (!count || count > tableSize / 23) return nil;
+    NSString *dir = [@(image) stringByDeletingLastPathComponent];
+    id<MTLLibrary> lib = load_dylib([dir stringByAppendingPathComponent:@"default.metallib.dylib"], NULL);
+    NSArray *functions = lib.functionNames;
+    if (count != functions.count) return nil;
+    NSMutableSet *names = [NSMutableSet setWithArray:functions];
+    const uint8_t *p = bytes + offset + 4, *end = p + tableSize;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t record;
+        uint16_t len;
+        if (end - p < 23) return nil;
+        memcpy(&record, p, 4);
+        memcpy(&len, p + 8, 2);
+        if (record < 23 || record > end - p || memcmp(p + 4, "NAME", 4) || len < 2 || len > record - 21 ||
+            p[9 + len] || memcmp(p + 10 + len, "TYPE\x01\x00", 6) || memcmp(p + record - 4, "ENDT", 4)) return nil;
+        NSString *name = [[NSString alloc] initWithBytes:p + 10 length:len - 1 encoding:NSUTF8StringEncoding];
+        // The three supported stages are zero-based in the file and one-based in MTLFunctionType.
+        uint8_t stage = p[16 + len];
+        if (!name || ![names containsObject:name] || stage > 2 || [lib newFunctionWithName:name].functionType != stage + 1) return nil;
+        [names removeObject:name];
+        p += record;
+    }
+    return p == end && !memcmp(end, "ENDT", 4) ? lib : nil;
+}
+
 @implementation ISIMMTLDevice (Libraries)
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
     NSString *path = [bundle pathForResource:@"default" ofType:@"metallib"];
@@ -311,11 +351,12 @@ static id<MTLLibrary> library_at(NSString *path, NSError **error) {
 }
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error { return library_at(url.path, error); }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
-    NSMutableData *bytes = [NSMutableData data];
-    dispatch_data_apply(data, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
-        [bytes appendBytes:buffer length:size];
-        return true;
-    });
+    const void *buffer = NULL;
+    size_t size = 0;
+    __attribute__((objc_precise_lifetime)) dispatch_data_t map = data ? dispatch_data_create_map(data, &buffer, &size) : nil;
+    id<MTLLibrary> embedded = embedded_library(buffer, size);
+    if (embedded) return embedded;
+    NSData *bytes = [NSData dataWithBytes:buffer length:size];
     NSString *source = metallib_source(bytes, error);
     return source ? compile_source(source, nil, error) : nil;
 }

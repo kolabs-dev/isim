@@ -13,6 +13,7 @@ def test_metal_objc(launch):
     p = "MetalObjC: "
     app.wait_log(p + r"device isim CPU max 1024 unified 1 apple4 1 apple7 0")
     app.wait_log(p + r"library add_arrays,group_sizes,histogram,maths,reduce_sum,shade,tg_reverse")
+    app.wait_log(p + "embedded matched, wrong stage and invalid length rejected")
     app.wait_log(p + r"arrays plain 0\.0 5\.5 33\.0 last 0\.0")
     app.wait_log(p + r"arrays doubled 0\.0 11\.0 66\.0 last 0\.0")
     app.wait_log(p + r"constant doubled index 0 type 53 kernel 1")

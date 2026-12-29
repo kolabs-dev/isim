@@ -6,6 +6,7 @@
 // log ("MetalObjC: ...").
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
+#include <string.h>
 
 static void say(NSString *s) { NSLog(@"MetalObjC: %@", s); }
 typedef struct { float scale; uint32_t count; } Params;
@@ -26,6 +27,39 @@ typedef struct { float scale; uint32_t count; } Params;
     return p;
 }
 
+// A synthetic function table for this app's kernels. No Apple shader code is included.
+- (void)embeddedLibrary {
+    static uint8_t table[1024] = "MTLB\x01\0\x02";
+    table[24] = 88;
+    table[88] = self.library.functionNames.count;
+    size_t pos = 92;
+    for (NSString *name in self.library.functionNames) {
+        size_t len = strlen(name.UTF8String) + 1;
+        if (len > 234 || pos + len + 25 > sizeof table) return;
+        uint8_t *record = table + pos;
+        record[0] = len + 21;
+        memcpy(record + 4, "NAME", 4);
+        record[8] = len;
+        memcpy(record + 10, name.UTF8String, len);
+        memcpy(record + 10 + len, "TYPE\x01\0\x02" "ENDT", 11);
+        pos += record[0];
+    }
+    memcpy(table + pos, "ENDT", 4);
+    uint64_t size = pos + 4, records = pos - 92;
+    memcpy(table + 16, &size, 8);
+    memcpy(table + 32, &records, 8);
+    dispatch_data_t data = dispatch_data_create(table, size, NULL, ^{});
+    NSError *error = nil;
+    id<MTLLibrary> lib = [self.device newLibraryWithData:data error:&error];
+    if (![lib newFunctionWithName:@"add_arrays"] || error) return;
+    table[92 + 16 + table[100]] = 0;    // vertex instead of kernel
+    if ([self.device newLibraryWithData:data error:&error] || error.code != MTLLibraryErrorUnsupported) return;
+    error = nil;
+    table[95] = 0xff;                   // record extends past the table
+    if ([self.device newLibraryWithData:data error:&error] || error.code != MTLLibraryErrorUnsupported) return;
+    say(@"embedded matched, wrong stage and invalid length rejected");
+}
+
 - (void)run {
     self.device = MTLCreateSystemDefaultDevice();
     MTLSize m = self.device.maxThreadsPerThreadgroup;
@@ -34,6 +68,7 @@ typedef struct { float scale; uint32_t count; } Params;
     self.queue = [self.device newCommandQueue];
     self.library = [self.device newDefaultLibrary];
     say([NSString stringWithFormat:@"library %@", [[self.library.functionNames sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]);
+    [self embeddedLibrary];
     [self arrays];
     [self reduction];
     [self histogram];
