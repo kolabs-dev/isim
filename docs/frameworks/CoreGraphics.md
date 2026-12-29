@@ -14,6 +14,7 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
+| `kCGColorSpaceITUR_2100_PQ` | 🟡 | ≤17 | Adapted constant. SDL build verified. HDR output is unverified. |
 | Geometry (`CGRect`/`CGPoint`/`CGSize` functions, Swift helpers) | ✅ | ≤17 | `CGFloat` is a typealias of `Double` |
 | `CGAffineTransform` | ✅ | ≤17 | |
 | `CGContext` paths: rects, ellipses, arcs, lines, curves; fill, EO fill, stroke | ✅ | ≤17 | via host cairo; even-odd fill tested (HelloDrawing) |

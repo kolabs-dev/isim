@@ -342,6 +342,14 @@ int main(void) {
         AudioQueueRef queue = NULL;
         int stopping = 0;
         CHECK(AudioQueueNewOutput(&qfmt, queueOutput, &stopping, NULL, NULL, 0, &queue) == noErr && queue != NULL);
+        AudioChannelLayout layout = { .mChannelLayoutTag = kAudioChannelLayoutTag_Stereo };
+        UInt32 layoutSize = 0;
+        CHECK(AudioQueueSetProperty(queue, kAudioQueueProperty_ChannelLayout, &layout, 4) == kAudioQueueErr_InvalidPropertySize);
+        CHECK(AudioQueueSetProperty(queue, kAudioQueueProperty_ChannelLayout, &layout, sizeof layout) == noErr);
+        CHECK(AudioQueueGetPropertySize(queue, kAudioQueueProperty_ChannelLayout, &layoutSize) == noErr && layoutSize == sizeof layout);
+        layout.mChannelLayoutTag = 0;
+        CHECK(AudioQueueGetProperty(queue, kAudioQueueProperty_ChannelLayout, &layout, &layoutSize) == noErr);
+        CHECK(layout.mChannelLayoutTag == kAudioChannelLayoutTag_Stereo);
         CHECK(AudioQueueAddPropertyListener(queue, kAudioQueueProperty_IsRunning, queueListener, NULL) == noErr);
         for (int i = 0; i < 3; i++) {
             AudioQueueBufferRef buf = NULL;

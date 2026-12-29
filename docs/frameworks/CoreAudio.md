@@ -15,6 +15,7 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
+| DVD and WAVE channel layout tags | 🟡 | ≤17 | Adapted. Constants used by SDL Core Audio. Channel routing is unverified. |
 | `import CoreAudio`, `import CoreAudioTypes` | ✅ | 2.0 | adapted: CoreAudio re-exports AudioToolbox; CoreAudioTypes is the C module of the structs. Tested (HelloAudioModules) |
 | `#import <CoreAudio/CoreAudioTypes.h>`, `-framework CoreAudio`: `AudioStreamBasicDescription`, `AudioBufferList`, `AudioTimeStamp`, `kAudioFormat…` IDs, `kAudioFormatFlag…` / `kLinearPCMFormatFlag…` | ✅ | 2.0 | Apple's values and layouts. Tested (AudioHeadersTest) |
 

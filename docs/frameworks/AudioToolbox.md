@@ -21,6 +21,7 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
+| Audio queue channel layout and callback run loop | 🟡 | ≤17 | Adapted. Queues retain the channel layout bytes and schedule callbacks in the requested run loop mode. Verified by AudioToolboxCTest and SDL audio. No channel remapping. |
 | AudioToolbox System Sound Services (`AudioServicesCreateSystemSoundID`, `PlaySystemSound`, completions) | ✅ | ≤17 | sounds from files play; built-in IDs are synthesized (adapted: Apple's recordings are not shipped): dial-pad DTMF tones at their standard frequencies, the camera shutter, clicks, chimes; tested (HelloAudio) |
 | `kSystemSoundID_Vibrate`, `AudioServicesPlayAlertSound` vibration | ✅ | ≤17 | adapted (no vibration motor, like the Simulator): logged (`isim: haptic vibrate`) and shown as a large ring like UIKit's feedback generators; peek / pop / nope IDs vibrate too; tested (HelloAudio) |
 | Audio File Services (`AudioFileOpenURL`, `AudioFileCreateWithURL`, properties, read/write bytes and packets) | ✅ | ≤17 | PCM WAV/AIFF/CAF read and written directly; compressed files are decoded by the host (then presented as 48 kHz float, adapted); tested |

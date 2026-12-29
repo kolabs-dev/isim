@@ -3,6 +3,8 @@
 #if !defined(__swift__)
 __BEGIN_DECLS
 typedef CVImageBufferRef CVPixelBufferRef;
+typedef struct __IOSurface *IOSurfaceRef;
+IOSurfaceRef CVPixelBufferGetIOSurface(CVPixelBufferRef pixelBuffer);
 enum {
     kCVPixelFormatType_24RGB = 0x00000018,
     kCVPixelFormatType_32ARGB = 0x00000020,
@@ -15,6 +17,8 @@ enum {
     kCVPixelFormatType_TwoComponent8 = '2C08',
     kCVPixelFormatType_TwoComponent16Half = '2C0h',
     kCVPixelFormatType_TwoComponent32Float = '2C0f',
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange = 'x420',
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange = 'xf20',
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange = '420v',
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange = '420f',
     kCVPixelFormatType_DepthFloat16 = 'hdep',

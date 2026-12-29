@@ -463,8 +463,8 @@ func _transformBGRA(_ px: [UInt8], _ w: Int, _ h: Int, angle: CGFloat, mirror: B
             _depthFormats = []
         }
     }
-    public final class FrameRateRange: NSObject, @unchecked Sendable {
-        public let minFrameRate: Float64, maxFrameRate: Float64
+    @objc(AVFrameRateRange) public final class FrameRateRange: NSObject, @unchecked Sendable {
+        @objc public let minFrameRate: Float64, maxFrameRate: Float64
         init(min: Double, max: Double) { minFrameRate = min; maxFrameRate = max }
         public var minFrameDuration: CMTime { CMTime(value: 1, timescale: Int32(maxFrameRate)) }
         public var maxFrameDuration: CMTime { CMTime(value: 1, timescale: Int32(minFrameRate)) }
@@ -979,7 +979,7 @@ public let AVCaptureSessionErrorKey = "AVCaptureSessionErrorKey"
     /// CaptureOutputsExtras.swift (issue #876)
     let _sessionEx = _AVCaptureSessionExtras()
     open var usesApplicationAudioSession = true
-    open var automaticallyConfiguresCaptureDeviceForWideColor = true
+    @objc open var automaticallyConfiguresCaptureDeviceForWideColor = true
     open var isMultitaskingCameraAccessSupported: Bool { false }
     open var isMultitaskingCameraAccessEnabled = false
     open override class func automaticallyNotifiesObservers(forKey key: String) -> Bool {

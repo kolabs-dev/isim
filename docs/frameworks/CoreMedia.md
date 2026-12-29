@@ -16,6 +16,7 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
+| C format description accessors and `CMSampleBufferGetSampleTimingInfo` | 🟡 | ≤17 | Adapted. Media type, subtype, video dimensions and sample buffer timing. Multi-sample buffers share the buffer timing. SDL camera build verified. |
 | `CMTime`, `CMTimeRange` (CoreMedia) | ✅ | ≤17 | arithmetic, comparison, conversion, `NSValue(time:)` |
 | `CMTimeRange` and `CMTimeMapping` functions (`CMTimeRangeContainsTimeRange`, `CMTimeMapTimeFromRangeToRange`, `CMTimeFoldIntoRange`, `CMTimeMappingMake`, `MakeEmpty`, `…CopyAsDictionary`, `…MakeFromDictionary`, `…CopyDescription`, `…Show`, `CMTIMERANGE_IS_…`, `CMTIME_IS_…`) | ✅ | ≤17 | Swift and C (`CMTimeRange.h`); adapted: the descriptions are isim's text (`{1/30 = 0.033}`); tested (CoreMediaTest, CoreMediaCTest: `test_coremedia.py`) |
 | `CMSimpleQueue` | ✅ | ≤17 | a locked fixed-capacity FIFO; the C functions and the iOS 13 Swift API (`init(capacity:)`, `enqueue`, `dequeue`, `fullness`, `Error`) work on the same object; `CFGetTypeID`; tested (CoreMediaTest, CoreMediaCTest) |

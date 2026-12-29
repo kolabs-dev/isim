@@ -767,7 +767,7 @@ OBJC_NAMES["AVFoundation"].update({c: c for c in """AVCaptureDevice AVCaptureInp
     AVVideoComposition AVMutableVideoComposition AVVideoCompositionInstruction AVMutableVideoCompositionInstruction
     AVVideoCompositionLayerInstruction AVMutableVideoCompositionLayerInstruction AVVideoCompositionCoreAnimationTool
     AVVideoCompositionRenderContext AVAsynchronousVideoCompositionRequest""".split()})
-OBJC_NAMES["AVFoundation"].update({"AVCaptureDevice.Format": "AVCaptureDeviceFormat", "AVCaptureDevice.DiscoverySession": "AVCaptureDeviceDiscoverySession",
+OBJC_NAMES["AVFoundation"].update({"AVCaptureDevice.Format": "AVCaptureDeviceFormat", "AVCaptureDevice.FrameRateRange": "AVFrameRateRange", "AVCaptureDevice.DiscoverySession": "AVCaptureDeviceDiscoverySession",
                                    "AVCaptureInput.Port": "AVCaptureInputPort"})
 # issue #811: the depth output, synchronizer and system pressure state from Objective-C; AVKit's capture events
 OBJC_NAMES["AVFoundation"].update({c: c for c in """AVCaptureDepthDataOutput AVCaptureDataOutputSynchronizer AVCaptureSynchronizedDataCollection

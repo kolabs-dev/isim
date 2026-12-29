@@ -88,6 +88,7 @@ static NSUInteger allocated;   /* bytes of buffers and textures alive (currentAl
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
 /* the families whose compute features isim has: non-uniform threadgroups, read-write textures, atomics */
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet { (void)featureSet; return NO; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family {
     return (family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple4) || family == MTLGPUFamilyCommon1 || family == MTLGPUFamilyCommon2;
 }
@@ -394,6 +395,9 @@ static NSUInteger slices_of(MTLTextureDescriptor *d) {
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
                               deallocator:(void (^)(void *, NSUInteger))deallocator {
     return [[ISIMMTLBuffer alloc] initNoCopy:p length:length options:options deallocator:deallocator];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(struct __IOSurface *)surface plane:(NSUInteger)plane {
+    return nil;   /* CPU textures have no IOSurface backing. */
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
     if (d.pixelFormat == MTLPixelFormatInvalid || d.sampleCount > 4) return nil;

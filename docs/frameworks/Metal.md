@@ -64,6 +64,7 @@
 
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
+| MSL matrix brace initialization, mixed smoothstep and 2D gradients | 🟡 | ≤17 | Adapted. Gradient sampling estimates the mip level from the larger derivative. SDL shader compilation verified. Feature sets and IOSurface textures report unsupported. |
 | `MTLCreateSystemDefaultDevice()`, `MTLDevice` (name, limits, `supportsFamily`, queues, buffers, textures, samplers, libraries, compute and render pipelines, depth-stencil states, async variants) | 🟡 | ≤17 | adapted: the CPU ("isim CPU"); `newFence` returns a fence with nothing to wait for (a queue's buffers run in order; issue #365); no heaps, events, argument encoders or indirect command buffers. Tested (MetalObjCTest, MetalRenderObjCTest, HelloMetal, HelloMetalKit) |
 | `MTLBuffer` (`contents`, `length`, `makeBuffer(bytes:)`, `makeBuffer(bytesNoCopy:)`, `gpuAddress`, textures from buffers) | ✅ | ≤17 | adapted: process memory in every storage mode. Tested (MetalObjCTest, HelloMetal) |
 | `MTLTexture`, `MTLTextureDescriptor` (1D, 2D, arrays, cube, 3D, mip levels, `replace(region:)`, `getBytes`, views) | 🟡 | ≤17 | adapted: linear storage; views of a format, or of some levels and slices, share the parent's memory (issue #365, tested by MPSTest's sub-images); kernels read and write the 8, 16 and 32-bit color formats, packed 565 and 10-10-10-2; compressed formats are stored but read as zero; multisample textures (`sampleCount` 2 or 4) hold one sample per pixel. Tested (MetalObjCTest, MetalRenderObjCTest, HelloMetal) |

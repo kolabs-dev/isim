@@ -134,5 +134,12 @@ NS_ASSUME_NONNULL_END
 #endif
 /* the Foundation version: isim's value for the iOS version it emulates (adapted, like kCFCoreFoundationVersionNumber) */
 FOUNDATION_EXPORT double NSFoundationVersionNumber;
+#define NSFoundationVersionNumber_iOS_7_1 1047.25
 #define NSFoundationVersionNumber_iOS_9_0 1240.1
 #define NSFoundationVersionNumber_iOS_10_0 1348.0
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif

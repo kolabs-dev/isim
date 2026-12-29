@@ -1,10 +1,6 @@
 #pragma once
-/* isim AVFAudio for Objective-C: the classes are isim's AVFoundation Swift overlay's (on iOS, AVFoundation re-exports
- * AVFAudio; isim keeps them in one module), so AVFAudio.framework re-exports AVFoundation.framework. AVAudioSession is
- * declared in AVFoundation.h, which imports this header; the engine, nodes, formats, buffers, converter, file, player
- * and recorder (issue #553) are declared here. Swift uses the AVFAudio module, which re-exports AVFoundation. */
 #if !defined(__swift__)
-#import <AVFoundation/AVFoundation.h>
+#import <AVFAudio/AVAudioSession.h>
 #import <AVFAudio/AVAudioTypes.h>
 #import <AVFAudio/AVAudioSettings.h>
 #import <AVFAudio/AVAudioChannelLayout.h>

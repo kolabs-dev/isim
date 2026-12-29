@@ -63,6 +63,7 @@ typedef NS_ENUM(NSInteger, GCControllerPlayerIndex) {
 /* isim: the host's gamepads (SDL-style evdev), and GCVirtualController's on-screen controller */
 API_AVAILABLE(ios(7.0))
 @interface GCController : NSObject <GCDevice>
+@property (class, nonatomic) BOOL shouldMonitorBackgroundEvents API_AVAILABLE(ios(14.5));
 @property (nonatomic, copy, nullable) void (^controllerPausedHandler)(GCController *controller);
 @property (nonatomic, strong) dispatch_queue_t handlerQueue;
 @property (nonatomic, readonly, copy, nullable) NSString *vendorName;

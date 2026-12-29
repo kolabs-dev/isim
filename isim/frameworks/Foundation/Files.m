@@ -198,6 +198,12 @@ NSArray<NSString *> *NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory d
     case NSDocumentDirectory: sub = @"Documents"; break;
     case NSLibraryDirectory: sub = @"Library"; break;
     case NSCachesDirectory: sub = @"Library/Caches"; break;
+    case NSDesktopDirectory: sub = @"Desktop"; break;
+    case NSDownloadsDirectory: sub = @"Downloads"; break;
+    case NSMoviesDirectory: sub = @"Movies"; break;
+    case NSMusicDirectory: sub = @"Music"; break;
+    case NSPicturesDirectory: sub = @"Pictures"; break;
+    case NSSharedPublicDirectory: sub = @"Public"; break;
     case NSApplicationSupportDirectory: sub = @"Library/Application Support"; break;
     default: return @[];
     }
