@@ -1,6 +1,6 @@
 """The C library and POSIX headers apps and packages compile against (LibcTest.app, issue #220): sys/mman.h,
 sys/sysctl.h, sys/utsname.h, sys/event.h (kqueue on epoll), sys/resource.h, sys/xattr.h, execinfo.h, wchar.h,
-regex.h, notify.h, syslog.h, pwd.h, termios.h, libkern/OSAtomic.h, os/activity.h, os/proc.h and the added
+regex.h, setjmp.h, notify.h, syslog.h, pwd.h, termios.h, libkern/OSAtomic.h, os/activity.h, os/proc.h and the added
 unistd / stdlib / string / signal functions."""
 import re
 

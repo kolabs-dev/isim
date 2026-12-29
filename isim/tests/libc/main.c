@@ -12,6 +12,7 @@
 #include <os/proc.h>
 #include <pwd.h>
 #include <regex.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,46 @@ static const char *tmp_path(const char *name) {
     static char p[1100];
     snprintf(p, sizeof p, "%s/%s", tmpdir, name);
     return p;
+}
+
+static void test_setjmp(void) {
+    jmp_buf env;
+    sigjmp_buf sig;
+    sigset_t mask, old, current;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    CHECK(sigprocmask(SIG_UNBLOCK, &mask, &old) == 0);
+    switch (setjmp(env)) {
+    case 0:
+        sigprocmask(SIG_BLOCK, &mask, NULL);
+        longjmp(env, 42);
+    case 42:
+        CHECK(sigprocmask(SIG_BLOCK, NULL, &current) == 0 && !sigismember(&current, SIGUSR1));
+        break;
+    default: CHECK(0);
+    }
+    switch (_setjmp(env)) {
+    case 0:
+        sigprocmask(SIG_BLOCK, &mask, NULL);
+        _longjmp(env, 0);
+    case 1:
+        CHECK(sigprocmask(SIG_BLOCK, NULL, &current) == 0 && sigismember(&current, SIGUSR1));
+        break;
+    default: CHECK(0);
+    }
+    for (int save = 0; save <= 1; save++) {
+        sigprocmask(SIG_UNBLOCK, &mask, NULL);
+        switch (sigsetjmp(sig, save)) {
+        case 0:
+            sigprocmask(SIG_BLOCK, &mask, NULL);
+            siglongjmp(sig, -1);
+        case -1:
+            CHECK(sigprocmask(SIG_BLOCK, NULL, &current) == 0 && sigismember(&current, SIGUSR1) == !save);
+            break;
+        default: CHECK(0);
+        }
+    }
+    CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
 }
 
 static void test_mman(void) {
@@ -322,6 +363,7 @@ static void test_notify(void) {
 int main(void) {
     snprintf(tmpdir, sizeof tmpdir, "%s", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     size_t l = strlen(tmpdir); if (l > 1 && tmpdir[l - 1] == '/') tmpdir[l - 1] = 0;
+    test_setjmp();
     test_mman();
     test_sysctl_uname();
     test_kqueue();
