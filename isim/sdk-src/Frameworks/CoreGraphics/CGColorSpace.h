@@ -27,6 +27,7 @@ CG_EXTERN const CFStringRef kCGColorSpaceGenericGrayGamma2_2 CG_SWIFT_NAME(CGCol
 CG_EXTERN const CFStringRef kCGColorSpaceLinearGray CG_SWIFT_NAME(CGColorSpace.linearGray);
 CG_EXTERN const CFStringRef kCGColorSpaceExtendedGray CG_SWIFT_NAME(CGColorSpace.extendedGray);
 CG_EXTERN const CFStringRef kCGColorSpaceGenericCMYK CG_SWIFT_NAME(CGColorSpace.genericCMYK);
+CG_EXTERN const CFStringRef kCGColorSpaceITUR_2100_PQ;
 CG_EXTERN const CFStringRef kCGColorSpaceITUR_709 CG_SWIFT_NAME(CGColorSpace.itur_709);
 CG_EXTERN const CFStringRef kCGColorSpaceExtendedDisplayP3 CG_SWIFT_NAME(CGColorSpace.extendedDisplayP3);
 CG_EXTERN const CFStringRef kCGColorSpaceLinearDisplayP3 CG_SWIFT_NAME(CGColorSpace.linearDisplayP3);

@@ -8,7 +8,8 @@ NS_ASSUME_NONNULL_BEGIN
 @class NSString, NSArray<ObjectType>, NSURL, NSDate, NSNumber, NSData;
 typedef NS_ENUM(NSUInteger, NSSearchPathDirectory) {
     NSApplicationDirectory = 1, NSLibraryDirectory = 5, NSDocumentDirectory = 9, NSCachesDirectory = 13,
-    NSApplicationSupportDirectory = 14
+    NSApplicationSupportDirectory = 14, NSDesktopDirectory = 12, NSDownloadsDirectory = 15, NSMoviesDirectory = 17,
+    NSMusicDirectory = 18, NSPicturesDirectory = 19, NSSharedPublicDirectory = 21
 };
 typedef NS_OPTIONS(NSUInteger, NSSearchPathDomainMask) { NSUserDomainMask = 1, NSLocalDomainMask = 2, NSAllDomainsMask = 0x0ffff };
 typedef NS_OPTIONS(NSUInteger, NSDirectoryEnumerationOptions) {

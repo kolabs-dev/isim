@@ -60,7 +60,12 @@ typedef NS_ENUM(NSInteger, AVCapturePhotoOutputCaptureReadiness) {
 };
 
 // MARK: devices
+@interface AVFrameRateRange : NSObject
+@property (nonatomic, readonly) double minFrameRate, maxFrameRate;
+@end
 @interface AVCaptureDeviceFormat : NSObject
+@property (nonatomic, readonly) CMFormatDescriptionRef formatDescription;
+@property (nonatomic, readonly) NSArray<AVFrameRateRange *> *videoSupportedFrameRateRanges;
 @property (nonatomic, readonly) AVMediaType mediaType;
 @property (nonatomic, readonly) CMVideoDimensions highResolutionStillImageDimensions;   // AVFoundation.m
 @property (nonatomic, readonly) CGFloat videoMaxZoomFactor;
@@ -107,6 +112,7 @@ typedef NS_OPTIONS(NSUInteger, AVCapturePrimaryConstituentDeviceRestrictedSwitch
     AVCapturePrimaryConstituentDeviceRestrictedSwitchingBehaviorConditionFocusModeChanged = 1 << 1,
     AVCapturePrimaryConstituentDeviceRestrictedSwitchingBehaviorConditionExposureModeChanged = 1 << 2 } API_AVAILABLE(ios(15.0));
 @interface AVCaptureDevice : NSObject
++ (NSArray<AVCaptureDevice *> *)devicesWithMediaType:(AVMediaType)mediaType;
 + (nullable AVCaptureDevice *)defaultDeviceWithMediaType:(AVMediaType)mediaType;
 + (nullable AVCaptureDevice *)defaultDeviceWithDeviceType:(AVCaptureDeviceType)deviceType mediaType:(nullable AVMediaType)mediaType position:(AVCaptureDevicePosition)position;
 + (nullable AVCaptureDevice *)deviceWithUniqueID:(NSString *)deviceUniqueID;
@@ -234,6 +240,7 @@ typedef NS_ENUM(NSInteger, AVCaptureMultichannelAudioMode) { AVCaptureMultichann
 @property (nonatomic, readonly, getter=isVideoStabilizationSupported) BOOL supportsVideoStabilization;
 @end
 @interface AVCaptureSession : NSObject
+@property (nonatomic) BOOL automaticallyConfiguresCaptureDeviceForWideColor;
 @property (nonatomic, copy) AVCaptureSessionPreset sessionPreset;
 - (BOOL)canSetSessionPreset:(AVCaptureSessionPreset)preset;
 @property (nonatomic, readonly) NSArray<__kindof AVCaptureInput *> *inputs;

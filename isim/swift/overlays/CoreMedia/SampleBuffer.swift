@@ -679,3 +679,17 @@ public func _c_CMSampleBufferGetTime(_ b: UnsafeRawPointer?, _ which: Int32, _ o
     }
     out.storeBytes(of: t, as: CMTime.self)
 }
+
+private func _formatDesc(_ p: UnsafeRawPointer) -> CMFormatDescription {
+    Unmanaged<CMFormatDescription>.fromOpaque(p).takeUnretainedValue()
+}
+@_cdecl("CMFormatDescriptionGetMediaType")
+public func _c_mediaType(_ p: UnsafeRawPointer) -> UInt32 { _formatDesc(p).mediaType }
+@_cdecl("CMFormatDescriptionGetMediaSubType")
+public func _c_mediaSubType(_ p: UnsafeRawPointer) -> UInt32 { _formatDesc(p).mediaSubType }
+@_cdecl("_isim_CMVideoDimensions")
+public func _c_videoDimensions(_ p: UnsafeRawPointer, _ w: UnsafeMutablePointer<Int32>, _ h: UnsafeMutablePointer<Int32>) {
+    let size = _formatDesc(p).dimensions
+    w.pointee = size.width
+    h.pointee = size.height
+}

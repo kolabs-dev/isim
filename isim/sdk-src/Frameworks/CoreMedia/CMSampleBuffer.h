@@ -9,6 +9,9 @@
 #if !defined(__swift__)
 CF_EXTERN_C_BEGIN
 typedef struct opaqueCMSampleBuffer *CMSampleBufferRef;
+typedef CFIndex CMItemIndex;
+typedef struct { CMTime duration, presentationTimeStamp, decodeTimeStamp; } CMSampleTimingInfo;
+OSStatus CMSampleBufferGetSampleTimingInfo(CMSampleBufferRef sbuf, CMItemIndex index, CMSampleTimingInfo *out);
 CVImageBufferRef CMSampleBufferGetImageBuffer(CMSampleBufferRef sbuf);
 CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef sbuf);
 CMTime CMSampleBufferGetDecodeTimeStamp(CMSampleBufferRef sbuf);

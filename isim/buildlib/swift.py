@@ -767,7 +767,7 @@ OBJC_NAMES["AVFoundation"].update({c: c for c in """AVCaptureDevice AVCaptureInp
     AVVideoComposition AVMutableVideoComposition AVVideoCompositionInstruction AVMutableVideoCompositionInstruction
     AVVideoCompositionLayerInstruction AVMutableVideoCompositionLayerInstruction AVVideoCompositionCoreAnimationTool
     AVVideoCompositionRenderContext AVAsynchronousVideoCompositionRequest""".split()})
-OBJC_NAMES["AVFoundation"].update({"AVCaptureDevice.Format": "AVCaptureDeviceFormat", "AVCaptureDevice.DiscoverySession": "AVCaptureDeviceDiscoverySession",
+OBJC_NAMES["AVFoundation"].update({"AVCaptureDevice.Format": "AVCaptureDeviceFormat", "AVCaptureDevice.FrameRateRange": "AVFrameRateRange", "AVCaptureDevice.DiscoverySession": "AVCaptureDeviceDiscoverySession",
                                    "AVCaptureInput.Port": "AVCaptureInputPort"})
 # issue #811: the depth output, synchronizer and system pressure state from Objective-C; AVKit's capture events
 OBJC_NAMES["AVFoundation"].update({c: c for c in """AVCaptureDepthDataOutput AVCaptureDataOutputSynchronizer AVCaptureSynchronizedDataCollection
@@ -908,7 +908,7 @@ OBJC_NAMES["PhotosUI"] = {"PHPickerViewController": "PHPickerViewController"}
 OBJC_NAMES["CoreHaptics"] = {**{c: c for c in "CHHapticEventParameter CHHapticDynamicParameter CHHapticParameterCurve CHHapticEvent CHHapticPattern CHHapticEngine".split()},
                              "CHHapticParameterCurve.ControlPoint": "CHHapticParameterCurveControlPoint"}
 OBJC_NAMES["GameController"] = {**{c: c for c in """GCControllerElement GCControllerButtonInput GCControllerAxisInput GCControllerDirectionPad
-    GCPhysicalInputProfile GCExtendedGamepad GCMicroGamepad GCController GCKeyboardInput GCKeyboard GCVirtualController GCDeviceHaptics
+    GCPhysicalInputProfile GCExtendedGamepad GCMicroGamepad GCController GCKeyboardInput GCKeyboard GCEventInteraction GCVirtualController GCDeviceHaptics
     GCDeviceBattery GCColor GCDeviceLight GCMotion GCDeviceCursor GCMouseInput GCMouse GCControllerTouchpad GCXboxGamepad GCDualShockGamepad
     GCDualSenseGamepad GCDualSenseAdaptiveTrigger GCDirectionalGamepad""".split()},
                                 "GCVirtualController.Configuration": "GCVirtualControllerConfiguration",

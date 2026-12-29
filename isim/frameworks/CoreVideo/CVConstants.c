@@ -26,3 +26,6 @@ const CFStringRef kCVImageBufferColorPrimaries_P3_D65 = CFSTR("P3_D65");
 const CFStringRef kCVImageBufferTransferFunction_ITU_R_709_2 = CFSTR("ITU_R_709_2");
 const CFStringRef kCVImageBufferYCbCrMatrix_ITU_R_709_2 = CFSTR("ITU_R_709_2");
 const CFStringRef kCVImageBufferYCbCrMatrix_ITU_R_601_4 = CFSTR("ITU_R_601_4");
+
+/* isim pixel buffers are backed by CPU memory. */
+IOSurfaceRef CVPixelBufferGetIOSurface(CVPixelBufferRef buffer) { (void)buffer; return NULL; }

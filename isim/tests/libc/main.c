@@ -1,11 +1,16 @@
 // The C library and POSIX headers apps and packages compile against (issue #220): one check per header. Prints
 // PASS/FAIL per check, then "libc test: N/M passed"; the exit code is the number of failures.
+#include <AvailabilityMacros.h>
+#include <MacTypes.h>
+#include <alloca.h>
 #include <dispatch/dispatch.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stddef.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <langinfo.h>
+#include <pthread.h>
 #include <libkern/OSAtomic.h>
 #include <notify.h>
 #include <os/activity.h>
@@ -320,6 +325,25 @@ static void test_notify(void) {
 }
 
 int main(void) {
+    CHECK(__IPHONE_OS_VERSION_MIN_REQUIRED == __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__);
+    CHECK(kNilOptions == 0);
+    CHECK(*nl_langinfo(CODESET) && *nl_langinfo(D_FMT));
+    pthread_condattr_t attr;
+    pthread_cond_t cond;
+    CHECK(pthread_condattr_init(&attr) == 0);
+    CHECK(pthread_cond_init(&cond, &attr) == 0);
+    CHECK(pthread_condattr_destroy(&attr) == 0);
+    CHECK(pthread_cond_destroy(&cond) == 0);
+    pthread_rwlock_t rw;
+    CHECK(pthread_rwlock_init(&rw, NULL) == 0);
+    CHECK(pthread_rwlock_rdlock(&rw) == 0);
+    CHECK(pthread_rwlock_trywrlock(&rw) == EBUSY);
+    CHECK(pthread_rwlock_unlock(&rw) == 0 && pthread_rwlock_destroy(&rw) == 0);
+    CHECK(sched_get_priority_min(SCHED_OTHER) < sched_get_priority_max(SCHED_OTHER));
+    sigset_t mask;
+    CHECK(pthread_sigmask(SIG_BLOCK, NULL, &mask) == 0);
+    char *buf = alloca(16);
+    CHECK(strcpy(buf, "stack") == buf && !strcmp(buf, "stack"));
     snprintf(tmpdir, sizeof tmpdir, "%s", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     size_t l = strlen(tmpdir); if (l > 1 && tmpdir[l - 1] == '/') tmpdir[l - 1] = 0;
     test_mman();

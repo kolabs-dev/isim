@@ -2416,9 +2416,9 @@ class Builder:
 
         common_cc = ['-I', os.path.join(out, 'include'), '-I', os.path.join(out, 'usr', 'local', 'include'), '-F', out]
         for d in split_setting(s.get('HEADER_SEARCH_PATHS')):
-            common_cc += ['-I', d.rstrip('/').removesuffix('/**')]
+            common_cc += ['-I', os.path.join(target.p.root, d.rstrip('/').removesuffix('/**'))]
         for d in split_setting(s.get('FRAMEWORK_SEARCH_PATHS')):
-            common_cc += ['-F', d.rstrip('/').removesuffix('/**')]
+            common_cc += ['-F', os.path.join(target.p.root, d.rstrip('/').removesuffix('/**'))]
         defs = [d for d in split_setting(s.get('GCC_PREPROCESSOR_DEFINITIONS'))]
         objs = []
         public_headers = [h for h, vis in target.headers() if vis == 'public']
@@ -2517,7 +2517,9 @@ class Builder:
         cc_base += split_setting(s.get('OTHER_CFLAGS'))
         for f in csrc:
             obj = os.path.join(objdir, os.path.basename(f) + '.o')
-            os.makedirs(objdir, exist_ok=True)
+            if obj in objs:
+                obj = os.path.join(objdir, str(len(objs)), os.path.basename(f) + '.o')
+            os.makedirs(os.path.dirname(obj), exist_ok=True)
             extra = split_setting(s.get('OTHER_CPLUSPLUSFLAGS')) if f.endswith(('.mm', '.cpp', '.cc')) else []
             run_compiler([ISIM, 'cc', '-Wno-unused-command-line-argument', '-c', f, '-o', obj, '-I', os.path.dirname(f)] + cc_base + extra)
             objs.append(obj)
@@ -2584,9 +2586,9 @@ class Builder:
             for rp in dict.fromkeys(rpaths + defaults_rp):
                 link += ['-Wl,-rpath,' + rp]
             for d in split_setting(s.get('LIBRARY_SEARCH_PATHS')):
-                link += ['-L', d.rstrip('/').removesuffix('/**')]
+                link += ['-L', os.path.join(target.p.root, d.rstrip('/').removesuffix('/**'))]
             for d in split_setting(s.get('FRAMEWORK_SEARCH_PATHS')):
-                link += ['-F', d.rstrip('/').removesuffix('/**')]
+                link += ['-F', os.path.join(target.p.root, d.rstrip('/').removesuffix('/**'))]
             link += split_setting(s.get('OTHER_LDFLAGS'))
             if '-lc++' not in link and uses_cxx_runtime(link_inputs(objs, link)):
                 link.append('-lc++')

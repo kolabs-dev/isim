@@ -45,6 +45,7 @@ static char k_interactions;
 
 /* ================= UIHoverGestureRecognizer ================= */
 @implementation UIHoverGestureRecognizer
+- (CGFloat)rollAngle { return 0; }   /* like UITouch, no simulated barrel rotation */
 - (CGFloat)zOffset { extern double isim_ui_pencil_hover_z; return fmax(0, isim_ui_pencil_hover_z); }
 - (CGFloat)altitudeAngle { extern double isim_ui_pencil_hover_z; return isim_ui_pencil_hover_z >= 0 ? 1.1 : M_PI / 2; }
 - (CGFloat)azimuthAngleInView:(UIView *)v { return 0; }

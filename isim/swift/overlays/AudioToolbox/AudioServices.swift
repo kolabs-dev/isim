@@ -73,6 +73,7 @@ public let kAudioQueueParam_Pitch: AudioQueueParameterID = 3
 public let kAudioQueueParam_VolumeRampTime: AudioQueueParameterID = 4
 public let kAudioQueueParam_Pan: AudioQueueParameterID = 13
 public let kAudioQueueProperty_IsRunning: AudioQueuePropertyID = 0x6171_726E       // 'aqrn'
+public let kAudioQueueProperty_ChannelLayout: AudioQueuePropertyID = 0x6171_636C  // 'aqcl'
 public let kAudioQueueProperty_StreamDescription: AudioQueuePropertyID = 0x6171_6674  // 'aqft'
 public let kAudioQueueProperty_CurrentLevelMeter: AudioQueuePropertyID = 0x6171_6D76  // 'aqmv'
 public let kAudioQueueProperty_EnableLevelMetering: AudioQueuePropertyID = 0x6171_6D65 // 'aqme'
@@ -1049,11 +1050,14 @@ public typealias AudioQueueOutputCallbackBlock = (AudioQueueRef, AudioQueueBuffe
 public typealias AudioQueueInputCallbackBlock = (AudioQueueRef, AudioQueueBufferRef, UnsafePointer<AudioTimeStamp>, UInt32, UnsafePointer<AudioStreamPacketDescription>?) -> Void
 
 final class _AudioQueue: @unchecked Sendable {
+    var channelLayout: [UInt8] = []
     let input: Bool
     let format: AudioStreamBasicDescription
     var out: ((AudioQueueRef, AudioQueueBufferRef) -> Void)?
     var inp: AudioQueueInputCallbackBlock?
     let callbackQueue: DispatchQueue?
+    var callbackLoop: RunLoop?
+    var callbackMode: RunLoop.Mode = .default
     var handle: AudioQueueRef!
     var buffers: [AudioQueueBufferRef] = []
     var queued: [AudioQueueBufferRef] = []
@@ -1085,10 +1089,13 @@ final class _AudioQueue: @unchecked Sendable {
     init(input: Bool, format: AudioStreamBasicDescription, queue: DispatchQueue?) { self.input = input; self.format = format; callbackQueue = queue }
 
     func deliver(_ b: AudioQueueBufferRef, _ t: AudioTimeStamp, _ packets: UInt32) {
-        let call = { [self] in
+        let call = { [weak self] in
+            guard let self, !disposed, !stopping else { return }
             if input { var ts = t; inp?(handle, b, &ts, packets, nil) } else { out?(handle, b) }
         }
-        if let q = callbackQueue { q.async(execute: call) } else { call() }
+        if let loop = callbackLoop {
+            loop.perform(inModes: [callbackMode], block: call)
+        } else if let q = callbackQueue { q.async(execute: call) } else { call() }
     }
     func setRunning(_ r: Bool) {
         running = r
@@ -1247,7 +1254,9 @@ public func AudioQueueNewOutput(_ inFormat: UnsafePointer<AudioStreamBasicDescri
                                 _ inCallbackRunLoop: AnyObject?, _ inCallbackRunLoopMode: CFString?, _ inFlags: UInt32,
                                 _ outAQ: UnsafeMutablePointer<AudioQueueRef?>) -> OSStatus {
     guard _PCM.valid(inFormat.pointee) else { return kAudioFileUnsupportedDataFormatError }
-    let q = _AudioQueue(input: false, format: inFormat.pointee, queue: inCallbackRunLoop != nil ? .main : nil)
+    let q = _AudioQueue(input: false, format: inFormat.pointee, queue: nil)
+    q.callbackLoop = inCallbackRunLoop as? RunLoop
+    if let mode = inCallbackRunLoopMode { q.callbackMode = RunLoop.Mode(rawValue: mode as String) }
     let ud = inUserData
     q.out = { aq, b in inCallbackProc(ud, aq, b) }
     q.handle = _handle(q); outAQ.pointee = q.handle
@@ -1266,7 +1275,9 @@ public func AudioQueueNewInput(_ inFormat: UnsafePointer<AudioStreamBasicDescrip
                                _ inCallbackRunLoop: AnyObject?, _ inCallbackRunLoopMode: CFString?, _ inFlags: UInt32,
                                _ outAQ: UnsafeMutablePointer<AudioQueueRef?>) -> OSStatus {
     guard _PCM.valid(inFormat.pointee) else { return kAudioFileUnsupportedDataFormatError }
-    let q = _AudioQueue(input: true, format: inFormat.pointee, queue: inCallbackRunLoop != nil ? .main : nil)
+    let q = _AudioQueue(input: true, format: inFormat.pointee, queue: nil)
+    q.callbackLoop = inCallbackRunLoop as? RunLoop
+    if let mode = inCallbackRunLoopMode { q.callbackMode = RunLoop.Mode(rawValue: mode as String) }
     let ud = inUserData
     q.inp = { aq, b, t, n, d in inCallbackProc(ud, aq, b, t, n, d) }
     q.handle = _handle(q); outAQ.pointee = q.handle
@@ -1381,6 +1392,11 @@ public func AudioQueueGetProperty(_ inAQ: AudioQueueRef, _ inID: AudioQueuePrope
     guard let q = _object(inAQ, _AudioQueue.self) else { return kAudio_ParamError }
     switch inID {
     case kAudioQueueProperty_IsRunning: return _put(UInt32(q.running ? 1 : 0), ioDataSize, outData)
+    case kAudioQueueProperty_ChannelLayout:
+        guard Int(ioDataSize.pointee) >= q.channelLayout.count else { return kAudioQueueErr_InvalidPropertySize }
+        if !q.channelLayout.isEmpty { q.channelLayout.withUnsafeBytes { outData.copyMemory(from: $0.baseAddress!, byteCount: $0.count) } }
+        ioDataSize.pointee = UInt32(q.channelLayout.count)
+        return noErr_
     case kAudioQueueProperty_StreamDescription: return _put(q.format, ioDataSize, outData)
     case kAudioQueueProperty_EnableLevelMetering: return _put(UInt32(q.metering ? 1 : 0), ioDataSize, outData)
     case kAudioQueueProperty_CurrentLevelMeter: return _put(q.level, ioDataSize, outData)
@@ -1392,6 +1408,9 @@ public func AudioQueueGetProperty(_ inAQ: AudioQueueRef, _ inID: AudioQueuePrope
 }
 public func AudioQueueGetPropertySize(_ inAQ: AudioQueueRef, _ inID: AudioQueuePropertyID, _ outDataSize: UnsafeMutablePointer<UInt32>) -> OSStatus {
     switch inID {
+    case kAudioQueueProperty_ChannelLayout:
+        guard let q = _object(inAQ, _AudioQueue.self) else { return kAudio_ParamError }
+        outDataSize.pointee = UInt32(q.channelLayout.count)
     case kAudioQueueProperty_StreamDescription: outDataSize.pointee = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
     case kAudioQueueProperty_CurrentLevelMeter: outDataSize.pointee = UInt32(MemoryLayout<AudioQueueLevelMeterState>.size)
     default: outDataSize.pointee = 4
@@ -1400,6 +1419,14 @@ public func AudioQueueGetPropertySize(_ inAQ: AudioQueueRef, _ inID: AudioQueueP
 }
 public func AudioQueueSetProperty(_ inAQ: AudioQueueRef, _ inID: AudioQueuePropertyID, _ inData: UnsafeRawPointer, _ inDataSize: UInt32) -> OSStatus {
     guard let q = _object(inAQ, _AudioQueue.self) else { return kAudio_ParamError }
+    if inID == kAudioQueueProperty_ChannelLayout {
+        guard !q.running else { return kAudioQueueErr_InvalidRunState }
+        // Three UInt32 fields followed by a variable number of AudioChannelDescription records.
+        guard inDataSize >= 12, inData.loadUnaligned(fromByteOffset: 8, as: UInt32.self) <= (inDataSize - 12) / 20
+            else { return kAudioQueueErr_InvalidPropertySize }
+        q.channelLayout = Array(UnsafeRawBufferPointer(start: inData, count: Int(inDataSize)))
+        return noErr_
+    }
     let v = inData.load(as: UInt32.self)
     switch inID {
     case kAudioQueueProperty_EnableLevelMetering: q.metering = v != 0

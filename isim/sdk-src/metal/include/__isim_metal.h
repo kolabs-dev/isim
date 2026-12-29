@@ -88,6 +88,18 @@ namespace metal {
 template <class T, int C, int R> struct matrix {
     vec<T, R> columns[C];
     matrix() = default;
+    // Braced columns cannot be deduced as variadic template arguments.
+    struct column {
+        T values[R];
+        operator vec<T, R>() const {
+            vec<T, R> v;
+            for (int i = 0; i < R; i++) v[i] = values[i];
+            return v;
+        }
+    };
+    matrix(column a, column b) requires (C == 2) : columns{a, b} {}
+    matrix(column a, column b, column c) requires (C == 3) : columns{a, b, c} {}
+    matrix(column a, column b, column c, column d) requires (C == 4) : columns{a, b, c, d} {}
     explicit matrix(T d) { for (int c = 0; c < C; c++) { columns[c] = (vec<T, R>)0; if (c < R) columns[c][c] = d; } }
     template <class... V> requires (sizeof...(V) == C && C > 1 && (__isim_is_vec<V> && ...))
     matrix(V... cols) { int c = 0; ((columns[c++] = cols), ...); }
@@ -267,6 +279,7 @@ template <__fv V> inline V smoothstep(V e0, V e1, V x) {
     return __map3(e0, e1, x, [](__isim_elem<V> a, __isim_elem<V> b, __isim_elem<V> v) {
         float t = __saturate_f(((float)v - (float)a) / ((float)b - (float)a)); return (__isim_elem<V>)(t * t * (3.0f - 2.0f * t)); });
 }
+template <__fv V> requires __isim_is_vec<V> inline V smoothstep(V e0, __isim_elem<V> e1, V x) { return smoothstep(e0, (V)e1, x); }
 template <__fv V> requires __isim_is_vec<V> inline V smoothstep(__isim_elem<V> e0, __isim_elem<V> e1, V x) { return smoothstep((V)e0, (V)e1, x); }
 template <__fv V> requires __isim_is_vec<V> inline V step(__isim_elem<V> e, V x) { return step((V)e, x); }
 template <__fv V> inline V sincos(V x, V &c) { c = cos(x); return sin(x); }
@@ -533,6 +546,7 @@ struct sampler {
     constexpr void set(max_anisotropy) {}
     constexpr void set(lod_clamp l) { lodmin = l.lo; lodmax = l.hi; }
 };
+struct gradient2d { float2 dx, dy; constexpr gradient2d(float2 x, float2 y) : dx(x), dy(y) {} };
 struct level { float v; constexpr level(float x) : v(x) {} };
 struct bias { float v; constexpr bias(float x) : v(x) {} };
 struct min_lod_clamp { float v; constexpr min_lod_clamp(float x) : v(x) {} };
@@ -754,6 +768,11 @@ template <class T, access A = access::sample> struct texture2d : __texture_base 
         return __isim_tx::sample2d<T>(__t, s, s.norm ? c + float2{(float)o.x / get_width(), (float)o.y / get_height()} : c + float2{(float)o.x, (float)o.y}, 0, 0);
     }
     vec<T, 4> sample(sampler s, float2 c, level l) const { return __isim_tx::sample2d<T>(__t, s, c, 0, l.v); }
+    vec<T, 4> sample(sampler s, float2 c, gradient2d g) const {
+        float2 size = s.norm ? float2{(float)get_width(), (float)get_height()} : (float2)1;
+        float rho = max(length(g.dx * size), length(g.dy * size));
+        return sample(s, c, level(log2(max(1.0f, rho))));
+    }
     vec<T, 4> sample(sampler s, float2 c, bias) const { return __isim_tx::sample2d<T>(__t, s, c, 0, 0); }
     vec<T, 4> sample(sampler s, float2 c, min_lod_clamp) const { return __isim_tx::sample2d<T>(__t, s, c, 0, 0); }
     vec<T, 4> gather(sampler s, float2 c, int2 = int2{0, 0}, int comp = 0) const {

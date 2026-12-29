@@ -24,4 +24,4 @@ typedef uint32_t FourCharCode;
 typedef FourCharCode OSType;
 typedef UInt32 UTF32Char;
 typedef UInt16 UniChar;
-enum { noErr = 0 };
+enum { noErr = 0, kNilOptions = 0 };

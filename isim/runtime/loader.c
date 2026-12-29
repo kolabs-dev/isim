@@ -69,7 +69,7 @@ static const char *sysroot;
 static int unresolved_count;
 int isim_verbose;
 
-static const struct host_lib *const host_libs[] = { &host_libsystem, &host_libobjc, &host_isim, &host_sqlite, &host_libz, &host_libcompression, &host_jsc };
+static const struct host_lib *const host_libs[] = { &host_libsystem, &host_libobjc, &host_isim, &host_sqlite, &host_libz, &host_libcompression, &host_gles, &host_jsc };
 
 /* while dlopen maps images, a fatal loading error fails that dlopen (dlerror) instead of ending the process */
 static __thread jmp_buf *dl_fail;

@@ -6,6 +6,8 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <langinfo.h>
+#include <iconv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -281,6 +283,9 @@ ISIM_GUEST_ABI static int d_mutex_trylock(struct d_mutex *m) { int r = mutex_rea
 ISIM_GUEST_ABI static int d_mutex_unlock(struct d_mutex *m) { int r = mutex_ready(m); return r ? r : d_errno(pthread_mutex_unlock(&m->host)); }
 ISIM_GUEST_ABI static int d_mutex_destroy(struct d_mutex *m) { if (m->sig == SIG_MUTEX) pthread_mutex_destroy(&m->host); m->sig = 0; return 0; }
 
+/* Only process-private conditions with the default realtime clock are supported. */
+ISIM_GUEST_ABI static int d_condattr_init(long *attr) { attr[0] = 0x434e4441; attr[1] = 0; return 0; }
+ISIM_GUEST_ABI static int d_condattr_destroy(long *attr) { attr[0] = 0; return 0; }
 static pthread_mutex_t cond_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t *cond_ready(struct d_cond *c) {
     if (__atomic_load_n(&c->sig, __ATOMIC_ACQUIRE) == SIG_COND) return c->host;
@@ -290,6 +295,7 @@ static pthread_cond_t *cond_ready(struct d_cond *c) {
         pthread_condattr_t a; pthread_condattr_init(&a);
         pthread_condattr_setclock(&a, CLOCK_REALTIME);
         pthread_cond_init(c->host, &a);
+        pthread_condattr_destroy(&a);
         __atomic_store_n(&c->sig, SIG_COND, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&cond_init_lock);
@@ -714,6 +720,7 @@ static const struct shim libsystem_table[] = {
     P(rand), P(srand), P(random), P(srandom), P(div), P(ldiv), P(lldiv), P(strtold), P(atoll), P(aligned_alloc),
     P(_Exit), P(quick_exit), P(at_quick_exit), A("_unsetenv", d_unsetenv), P(mblen), P(realpath), A("___mb_cur_max", &mb_cur_max_value),
     S("_system", d_system), P(scanf), P(fscanf), P(vscanf), P(vfscanf), P(vsscanf), P(getc), P(getchar), P(fgetc), P(putc), P(ungetc),
+    P(iconv_open), P(iconv), P(iconv_close),
     P(freopen), P(fdopen), P(fileno), P(setbuf), P(setvbuf), P(remove), P(rename), P(tmpfile), P(rewind), P(fgetpos), P(fsetpos),
     P(clearerr), P(feof), P(ferror), P(strcoll), P(strxfrm), P(strpbrk), P(strspn), P(strcspn), P(strtok), P(strtok_r),
     P(strerror), A("_strerror_r", d_strerror_r), A("_strlcpy", d_strlcpy), A("_strlcat", d_strlcat), P(clock), P(difftime), P(asctime), P(ctime),
@@ -741,6 +748,7 @@ static const struct shim libsystem_table[] = {
     A("_pthread_mutex_init", d_mutex_init), A("_pthread_mutex_lock", d_mutex_lock), A("_pthread_mutex_trylock", d_mutex_trylock),
     A("_pthread_mutex_unlock", d_mutex_unlock), A("_pthread_mutex_destroy", d_mutex_destroy),
     A("_pthread_mutexattr_init", d_mutexattr_init), A("_pthread_mutexattr_settype", d_mutexattr_settype), A("_pthread_mutexattr_destroy", d_mutexattr_destroy),
+    A("_pthread_condattr_init", d_condattr_init), A("_pthread_condattr_destroy", d_condattr_destroy),
     A("_pthread_cond_init", d_cond_init), A("_pthread_cond_wait", d_cond_wait), A("_pthread_cond_timedwait", d_cond_timedwait),
     A("_pthread_cond_signal", d_cond_signal), A("_pthread_cond_broadcast", d_cond_broadcast), A("_pthread_cond_destroy", d_cond_destroy),
     A("_pthread_once", d_once), A("_pthread_key_create", d_pthread_key_create),

@@ -3,11 +3,13 @@
  * CADisplayLink, CATransform3D, CAMediaTiming) is implemented in isim's UIKit; QuartzCore.framework re-exports it,
  * so `#import <QuartzCore/QuartzCore.h>` and `-framework QuartzCore` work as on iOS. Swift uses the QuartzCore
  * overlay, which re-exports UIKit, so these headers are hidden from Swift. CAMetalLayer and CAMetalDisplayLink are the
- * overlay's (issue #329). Not in isim: CAEAGLLayer (OpenGL ES). */
+ * overlay's (issue #329). */
+#import <QuartzCore/CoreAnimation.h>
 #import <QuartzCore/CABase.h>
 #import <QuartzCore/CATransform3D.h>
 #import <QuartzCore/CAMediaTiming.h>
 #import <QuartzCore/CALayer.h>
+#import <QuartzCore/CAEAGLLayer.h>
 #import <QuartzCore/CAAnimation.h>
 #import <QuartzCore/CAMediaTimingFunction.h>
 #import <QuartzCore/CADisplayLink.h>

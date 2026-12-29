@@ -261,7 +261,7 @@ NSNotificationName const UIScreenReferenceDisplayModeStatusDidChangeNotification
 - (UIView *)view {
     if (!_view) {
         [self loadView];
-        if (!_view) [NSException raise:NSInternalInconsistencyException format:@"-[%@ loadView] did not set a view", [self class]];
+        if (!_view) return nil;   /* loadView can defer assigning the view. */
         [_view _isim_setViewController:self];
         [self viewDidLoad];
     }
@@ -627,6 +627,7 @@ NSNotificationName const UISceneSystemProtectionDidChangeNotification = @"UIScen
 NSNotificationName const UISceneWillDeactivateNotification = @"UISceneWillDeactivateNotification";
 NSNotificationName const UISceneWillEnterForegroundNotification = @"UISceneWillEnterForegroundNotification";
 NSNotificationName const UISceneDidEnterBackgroundNotification = @"UISceneDidEnterBackgroundNotification";
+UISceneSessionRole const UIWindowSceneSessionRoleExternalDisplay = @"UIWindowSceneSessionRoleExternalDisplay";
 UISceneSessionRole const UIWindowSceneSessionRoleExternalDisplayNonInteractive = @"UIWindowSceneSessionRoleExternalDisplayNonInteractive";
 NSErrorDomain const UISceneErrorDomain = @"UISceneErrorDomain";
 
@@ -792,6 +793,10 @@ static UIApplication *shared_app;
 }
 + (UIApplication *)sharedApplication { return shared_app; }
 static BOOL status_bar_hidden;
+static UIStatusBarStyle status_bar_style;
+- (void)setStatusBarHidden:(BOOL)hidden { [self _isim_setStatusBarHidden:hidden]; }
+- (UIStatusBarStyle)statusBarStyle { return status_bar_style; }
+- (void)setStatusBarStyle:(UIStatusBarStyle)style { status_bar_style = style; isim_ui_set_needs_display(); }
 - (BOOL)isStatusBarHidden { return status_bar_hidden; }
 - (void)_isim_setStatusBarHidden:(BOOL)h {
     if (h == status_bar_hidden) return;
@@ -1338,10 +1343,10 @@ static void render_frame(void) {
     UIWindow *key = top_window();
     extern UIViewController *isim_ui_status_bar_owner(UIViewController *, BOOL);   /* UIViewControllerExtras.m */
     UIViewController *vc = isim_ui_status_bar_owner(key.rootViewController, NO), *hider = isim_ui_status_bar_owner(key.rootViewController, YES);
-    UIStatusBarStyle st = vc ? vc.preferredStatusBarStyle : UIStatusBarStyleDefault;
     /* view-controller-based status bar hiding (UIViewControllerBasedStatusBarAppearance, default YES) */
     static int vc_based = -1;
     if (vc_based < 0) { id k = NSBundle.mainBundle.infoDictionary[@"UIViewControllerBasedStatusBarAppearance"]; vc_based = k ? [k boolValue] : 1; }
+    UIStatusBarStyle st = vc_based && vc ? vc.preferredStatusBarStyle : status_bar_style;
     if (vc_based && vc) {
         BOOL hide = hider.prefersStatusBarHidden || status_bar_hidden;
         static int shown_hidden = -1;

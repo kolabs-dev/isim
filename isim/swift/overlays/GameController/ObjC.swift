@@ -3,6 +3,7 @@
 // internal Objective-C entry points, under Apple's selectors, for what uses Swift-only types (GCKeyCode, the player
 // index and haptic localities, the GCDevice protocol). GCMotion's C structs are in frameworks/GameController.
 import UIKit
+@_spi(isim) import Dispatch
 
 extension GCController {
     /// GCControllerPlayerIndex's raw value
@@ -50,5 +51,23 @@ extension GCMotion {
     @objc(_isim_values) var _objcValues: [Double] {
         [gravity.x, gravity.y, gravity.z, userAcceleration.x, userAcceleration.y, userAcceleration.z, acceleration.x, acceleration.y, acceleration.z,
          rotationRate.x, rotationRate.y, rotationRate.z, attitude.x, attitude.y, attitude.z, attitude.w]
+    }
+}
+extension GCKeyboard {
+    @objc(handlerQueue) var _objcHandlerQueue: dispatch_queue_t {
+        get { handlerQueue._objcQueue }
+        set { handlerQueue = ._fromObjC(newValue) }
+    }
+}
+extension GCMouse {
+    @objc(handlerQueue) var _objcHandlerQueue: dispatch_queue_t {
+        get { handlerQueue._objcQueue }
+        set { handlerQueue = ._fromObjC(newValue) }
+    }
+}
+extension GCController {
+    @objc(handlerQueue) var _objcHandlerQueue: dispatch_queue_t {
+        get { handlerQueue._objcQueue }
+        set { handlerQueue = ._fromObjC(newValue) }
     }
 }

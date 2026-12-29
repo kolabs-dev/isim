@@ -8,10 +8,15 @@
 #import <Metal/MTLComputePipeline.h>
 #import <Metal/MTLRenderPipeline.h>
 #import <Metal/MTLDepthStencil.h>
+struct __IOSurface;
 NS_ASSUME_NONNULL_BEGIN
 @protocol MTLCommandQueue, MTLBuffer, MTLTexture, MTLSamplerState, MTLLibrary, MTLComputePipelineState, MTLFunction, MTLRenderPipelineState,
     MTLDepthStencilState;
 @class MTLTextureDescriptor, MTLSamplerDescriptor, MTLCompileOptions, MTLComputePipelineDescriptor, MTLComputePipelineReflection;
+typedef NS_ENUM(NSUInteger, MTLFeatureSet) {
+    MTLFeatureSet_iOS_GPUFamily1_v1 = 0, MTLFeatureSet_iOS_GPUFamily2_v1 = 1, MTLFeatureSet_iOS_GPUFamily1_v2 = 2,
+    MTLFeatureSet_iOS_GPUFamily2_v2 = 3, MTLFeatureSet_iOS_GPUFamily3_v1 = 4, MTLFeatureSet_iOS_GPUFamily4_v1 = 11
+};
 typedef NS_ENUM(NSInteger, MTLGPUFamily) {
     MTLGPUFamilyApple1 = 1001, MTLGPUFamilyApple2 = 1002, MTLGPUFamilyApple3 = 1003, MTLGPUFamilyApple4 = 1004,
     MTLGPUFamilyApple5 = 1005, MTLGPUFamilyApple6 = 1006, MTLGPUFamilyApple7 = 1007, MTLGPUFamilyApple8 = 1008,
@@ -52,6 +57,7 @@ MTL_EXTERN id<MTLDevice> _Nullable MTLCreateSystemDefaultDevice(void) NS_RETURNS
 @property (readonly) BOOL supportsShaderBarycentricCoordinates;
 @property (readonly) MTLReadWriteTextureTier readWriteTextureSupport;
 @property (readonly) MTLArgumentBuffersTier argumentBuffersSupport;
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet;
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily NS_SWIFT_NAME(supportsFamily(_:));
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount NS_SWIFT_NAME(supportsTextureSampleCount(_:));
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format NS_SWIFT_NAME(minimumLinearTextureAlignment(for:));
@@ -67,6 +73,9 @@ MTL_EXTERN id<MTLDevice> _Nullable MTLCreateSystemDefaultDevice(void) NS_RETURNS
 - (nullable id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options
                                        deallocator:(void (^ _Nullable)(void *pointer, NSUInteger length))deallocator
     NS_SWIFT_NAME(makeBuffer(bytesNoCopy:length:options:deallocator:));
+#if !defined(__swift__)
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(struct __IOSurface *)surface plane:(NSUInteger)plane;
+#endif
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor NS_SWIFT_NAME(makeTexture(descriptor:));
 - (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor NS_SWIFT_NAME(makeSamplerState(descriptor:));
 

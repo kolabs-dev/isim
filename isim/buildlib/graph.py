@@ -109,6 +109,9 @@ def host_sources(c):
 def sdk_headers(c):
     """SDK/usr/include: isim's headers plus libc++'s (llvmorg-22.1.8, configured for isim)"""
     spec = ["--tree", "sdk-src/usr/include", f"{SDK}/usr/include", "--file", "sdk-src/SDKSettings.json", f"{SDK}/SDKSettings.json"]
+    # Khronos C headers, independent of the host ABI.
+    for directory in ("KHR", "GLES", "GLES2", "GLES3"):
+        spec += ["--tree", f"/usr/include/{directory}", f"{SDK}/usr/include/{directory}"]
     L = f"{c.tp}/llvm-project"
     if os.path.isdir(os.path.join(c.root, L, "libcxx/include")):
         v1 = f"{SDK}/usr/include/c++/v1"
@@ -143,9 +146,10 @@ def sdk_headers(c):
     # stubs for the host libraries, generated from the runtime's export tables
     tbds = []
     for name, lib in (("libSystem", "/usr/lib/libSystem.B.dylib"), ("libobjc", "/usr/lib/libobjc.A.dylib"),
+                      ("libiconv", "/usr/lib/libSystem.B.dylib"),
                       ("libisim_host", "/usr/lib/libisim_host.dylib"), ("libsqlite3", "/usr/lib/libsqlite3.dylib"),
                       ("libz", "/usr/lib/libz.1.dylib"), ("libcompression", "/usr/lib/libcompression.dylib"),
-                      ("libisim_jsc", "/usr/lib/libisim_jsc.dylib")):
+                      ("libisim_gles", "/usr/lib/libisim_gles.dylib"), ("libisim_jsc", "/usr/lib/libisim_jsc.dylib")):
         tbds += c.n.build(f"{SDK}/usr/lib/{name}.tbd", c.act("tbd", f"{OUT}/bin/isim-runtime", lib, f"{SDK}/usr/lib/{name}.tbd"),
                           implicit=[f"{OUT}/bin/isim-runtime"], desc=f"TBD {name}")
     c.n.phony("tbds", tbds)
@@ -164,7 +168,7 @@ def _newlapack_aliases():
 
 
 FRAMEWORKS = [  # name, link arguments (frameworks build in this order; each links against the ones before it)
-    ("CoreFoundation", []),
+    ("CoreFoundation", "-reexport_framework Foundation"),
     # vecLib's BLAS, LAPACK, vDSP and vForce, and vImage, in C (frameworks/Accelerate); vImage's Core Foundation and
     # Core Graphics calls resolve at load time (flat lookup: CoreGraphics builds after it)
     ("Accelerate", "-U _CFRetain -U _CFRelease -U _CFEqual -U _CFDataGetBytePtr -U _CFDataGetLength -U _CGColorSpaceCreateDeviceGray -U _CGColorSpaceCreateDeviceRGB -U _CGColorSpaceGetNumberOfComponents -U _CGColorSpaceRelease -U _CGColorSpaceRetain -U _CGDataProviderCopyData -U _CGDataProviderCreateWithData -U _CGDataProviderRelease -U _CGImageCreate -U _CGImageGetBitmapInfo -U _CGImageGetBitsPerComponent -U _CGImageGetBitsPerPixel -U _CGImageGetBytesPerRow -U _CGImageGetColorSpace -U _CGImageGetDataProvider -U _CGImageGetDecode -U _CGImageGetHeight -U _CGImageGetRenderingIntent -U _CGImageGetWidth -U _isim_cg_obj_new -U _CGColorSpaceCreateWithICCData -U _CFDataCreate " + _newlapack_aliases()),
@@ -182,6 +186,7 @@ FRAMEWORKS = [  # name, link arguments (frameworks build in this order; each lin
     ("Foundation", "-framework CoreGraphics -lisim_host -lcompression"),
     ("CoreText", "-framework Foundation -framework CoreGraphics -lisim_host"),
     ("UIKit", "-framework Foundation -framework CoreGraphics -lisim_host"),
+    ("OpenGLES", "-framework Foundation -framework UIKit -framework CoreGraphics -reexport-lisim_gles"),
     ("ImageIO", "-framework Foundation -framework CoreGraphics -lisim_host"),
     ("Metal", "-framework Foundation -lisim_host"),   # issue #328: Metal on the CPU (kernels from tools/mslc.py)
     # issue #365: on the CPU, after Metal: MPS kernels add blocks to isim's command buffers
@@ -309,7 +314,7 @@ def link_deps(args):
     """the SDK files a link line reads (-framework X, -lX)"""
     deps, prev = [], None
     for a in args:
-        if prev == "-framework":
+        if prev in ("-framework", "-reexport_framework"):
             deps.append(f"{FW}/{a}.framework/{a}")
         elif a.startswith("-l"):
             name = a[2:]
@@ -354,14 +359,17 @@ def frameworks(c):
         stamp = c.sync(f"{OUT}/stamps/headers-{name}", ["--tree", f"sdk-src/Frameworks/{name}", f"{fw}/Headers"], f"headers {name}")
         c.fw_header_stamp[name] = stamp
         c.header_stamps.append(stamp)
+        headers = f'umbrella header "{name}.h"\n  module * {{ export * }}'
+        if name == "OpenGLES":
+            # The ES1/2/3 C headers are mutually exclusive and must not import Objective-C.
+            headers = 'header "OpenGLES.h"\n  header "EAGL.h"\n  header "EAGLDrawable.h"'
         act.write_if_changed(os.path.join(c.root, fw, "Modules", "module.modulemap"),
-                             f'framework module {name} [system] [extern_c] {{\n  umbrella header "{name}.h"\n'
-                             f'  export *\n  module * {{ export * }}\n}}\n')
+                             f'framework module {name} [system] [extern_c] {{\n  {headers}\n  export *\n}}\n')
     for name, link in FRAMEWORKS:
         link = link.split() if isinstance(link, str) else link
         objs = framework_objs(c, name)
-        if not objs:
-            continue                                           # headers only (CoreFoundation)
+        if not objs and name != "CoreFoundation":
+            continue
         lib = f"{FW}/{name}.framework/{name}"
         dylibs += n.build(lib, [c.ld, "-arch", "x86_64", "-platform_version", "ios-simulator", MINOS, "0", "-dylib",
                                 "-install_name", f"/System/Library/Frameworks/{name}.framework/{name}", "-o", lib, *objs,

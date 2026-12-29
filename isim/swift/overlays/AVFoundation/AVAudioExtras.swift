@@ -63,7 +63,7 @@ extension AVAudioSession {
     public var preferredIOBufferDuration: TimeInterval { _AVSessionPrefs.ioBuffer ?? 0 }
     /// isim's mixer runs at 48 kHz: the preferred rate is remembered but the hardware rate stays 48 kHz (iOS may
     /// also not honor it)
-    public func setPreferredSampleRate(_ rate: Double) throws {
+    @objc(setPreferredSampleRate:error:) public func setPreferredSampleRate(_ rate: Double) throws {
         guard rate >= 0 else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(AVAudioSession.ErrorCode.badParam.rawValue)) }
         _AVSessionPrefs.sampleRate = rate
     }

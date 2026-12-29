@@ -246,3 +246,9 @@ typedef NS_OPTIONS(unsigned int, CAAutoresizingMask) {
 @end
 
 NS_ASSUME_NONNULL_END
+#if !defined(__swift__)
+#import <OpenGLES/EAGLDrawable.h>
+@interface CAEAGLLayer : CALayer <EAGLDrawable>
+@property(copy) NSDictionary *drawableProperties;
+@end
+#endif

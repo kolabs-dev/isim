@@ -123,6 +123,20 @@ ISIM_GUEST_ABI static int d_pthread_getschedparam(pthread_t t, int *policy, int 
     return 0;
 }
 
+/* The simulator exposes the Darwin priority range but does not grant real-time scheduling. */
+static int d_sched_limit(int policy, int value) {
+    if (policy == 1 || policy == 2 || policy == 4) return value;
+    errno = EINVAL;
+    return -1;
+}
+ISIM_GUEST_ABI static int d_sched_min(int policy) { return d_sched_limit(policy, 15); }
+ISIM_GUEST_ABI static int d_sched_max(int policy) { return d_sched_limit(policy, 47); }
+ISIM_GUEST_ABI static int d_pthread_setschedparam(pthread_t t, int policy, const int *param) {
+    (void)t;
+    if ((policy != 1 && policy != 2 && policy != 4) || !param || *param < 15 || *param > 47) return EINVAL;
+    return policy == 1 && *param == 31 ? 0 : EPERM;
+}
+
 /* ---------------- mmap, uname ---------------- */
 /* Darwin: MAP_SHARED 1, MAP_PRIVATE 2, MAP_FIXED 0x10, MAP_NORESERVE 0x40, MAP_JIT 0x800, MAP_ANON 0x1000 */
 ISIM_GUEST_ABI static void *d_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
@@ -384,6 +398,16 @@ static int d_lc_mask(int m) {
 static locale_t d_global_locale;                     /* what the guest's setlocale chose (0: "C") */
 static char d_locale_names[7][64] = { "C", "C", "C", "C", "C", "C", "C" };
 static pthread_mutex_t d_locale_lock = PTHREAD_MUTEX_INITIALIZER;
+ISIM_GUEST_ABI static char *d_nl_langinfo(int item) {
+    static const nl_item items[] = { CODESET, D_T_FMT, D_FMT, T_FMT, T_FMT_AMPM };
+    static _Thread_local char result[128];
+    if ((unsigned)item >= sizeof items / sizeof items[0]) return "";
+    pthread_mutex_lock(&d_locale_lock);
+    const char *s = d_global_locale ? nl_langinfo_l(items[item], d_global_locale) : nl_langinfo(items[item]);
+    snprintf(result, sizeof result, "%s", s);
+    pthread_mutex_unlock(&d_locale_lock);
+    return result;
+}
 ISIM_GUEST_ABI static char *d_setlocale(int cat, const char *name) {
     if (cat < 0 || cat > 6) return NULL;
     pthread_mutex_lock(&d_locale_lock);
@@ -477,6 +501,8 @@ ISIM_GUEST_ABI static int d_fprintf_l(FILE *fp, locale_t l, const char *f, ...) 
     va_list ap; va_start(ap, f); locale_t old = uselocale(LOC(l)); int r = vfprintf(fp, f, ap); uselocale(old); va_end(ap); return r;
 }
 #define DARWIN_LOCALE \
+    A("_nl_langinfo", d_nl_langinfo), A("_pthread_setschedparam", d_pthread_setschedparam), \
+    A("_sched_get_priority_min", d_sched_min), A("_sched_get_priority_max", d_sched_max), \
     A("_setlocale", d_setlocale), A("_localeconv", d_localeconv), A("_localeconv_l", d_localeconv_l), \
     A("_newlocale", d_newlocale), A("_freelocale", d_freelocale), A("_duplocale", d_duplocale), A("_uselocale", d_uselocale), \
     A("_querylocale", d_querylocale), A("____mb_cur_max_l", d_mb_cur_max_l), \

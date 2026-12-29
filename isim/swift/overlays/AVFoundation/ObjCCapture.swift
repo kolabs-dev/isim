@@ -120,6 +120,9 @@ final class _ObjCMetadataDelegate: _ObjCQueuedDelegate, AVCaptureMetadataOutputO
 // MARK: devices
 
 extension AVCaptureDevice {
+    @objc(devicesWithMediaType:) class func _objc_devices(_ type: String) -> [AVCaptureDevice] {
+        devices(for: AVMediaType(rawValue: type))
+    }
     @objc(defaultDeviceWithMediaType:) class func _objc_default(_ type: String) -> AVCaptureDevice? { self.default(for: AVMediaType(rawValue: type)) }
     @objc(defaultDeviceWithDeviceType:mediaType:position:) class func _objc_default(_ dt: String, _ type: String?, _ pos: Position) -> AVCaptureDevice? {
         self.default(DeviceType(rawValue: dt), for: type.map { AVMediaType(rawValue: $0) }, position: pos)
@@ -193,6 +196,8 @@ extension AVCaptureDevice {
     }
 }
 extension AVCaptureDevice.Format {
+    @objc(formatDescription) var _objc_formatDescription: UnsafeMutableRawPointer? { _isimOpaque(formatDescription) }
+    @objc(videoSupportedFrameRateRanges) var _objc_rates: [AVCaptureDevice.FrameRateRange] { videoSupportedFrameRateRanges }
     @objc(mediaType) var _objc_mediaType: String { mediaType.rawValue }
     @objc(videoMaxZoomFactor) var _objc_maxZoom: CGFloat { videoMaxZoomFactor }
     @objc(videoFieldOfView) var _objc_fov: Float { videoFieldOfView }

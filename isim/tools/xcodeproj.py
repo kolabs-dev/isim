@@ -176,6 +176,9 @@ class Target:
         out = []
         for bf in phase.get('files', []):
             b = self.p.objects[bf]
+            platforms = b.get('platformFilters') or [b.get('platformFilter', 'ios')]
+            if 'ios' not in platforms:
+                continue
             ref = b.get('fileRef') or b.get('productRef')
             if ref:
                 out.append((ref, b))
@@ -309,14 +312,10 @@ class Target:
         'sdk' (SDK framework or library) or 'file' (a framework/library/xcframework in the source tree)."""
         out = []
         for ph in self.phases('PBXFrameworksBuildPhase'):
-            for bf in ph.get('files', []):
-                b = self.p.objects[bf]
+            for ref, b in self._files(ph):
                 weak = 'Weak' in b.get('settings', {}).get('ATTRIBUTES', [])
                 if b.get('productRef'):
                     out.append({'kind': 'package', 'name': self.p.objects[b['productRef']].get('productName'), 'weak': weak})
-                    continue
-                ref = b.get('fileRef')
-                if not ref:
                     continue
                 obj = self.p.objects[ref]
                 name = obj.get('name') or os.path.basename(obj.get('path', ''))

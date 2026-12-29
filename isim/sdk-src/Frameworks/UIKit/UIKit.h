@@ -2,6 +2,9 @@
 /* isim SDK UIKit subset (self-authored; API-compatible names, not Apple's headers).
  * See docs/COVERAGE.md for what is implemented. */
 #import <Foundation/Foundation.h>
+#if !defined(__swift__)
+#include <MacTypes.h>
+#endif
 #include <CoreGraphics/CoreGraphics.h>
 #import <UIKit/UIKitDefines.h>
 #import <UIKit/UIGeometry.h>

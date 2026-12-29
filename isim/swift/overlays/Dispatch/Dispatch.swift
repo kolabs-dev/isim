@@ -659,3 +659,18 @@ public class DispatchWorkloop: DispatchQueue, @unchecked Sendable {
         self.init(_workloop: label.withCString { inactive ? dispatch_workloop_create_inactive($0) : dispatch_workloop_create($0) }!)
     }
 }
+
+// An Objective-C property supplies a borrowed OS_dispatch_queue.
+private final class _RetainedQueue: DispatchQueue, @unchecked Sendable {
+    override init(queue: dispatch_queue_t) {
+        dispatch_retain(UnsafeMutableRawPointer(queue))
+        super.init(queue: queue)
+    }
+    deinit { dispatch_release(object) }
+}
+extension DispatchQueue {
+    @_spi(isim) public var _objcQueue: dispatch_queue_t { queue }
+    @_spi(isim) public static func _fromObjC(_ q: dispatch_queue_t) -> DispatchQueue {
+        q == main.queue ? main : _RetainedQueue(queue: q)
+    }
+}

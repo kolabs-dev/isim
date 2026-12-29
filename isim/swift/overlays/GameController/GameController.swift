@@ -425,7 +425,10 @@ public typealias GCKeyboardValueChangedHandler = (GCKeyboardInput, GCControllerB
     func key(_ code: GCKeyCode, down: Bool) {
         guard let b = button(forKeyCode: code), b.isPressed != down else { return }
         b.setValue(down ? 1 : 0)
-        keyChangedHandler?(self, b, code, down)
+        guard let handler = keyChangedHandler else { return }
+        if let queue = device?.handlerQueue, queue !== DispatchQueue.main {
+            queue.async { handler(self, b, code, down) }
+        } else { handler(self, b, code, down) }
     }
     @objc func releaseAll() { for (k, b) in keys where b.isPressed { key(GCKeyCode(k), down: false) } }
 }

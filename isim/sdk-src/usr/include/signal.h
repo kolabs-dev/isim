@@ -83,6 +83,7 @@ typedef struct __darwin_sigaltstack { void *ss_sp; size_t ss_size; int ss_flags;
 #define SIGSTKSZ 131072
 /* adapted: isim keeps its own handlers for SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP and SIGABRT (crash reports) */
 int sigaction(int, const struct sigaction *, struct sigaction *);
+int pthread_sigmask(int, const sigset_t *, sigset_t *);
 int sigprocmask(int, const sigset_t *, sigset_t *);
 int sigemptyset(sigset_t *);
 int sigfillset(sigset_t *);

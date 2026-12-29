@@ -4,13 +4,29 @@ from events, a parameter curve and a dictionary (and its export), a refused patt
 and an advanced player with its completion, the engine's finished handler and AHAP data. Game controllers: a snapshot
 gamepad (values, handlers, the subscript, the player index), the host keyboard's keyChangedHandler through
 keydown/keyup, and a GCVirtualController whose A button the test taps."""
+import pytest
+
 from isimtest import need_apps
+
+
+@pytest.mark.os_matrix
+def test_window_input(launch, ios):
+    need_apps("GamesObjCTest")
+    app = launch("GamesObjCTest")
+    p = "GamesObjC: "
+    app.wait_log(p + "deferred view")
+    app.wait_log(p + "status bar")
+    if ios[0] != "17":
+        app.wait_log(p + "hover")
+        app.wait_log(p + "gamepad interaction")
+    assert app.quit() == 0
 
 
 def test_games_objc(launch):
     need_apps("GamesObjCTest")
     app = launch("GamesObjCTest")
     p = "GamesObjC: "
+    app.wait_log(p + "keyboard queue")
     app.wait_log(p + r"capability haptics 0 audio 1 pan -1\.\.1")
     app.wait_log(p + r"engine started 1 pattern 0\.25 events HapticTransient AudioContinuous curve AudioVolumeControl points 2")
     app.wait_log(p + r"player started 1 error none")

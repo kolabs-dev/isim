@@ -16,7 +16,7 @@
 | API / feature | Status | iOS | Notes |
 |---|---|---|---|
 | `import CoreAudio`, `import CoreAudioTypes` | ✅ | 2.0 | adapted: CoreAudio re-exports AudioToolbox; CoreAudioTypes is the C module of the structs. Tested (HelloAudioModules) |
-| `#import <CoreAudio/CoreAudioTypes.h>`, `-framework CoreAudio`: `AudioStreamBasicDescription`, `AudioBufferList`, `AudioTimeStamp`, `kAudioFormat…` IDs, `kAudioFormatFlag…` / `kLinearPCMFormatFlag…` | ✅ | 2.0 | Apple's values and layouts. Tested (AudioHeadersTest) |
+| `#import <CoreAudio/CoreAudioTypes.h>`, `-framework CoreAudio`: `AudioStreamBasicDescription`, `AudioBufferList`, `AudioTimeStamp`, `kAudioFormat…` IDs, `kAudioFormatFlag…` / `kLinearPCMFormatFlag…`, DVD and WAVE `AudioChannelLayoutTag` constants | ✅ | 2.0 | Apple's values and layouts. Tested (AudioHeadersTest) |
 
 ## Not yet in isim
 

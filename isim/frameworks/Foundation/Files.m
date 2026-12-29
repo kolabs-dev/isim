@@ -139,6 +139,7 @@ static NSString *remove_dot_segments(NSString *path) {
 - (NSString *)query { return _query; }
 - (NSString *)fragment { return _fragment; }
 - (NSString *)user { return _user; }
+- (NSURL *)filePathURL { return self.isFileURL ? self : nil; }
 - (BOOL)isFileURL { return [_scheme isEqualToString:@"file"]; }
 - (NSString *)lastPathComponent { return self.path.lastPathComponent; }
 - (NSString *)pathExtension { return self.path.pathExtension; }
@@ -197,6 +198,12 @@ NSArray<NSString *> *NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory d
     case NSDocumentDirectory: sub = @"Documents"; break;
     case NSLibraryDirectory: sub = @"Library"; break;
     case NSCachesDirectory: sub = @"Library/Caches"; break;
+    case NSDesktopDirectory: sub = @"Desktop"; break;
+    case NSDownloadsDirectory: sub = @"Downloads"; break;
+    case NSMoviesDirectory: sub = @"Movies"; break;
+    case NSMusicDirectory: sub = @"Music"; break;
+    case NSPicturesDirectory: sub = @"Pictures"; break;
+    case NSSharedPublicDirectory: sub = @"Public"; break;
     case NSApplicationSupportDirectory: sub = @"Library/Application Support"; break;
     default: return @[];
     }
