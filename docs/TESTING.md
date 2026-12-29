@@ -15,15 +15,20 @@ The longest tests start first (times of the last run are kept in `out/test-durat
 
 ## SDL3 as a guest library
 
-To build the UIKit and input paths from an unmodified SDL 3.4.22 source tree and test taps on an iPhone and iPad,
-run the following from the repository root after building isim.
+After building isim, point the optional test at an extracted SDL 3.4.22 release.
 
 ```bash
 SDL3_SOURCE_DIR=/absolute/path/to/SDL3-3.4.22 isim/build.py test sdl3
 ```
 
-This optional test uses SDL's iOS window and event code. UIKit paints the view. The test does not exercise a GPU
-renderer, audio or threading. The SDL library linked into the Linux host is independent of this build.
+The test builds the SDL3 Release target from `Xcode/SDL/SDL.xcodeproj` and embeds the resulting iOS simulator
+framework. SDL uses its own build configuration. The Linux host links its own copy of SDL independently.
+The test checks screenshots before and after a tap, normalized finger coordinates on iPhone and iPad and the
+Audio suite from SDL's own `testautomation` program.
+
+The sample selects SDL's `opengles2` renderer at runtime. It needs surfaceless EGL (Mesa with llvmpipe works).
+SDL's default Metal renderer loads an embedded Apple metallib. isim can compile the project's Metal sources,
+but cannot execute that precompiled library. For SDL's Render suite pass `--renderer opengles2`.
 
 ## Writing a test
 

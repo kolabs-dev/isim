@@ -1,31 +1,24 @@
 """Opt-in guest build, tested with SDL 3.4.22. Pass an unmodified source tree in SDL3_SOURCE_DIR.
-Only the UIKit video and input paths are exercised. SDL is compiled for the simulator, independently
-of the Linux SDL library used by the host runtime.
+Build SDL's Xcode project for the simulator and exercise UIKit input and OpenGL ES presentation.
 """
 import os
 import plistlib
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from isimtest import App, ISIM
+from isimtest import App, ISIM, run_app
 
 HERE = Path(__file__).parent
 
 
-def test_sdl3(tmp_path):
+def test_sdl3(tmp_path, monkeypatch):
     if not os.environ.get("SDL3_SOURCE_DIR"):
         pytest.skip("set SDL3_SOURCE_DIR to an SDL 3.4.22 source tree")
     root = Path(os.environ["SDL3_SOURCE_DIR"]).resolve()
-    src = root / "src"
-    dirs = """. atomic audio audio/dummy camera camera/dummy core cpuinfo dialog dialog/dummy events
-              filesystem filesystem/dummy gpu haptic haptic/dummy hidapi io io/generic joystick joystick/dummy
-              libm loadso/dlopen locale locale/dummy main misc misc/dummy power process process/dummy render
-              render/software sensor sensor/dummy stdlib storage storage/generic thread thread/generic time
-              timer timer/unix tray tray/dummy video video/dummy video/yuv2rgb""".split()
-    sources = [f for d in dirs for f in sorted((src / d).glob("*.c"))]
-    sources += sorted(src.glob("main/ios/*.m")) + sorted(src.glob("video/uikit/*.m"))
+    project = root / "Xcode/SDL/SDL.xcodeproj"
     bundle = tmp_path / "Touch.app"
     bundle.mkdir()
     scene = {"UISceneDelegateClassName": "SDLUIKitSceneDelegate", "UISceneConfigurationName": "SDLSceneConfiguration"}
@@ -33,10 +26,14 @@ def test_sdl3(tmp_path):
             "UIDeviceFamily": [1, 2], "UIApplicationSceneManifest": {
                 "UISceneConfigurations": {"UIWindowSceneSessionRoleApplication": [scene]}}}
     (bundle / "Info.plist").write_bytes(plistlib.dumps(info))
-    subprocess.run([ISIM, "cc", "-I", HERE, "-I", root / "include", "-I", src, "-I", root / "include/build_config",
-                    *sources, HERE / "main.m", "-Wl,-dead_strip", "-framework", "Foundation", "-framework", "UIKit",
-                    "-framework", "CoreGraphics", "-framework", "GameController", "-framework", "QuartzCore",
-                    "-framework", "Metal", "-o", bundle / "Touch"], check=True, cwd=tmp_path)
+    frameworks = bundle / "Frameworks"
+    subprocess.run([ISIM, "build", "-project", project, "-target", "SDL3", "-configuration", "Release",
+                    "-o", tmp_path / "build"], check=True, cwd=tmp_path)
+    frameworks.mkdir()
+    (tmp_path / "build/SDL3.framework").rename(frameworks / "SDL3.framework")
+    cc = [ISIM, "cc", "-I", root / "include", "-F", frameworks, "-framework", "SDL3",
+          "-Wl,-rpath,@executable_path/Frameworks"]
+    subprocess.run([*cc, HERE / "main.m", "-o", bundle / "Touch"], check=True, cwd=tmp_path)
     for device, width, height in [("iphone15", 393, 852), ("ipadpro13", 1032, 1376)]:
         with App(bundle, device=device) as app:
             app.wait_log(rf"SDL 3\d+ uikit {width}x{height}")
@@ -48,3 +45,15 @@ def test_sdl3(tmp_path):
                 assert abs(float(match[2]) * height - 222) < 0.1
             app.wait_shot(lambda im: im.getpixel((120, 222)) == (255, 128, 0))
             assert app.quit() == 0
+
+    # Exercise SDL's own Core Audio tests, including their worker threads and callback run loops.
+    tests = [*sorted(root.glob("src/test/*.c")), *sorted(root.glob("test/testautomation*.c"))]
+    subprocess.run([*cc, "-I", root / "src", "-I", root / "include/build_config", "-I", root / "test",
+                    *tests, "-o", bundle / "TestAutomation"], check=True, cwd=tmp_path)
+    info["CFBundleExecutable"] = "TestAutomation"
+    (bundle / "Info.plist").write_bytes(plistlib.dumps(info))
+    monkeypatch.delenv("SDL_AUDIO_DRIVER", raising=False)
+    run = run_app(str(bundle.with_suffix("")), script="quit", data=tmp_path / "device",
+                  args=["--filter", "Audio", "--seed", "ABCD1234"])
+    assert run.returncode == 0 and "got: coreaudio" in run.output, run.output[-2000:]
+    assert re.search(r"Run Summary: Total=[1-9]\d* Passed=[1-9]\d* Failed=0 ", run.output), run.output[-2000:]
