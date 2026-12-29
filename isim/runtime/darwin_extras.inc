@@ -83,6 +83,39 @@ ISIM_GUEST_ABI static int d_sigprocmask(int how, const uint32_t *set, uint32_t *
     return 0;
 }
 
+/* ---------------- non-local jumps ---------------- */
+/* Darwin x86-64 jmp_buf (37 ints). Save the guest caller directly: the host's jmp_buf has a different size and
+   layout. setjmp saves the signal mask, _setjmp leaves it alone and sigsetjmp records the choice in the extra int. */
+ISIM_GUEST_ABI __attribute__((naked)) static int d__setjmp(int *env) {
+    __asm__ volatile(
+        "mov %rbx, 0(%rdi)\n mov %rbp, 8(%rdi)\n mov %r12, 16(%rdi)\n mov %r13, 24(%rdi)\n"
+        "mov %r14, 32(%rdi)\n mov %r15, 40(%rdi)\n"
+        "lea 8(%rsp), %rax\n mov %rax, 48(%rdi)\n mov (%rsp), %rax\n mov %rax, 56(%rdi)\n"
+        "stmxcsr 64(%rdi)\n fnstcw 68(%rdi)\n xor %eax, %eax\n ret\n");
+}
+ISIM_GUEST_ABI __attribute__((naked)) static int d_setjmp(int *env) {
+    __asm__ volatile(
+        "push %rdi\n lea 72(%rdi), %rdx\n xor %esi, %esi\n xor %edi, %edi\n call d_sigprocmask\n"
+        "pop %rdi\n jmp d__setjmp\n");
+}
+ISIM_GUEST_ABI __attribute__((naked)) static int d_sigsetjmp(int *env, int save) {
+    __asm__ volatile("mov %esi, 148(%rdi)\n test %esi, %esi\n jz d__setjmp\n jmp d_setjmp\n");
+}
+ISIM_GUEST_ABI __attribute__((naked, noreturn)) static void d__longjmp(int *env, int value) {
+    __asm__ volatile(
+        "mov 0(%rdi), %rbx\n mov 8(%rdi), %rbp\n mov 16(%rdi), %r12\n mov 24(%rdi), %r13\n"
+        "mov 32(%rdi), %r14\n mov 40(%rdi), %r15\n ldmxcsr 64(%rdi)\n fldcw 68(%rdi)\n"
+        "mov $1, %eax\n test %esi, %esi\n cmovne %esi, %eax\n mov 48(%rdi), %rsp\n jmp *56(%rdi)\n");
+}
+ISIM_GUEST_ABI static void d_longjmp(int *env, int value) {
+    d_sigprocmask(3, (uint32_t *)&env[18], NULL);
+    d__longjmp(env, value);
+}
+ISIM_GUEST_ABI static void d_siglongjmp(int *env, int value) {
+    if (env[37]) d_longjmp(env, value);
+    d__longjmp(env, value);
+}
+
 /* ---------------- read-write locks ---------------- */
 /* Darwin pthread_rwlock_t: 200 bytes, signature first (PTHREAD_RWLOCK_INITIALIZER: 0x2DA8B3B4); the host lock lives
    on the heap like conditions (struct d_cond) */
@@ -494,6 +527,8 @@ ISIM_GUEST_ABI static int d_fprintf_l(FILE *fp, locale_t l, const char *f, ...) 
 
 #define DARWIN_EXTRAS \
     A("_sigaction", d_sigaction), A("_pthread_sigmask", d_pthread_sigmask), A("_sigprocmask", d_sigprocmask), \
+    A("_setjmp", d_setjmp), A("_longjmp", d_longjmp), A("__setjmp", d__setjmp), A("__longjmp", d__longjmp), \
+    A("_sigsetjmp", d_sigsetjmp), A("_siglongjmp", d_siglongjmp), \
     A("_pthread_rwlock_init", d_rwlock_init), A("_pthread_rwlock_destroy", d_rwlock_destroy), \
     A("_pthread_rwlock_rdlock", d_rwlock_rdlock), A("_pthread_rwlock_wrlock", d_rwlock_wrlock), \
     A("_pthread_rwlock_tryrdlock", d_rwlock_tryrdlock), A("_pthread_rwlock_trywrlock", d_rwlock_trywrlock), \
