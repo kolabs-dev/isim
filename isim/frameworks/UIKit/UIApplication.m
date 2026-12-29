@@ -2109,13 +2109,19 @@ static BOOL quit_requested;
 static int last_minute = -1;
 static void run_loop_once(void) {
     @autoreleasepool {
+        double frame_start = isim_time();
         NSTimeInterval next = [NSRunLoop.mainRunLoop _isim_fireDue];
         layout_all();
         time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
         if (tm.tm_min != last_minute) { last_minute = tm.tm_min; isim_ui_set_needs_display(); }
         if (isim_ui_take_display() && !backgrounded) { layout_all(); render_frame(); }
         double timeout = next < 0.5 ? next : 0.5;
-        if ((isim_ui_animations_running() || isim_ui_display_links_active() || isim_ui_update_links_active()) && !backgrounded) { isim_ui_set_needs_display(); if (timeout > 1.0 / 60) timeout = 1.0 / 60; }
+        if ((isim_ui_animations_running() || isim_ui_display_links_active() || isim_ui_update_links_active()) && !backgrounded) {
+            /* Timer callbacks, layout and drawing all consume part of this frame. */
+            isim_ui_set_needs_display();
+            double remaining = 1.0 / 60 - (isim_time() - frame_start);
+            if (timeout > remaining) timeout = fmax(0, remaining);
+        }
         { extern double isim_main_next_due(void); double due = isim_main_next_due(); if (due < timeout) timeout = due; }   /* blocks queued while rendering run right away */
         if (holding && timeout > 0.05) timeout = 0.05;
         struct isim_event ev;

@@ -29,8 +29,15 @@ def test_styles_and_focused_object(launch):
     app.wait_view(r"id=focused-draft text=focused none")
     app.tap_id("title-field")                                                # @FocusedObject: the focused field's object
     app.wait_view(r"id=focused-draft text=focused Title")
-    app.tap_id("notes-field")
+    press(app, "tab")
     app.wait_view(r"id=focused-draft text=focused Notes")
+    app.type("abc")
+    app.wait_view(r'id=notes-field text="abc" \(editing\)')                   # Tab moved focus without inserting a tab
+    press(app, "cmd", "a")
+    app.wait_view(r"id=isim-edit-menu")
+    app.type("xyz")
+    app.wait_view(r'id=notes-field text="xyz" \(editing\)')
+    app.wait_view(r"id=isim-edit-menu", gone=True)                             # replacing the selection ends editing actions
 
 
 def test_commands(launch):

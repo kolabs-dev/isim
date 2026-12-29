@@ -91,9 +91,13 @@ extension View {
             cfg.minimize = ctx.environment._searchMinimize
             let placement = ctx.environment._searchPlacement
             cfg.always = placement.always
+            // A UIKit tab controller hosts each SwiftUI root in its own graph.
+            // Its bar occupies the same space as a standalone bottom search field.
+            let tabs = (g.hostView?.next as? UIViewController)?.tabBarController
+            let inTab = ctx.environment._tabSearchHost != nil || tabs?.tabBar.isHidden == false
             cfg.startsCollapsed = _isimGlassLook && !_isimPad && _isimDesignMajor >= 27 && placement.id == 0 && !cfg.minimize &&
-                ctx.environment._tabSearchHost != nil && !ctx.environment._inSearchTab
-            cfg.atBottom = placement.id < 2 && _isimGlassLook && !_isimPad && ctx.environment._tabSearchHost == nil
+                inTab && !ctx.environment._inSearchTab
+            cfg.atBottom = placement.id < 2 && _isimGlassLook && !_isimPad && !inTab
             // around a NavigationStack it is the search of its first level
             let outer = ctx.nav == nil && !ctx.environment._inSearchTab ? _OuterSearch(cfg) : nil
             let inner = ctx.child("search").with {

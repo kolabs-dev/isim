@@ -9,6 +9,18 @@ import re
 from isimtest import screen_frames
 
 
+def test_search_in_uikit_tabs(launch):
+    app = launch("HelloSwiftUIInterop", args=["-searchTabs"], os_version="26", device="iphone15")
+    app.wait_view(r"hidden id=tab-bar")
+    hidden = screen_frames(app.wait_still())
+    assert hidden["search-field"][1] > hidden["tab-bar"][1], "search at the bottom while the tab bar is hidden"
+    app.tap_id("bar-Show")
+    app.wait_view(r"hidden id=tab-bar", gone=True)
+    shown = screen_frames(app.wait_still())
+    _, y, _, h = shown["search-field"]
+    assert y + h <= shown["tab-bar"][1], "the revealed tab bar must not cover search"
+
+
 def test_swiftui_interop(launch):
     app = launch("HelloSwiftUIInterop", os_version="26")
     app.wait_log(r"^interop willConnect window true$")

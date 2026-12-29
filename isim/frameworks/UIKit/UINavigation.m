@@ -1586,6 +1586,13 @@ static CGFloat tab_overhang(CGFloat width, NSUInteger count, CGFloat title) {
     pill = MAX((2 * width - (n - 1) * (title + 26.75)) / (n + 1), title + 124 / 3.);
     return MAX(1, MIN(10, (n * pill - width) / (n - 1) / 2));
 }
+/* A hosted search field depends on the bar's visibility even when its own
+   bounds and additional safe area stay unchanged inside a navigation controller. */
+static void tab_content_needs_layout(UIViewController *vc) {
+    if (!vc.viewIfLoaded) return;
+    [vc.viewIfLoaded setNeedsLayout];
+    for (UIViewController *child in vc.childViewControllers) tab_content_needs_layout(child);
+}
 @implementation UITabBar {
     CGFloat _overhang, _compactWidth;
     __IsimBarBackground *_bg;
@@ -1595,6 +1602,12 @@ static CGFloat tab_overhang(CGFloat width, NSUInteger count, CGFloat title) {
     __weak UITabBarItem *_scrubOrigin;
     UIView *_lens;                  /* never in a window: its frame and alpha animate the held selection's lens and lift */
     BOOL _sliding, _overTab; CGFloat _slideX, _drawnLift;
+}
+- (void)setHidden:(BOOL)hidden {
+    if (self.hidden == hidden) return;
+    [super setHidden:hidden];
+    UITabBarController *tabs = (UITabBarController *)[self.superview _isim_viewController];
+    if ([tabs isKindOfClass:[UITabBarController class]] && tabs.tabBar == self) tab_content_needs_layout(tabs);
 }
 - (void)tintColorDidChange { [super tintColorDidChange]; [self setNeedsLayout]; }
 - (instancetype)initWithFrame:(CGRect)f {

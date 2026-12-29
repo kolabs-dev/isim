@@ -624,6 +624,14 @@ public struct LabeledContent<Label: View, Content: View>: View, _PrimitiveView {
                           children: [l, _SpacerNode(path: ctx.path + "/spacer", minLength: 8), c])
     }
 }
+extension LabeledContent where Label == Text {
+    public init(_ titleKey: LocalizedStringKey, @ViewBuilder content: () -> Content) {
+        self.init(content: content) { Text(titleKey) }
+    }
+    @_disfavoredOverload public init<S: StringProtocol>(_ title: S, @ViewBuilder content: () -> Content) {
+        self.init(content: content) { Text(title) }
+    }
+}
 extension LabeledContent where Label == Text, Content == Text {
     public init<S: StringProtocol>(_ titleKey: LocalizedStringKey, value: S) { self.label = Text(titleKey); self.content = Text(value) }
     @_disfavoredOverload public init<S1: StringProtocol, S2: StringProtocol>(_ title: S1, value: S2) { self.label = Text(title); self.content = Text(value) }

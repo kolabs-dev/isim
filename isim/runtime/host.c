@@ -6622,8 +6622,10 @@ static int shape_emoji(PangoLayout *l, PangoAttrIterator *it, const char *text, 
     PangoLayoutLine *line = pango_layout_get_line_readonly(cell, 0);
     PangoGlyphItem *run = line && line->runs ? line->runs->data : NULL;
     int text_variant = text_pictograph(g_utf8_get_char(from), from, to);
+    /* A text selector can still resolve to a colour strike when the
+       installed fonts provide no monochrome glyph for this character. */
     if (!run || line->runs->next || !run->glyphs->num_glyphs ||
-        (text_variant ? !has_outlines(run) : !colour_emoji(run))) {
+        (!colour_emoji(run) && !(text_variant && has_outlines(run)))) {
         g_object_unref(cell);
         return 0;
     }
@@ -7350,7 +7352,14 @@ static double uifont_weight(int ot) {
 }
 /* isim's own UI fonts (fonts/: Adwaita Sans and Mono, OFL), installed next to the runtime in ../share/fonts, so text
    looks and measures the same on every distribution; host fonts stay the fallback (emoji, other scripts). */
+#ifdef __GLIBC__
+/* The launcher first runs --os-check in a separate process. glibc passes
+   argv to constructors, so the version check can skip loading fonts. */
+__attribute__((constructor)) static void bundled_fonts(int argc, char **argv, char **envp) {
+    if (argc == 2 && !strcmp(argv[1], "--os-check")) return;
+#else
 __attribute__((constructor)) static void bundled_fonts(void) {
+#endif
     char self[PATH_MAX]; int n = isim_self_path(self, sizeof self);
     if (n <= 0) return;
     self[n] = 0;

@@ -445,7 +445,8 @@ static struct image *map_image(const char *path, int want_type) {
     im->path = realpath(path, NULL); if (!im->path) im->path = strdup(path);
     im->file_size = st.st_size;
     im->file = mmap(NULL, im->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
+    /* Recoverable dlopen errors can longjmp past cleanup. Only defer the close during startup. */
+    if (dl_fail) { close(fd); fd = -1; }
     if (im->file == MAP_FAILED) isim_fatal("%s: mmap failed", path);
     im->mh = (const void *)im->file;
     if (im->file_size < sizeof *im->mh || im->mh->magic != MH_MAGIC_64)
@@ -491,15 +492,28 @@ static struct image *map_image(const char *path, int want_type) {
     if (base == MAP_FAILED) isim_fatal("%s: address reservation failed", path);
     im->slide = (uint64_t)(uintptr_t)base - lo;
     im->span = hi - lo;
+    const size_t page = (size_t)getpagesize();
     for (int i = 0; i < im->nsegs; i++) {
         struct segment_command_64 *s = im->segs[i];
         if (!is_mapped_seg(s)) continue;
         void *at = (void *)(uintptr_t)(s->vmaddr + im->slide);
-        if (mmap(at, s->vmsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        /* Keep whole read-only metadata pages file-backed. The final fragment
+           and zero-fill still belong to the guest, as do any private fixups. */
+        size_t shared = 0;
+        if (fd >= 0 && prot_of(s->initprot) == PROT_READ && s->fileoff % page == 0 &&
+            s->filesize <= s->vmsize && s->fileoff <= im->file_size && s->filesize <= im->file_size - s->fileoff) {
+            size_t bytes = s->filesize - s->filesize % page;
+            if (bytes && mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, s->fileoff) != MAP_FAILED)
+                shared = bytes;
+        }
+        uint8_t *tail = (uint8_t *)at + shared;
+        if (s->vmsize > shared &&
+            mmap(tail, s->vmsize - shared, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
             isim_fatal("%s: segment map failed", path);
-        if (s->filesize) memcpy(at, im->file + s->fileoff, s->filesize);
+        if (s->filesize > shared) memcpy(tail, im->file + s->fileoff + shared, s->filesize - shared);
         if (s->fileoff == 0 && s->filesize) im->base = at;
     }
+    if (fd >= 0) close(fd);
     if (!im->base) isim_fatal("%s: no segment maps the Mach-O header", path);
     if (isim_verbose) fprintf(stderr, "isim: mapped %s at %p\n", im->path, im->base);
     if (nimages >= MAX_IMAGES) isim_fatal("too many images");

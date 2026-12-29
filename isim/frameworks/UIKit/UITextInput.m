@@ -1071,6 +1071,7 @@ void isim_ui_text_did_end_editing(id<IsimEditableText> v) {
     hide_loupe();
 }
 void isim_ui_text_selection_changed(id<IsimEditableText> v) {
+    if ((id)v == isim_ui_first_responder() && ![v _isim_selectedRange].length) isim_ui_hide_edit_menu();
     isim_ui_set_needs_display();
     isim_ui_keyboard_suggestions_changed();
 }

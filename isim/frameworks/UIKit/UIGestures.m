@@ -290,7 +290,11 @@ BOOL isim_ui_hardware_key(int hid, int keycode, int hostmods, BOOL down) {
     if (down) {
         active_presses[@(hid)] = press;
         e.isimPresses = [NSSet setWithArray:active_presses.allValues];
-        if (!consumed) [start pressesBegan:[NSSet setWithObject:press] withEvent:e];
+        if (!consumed) {
+            [start pressesBegan:[NSSet setWithObject:press] withEvent:e];
+            /* SwiftUI handles Tab in pressesBegan: on iPhone. Don't type it into the next field. */
+            if (hid == 0x2B && start != isim_ui_first_responder()) consumed = YES;
+        }
     } else {
         [active_presses removeObjectForKey:@(hid)];
         e.isimPresses = [NSSet setWithObject:press];
