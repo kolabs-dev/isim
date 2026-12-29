@@ -2,7 +2,7 @@
 JSExport, the C API), CMTime, AVFoundation's Objective-C classes, Security, SystemConfiguration reachability, CFNetwork's CFHost, CoreFoundation's
 streams and sockets (CFReadStream / CFWriteStream, CFSocket), Network's
 path monitor and C API (a Bonjour-advertised echo listener, browser, connection, TLS), CoreTelephony, MobileCoreServices, CoreFoundation strings, AdSupport, StoreKit, zlib, libcompression and
-libc++ iostreams, locales and regex."""
+libc++ iostreams, locales, regex and random_device."""
 import glob
 
 import pytest
@@ -29,7 +29,7 @@ def test_system_objc(launch):
              "uttype png=public.png image=1", "cfstring length=15 text=core foundation", "idfa zero=1",
              "skadnetwork class=SKAdNetwork", r"zlib 1\.\d+(\.\d+)* crc=[0-9a-f]{8} roundtrip=1 compression=1",
              "compression lzfse=1 lz4=1 lzma=1 brotli=1 nsdata=1",
-             "c\\+\\+ pi=3\\.142 hex=ff read=12,34\\.500,word regex=42 upper=Q", "c\\+\\+ cerr ok", r"path status=\d ipv4=\d",
+             "c\\+\\+ pi=3\\.142 hex=ff read=12,34\\.500,word regex=42 upper=Q random=[0-9]+ entropy=0", "c\\+\\+ cerr ok", r"path status=\d ipv4=\d",
              "nw endpoint host=example.com port=443 type=2 address=127.0.0.1 type=1", "nw listener ready port=1",
              "nw context second after first", "nw browse found isim echo _isimecho._tcp batch=1 browsing=_isimecho._tcp", "nw connected type=1 remote port=1", "nw sent error=0",
              "nw echo hello over nw final=1", "nw tls failed domain=3",
