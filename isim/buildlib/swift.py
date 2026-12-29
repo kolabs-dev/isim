@@ -908,7 +908,7 @@ OBJC_NAMES["PhotosUI"] = {"PHPickerViewController": "PHPickerViewController"}
 OBJC_NAMES["CoreHaptics"] = {**{c: c for c in "CHHapticEventParameter CHHapticDynamicParameter CHHapticParameterCurve CHHapticEvent CHHapticPattern CHHapticEngine".split()},
                              "CHHapticParameterCurve.ControlPoint": "CHHapticParameterCurveControlPoint"}
 OBJC_NAMES["GameController"] = {**{c: c for c in """GCControllerElement GCControllerButtonInput GCControllerAxisInput GCControllerDirectionPad
-    GCPhysicalInputProfile GCExtendedGamepad GCMicroGamepad GCController GCKeyboardInput GCKeyboard GCVirtualController GCDeviceHaptics
+    GCPhysicalInputProfile GCExtendedGamepad GCMicroGamepad GCController GCKeyboardInput GCKeyboard GCEventInteraction GCVirtualController GCDeviceHaptics
     GCDeviceBattery GCColor GCDeviceLight GCMotion GCDeviceCursor GCMouseInput GCMouse GCControllerTouchpad GCXboxGamepad GCDualShockGamepad
     GCDualSenseGamepad GCDualSenseAdaptiveTrigger GCDirectionalGamepad""".split()},
                                 "GCVirtualController.Configuration": "GCVirtualControllerConfiguration",

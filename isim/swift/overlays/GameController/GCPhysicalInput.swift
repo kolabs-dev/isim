@@ -429,9 +429,13 @@ public struct GCUIEventTypes: OptionSet, Sendable {
 
 /// Lets a view's controller events reach the game instead of the system (iOS 17). Adapted: isim routes no game
 /// controller input to UIKit, so the interaction only keeps its settings; GameController delivers the input as usual.
-@MainActor open class GCEventInteraction: NSObject, UIInteraction {
+@objc(GCEventInteraction) @MainActor open class GCEventInteraction: NSObject, UIInteraction {
     public override init() { super.init() }
     open var handledEventTypes: GCUIEventTypes = []
+    @objc(handledEventTypes) var _objcEventTypes: UInt {
+        get { handledEventTypes.rawValue }
+        set { handledEventTypes = GCUIEventTypes(rawValue: newValue) }
+    }
     open var receivesEventsInView = true
     open private(set) weak var view: UIView?
     open func willMove(to view: UIView?) {}

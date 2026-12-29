@@ -1,5 +1,8 @@
 // The C library and POSIX headers apps and packages compile against (issue #220): one check per header. Prints
 // PASS/FAIL per check, then "libc test: N/M passed"; the exit code is the number of failures.
+#include <AvailabilityMacros.h>
+#include <MacTypes.h>
+#include <alloca.h>
 #include <dispatch/dispatch.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -320,6 +323,10 @@ static void test_notify(void) {
 }
 
 int main(void) {
+    CHECK(__IPHONE_OS_VERSION_MIN_REQUIRED == __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__);
+    CHECK(kNilOptions == 0);
+    char *buf = alloca(16);
+    CHECK(strcpy(buf, "stack") == buf && !strcmp(buf, "stack"));
     snprintf(tmpdir, sizeof tmpdir, "%s", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     size_t l = strlen(tmpdir); if (l > 1 && tmpdir[l - 1] == '/') tmpdir[l - 1] = 0;
     test_mman();

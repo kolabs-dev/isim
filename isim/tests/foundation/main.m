@@ -518,6 +518,8 @@ static void xml_parser_checks(void) {
 static void cf_url_locale_checks(void) {
     CFURLRef url = CFURLCreateWithString(NULL, CFSTR("https://user:pw@example.com:8443/a%20b/c.json?x=1&y=%41#frag"), NULL);
     CHECK(url && [(__bridge NSURL *)url isKindOfClass:[NSURL class]] && CFGetTypeID(url) == CFURLGetTypeID());
+    CHECK(((__bridge NSURL *)url).filePathURL == nil);
+    CHECK([[NSURL fileURLWithPath:@"/tmp/a b"].filePathURL.path isEqualToString:@"/tmp/a b"]);
     CFStringRef path = CFURLCopyPath(url), scheme = CFURLCopyScheme(url), host = CFURLCopyHostName(url), query = CFURLCopyQueryString(url, NULL);
     CFStringRef queryDecoded = CFURLCopyQueryString(url, CFSTR("")), frag = CFURLCopyFragment(url, NULL), last = CFURLCopyLastPathComponent(url);
     CFStringRef ext = CFURLCopyPathExtension(url), user = CFURLCopyUserName(url), pass = CFURLCopyPassword(url), net = CFURLCopyNetLocation(url);

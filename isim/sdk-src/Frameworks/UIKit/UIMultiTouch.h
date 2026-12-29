@@ -27,6 +27,7 @@ NS_SWIFT_UI_ACTOR
 @end
 NS_SWIFT_UI_ACTOR
 @interface UIHoverGestureRecognizer : UIGestureRecognizer
+@property (nonatomic, readonly) CGFloat rollAngle API_AVAILABLE(ios(17.5));
 @property (nonatomic, readonly) CGFloat zOffset;
 @property (nonatomic, readonly) CGFloat altitudeAngle;
 - (CGFloat)azimuthAngleInView:(nullable UIView *)view;

@@ -143,6 +143,7 @@ FOUNDATION_EXPORT NSURLFileResourceType const NSURLFileResourceTypeUnknown NS_SW
 @property (nullable, readonly, copy) NSString *fragment;
 @property (nullable, readonly, copy) NSString *user;
 @property (readonly, getter=isFileURL) BOOL fileURL;
+@property (nullable, readonly, copy) NSURL *filePathURL;
 @property (nullable, readonly, copy) NSString *lastPathComponent;
 @property (nullable, readonly, copy) NSString *pathExtension;
 - (nullable NSURL *)URLByAppendingPathComponent:(NSString *)pathComponent;

@@ -10,6 +10,13 @@
 
 static void say(NSString *s) { NSLog(@"GamesObjC: %@", s); }
 
+// SDL installs its own view after checking for an existing one.
+@interface DeferredViewController : UIViewController
+@end
+@implementation DeferredViewController
+- (void)loadView {}
+@end
+
 @interface TestViewController : UIViewController
 @property (nonatomic, strong) CHHapticEngine *engine;
 @property (nonatomic, strong) id<CHHapticAdvancedPatternPlayer> advanced;
@@ -28,6 +35,29 @@ static void say(NSString *s) { NSLog(@"GamesObjC: %@", s); }
         GCController *c = n.object;
         say([NSString stringWithFormat:@"controller connected: %@ extended=%d category=%@", c.vendorName, c.extendedGamepad != nil, c.productCategory]);
     }];
+    DeferredViewController *vc = [DeferredViewController new];
+    [vc.view removeFromSuperview];
+    BOOL deferred = !vc.isViewLoaded;
+    vc.view = [UIView new];
+    if (deferred && vc.viewIfLoaded && UIWindowSceneSessionRoleExternalDisplay.length) say(@"deferred view");
+    UIApplication *app = UIApplication.sharedApplication;
+    BOOL hidden = app.isStatusBarHidden;
+    UIStatusBarStyle style = app.statusBarStyle;
+    app.statusBarHidden = !hidden;
+    app.statusBarStyle = UIStatusBarStyleLightContent;
+    if (app.isStatusBarHidden != hidden && app.statusBarStyle == UIStatusBarStyleLightContent) say(@"status bar");
+    app.statusBarHidden = hidden;
+    app.statusBarStyle = style;
+    if (@available(iOS 17.5, *)) {
+        if ([UIHoverGestureRecognizer new].rollAngle == 0) say(@"hover");
+    }
+    if (@available(iOS 18.0, *)) {
+        GCEventInteraction *interaction = [GCEventInteraction new];
+        interaction.handledEventTypes = GCUIEventTypeGamepad;
+        [self.view addInteraction:interaction];
+        if (interaction.view == self.view && interaction.handledEventTypes == GCUIEventTypeGamepad) say(@"gamepad interaction");
+        [self.view removeInteraction:interaction];
+    }
     [self haptics];
     [self snapshot];
     [self virtualPad];
@@ -121,9 +151,14 @@ static void say(NSString *s) { NSLog(@"GamesObjC: %@", s); }
     GCKeyboardInput *kb = GCKeyboard.coalescedKeyboard.keyboardInput;
     if (!kb) return;
     done = YES;
+    static char queueKey;
+    dispatch_queue_t queue = dispatch_queue_create("dev.isim.tests.keyboard", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_set_specific(queue, &queueKey, &queueKey, NULL);
+    GCKeyboard.coalescedKeyboard.handlerQueue = queue;
+    if (GCKeyboard.coalescedKeyboard.handlerQueue == queue) say(@"keyboard queue");
     say([NSString stringWithFormat:@"keyboard %@ has right %d", GCKeyboard.coalescedKeyboard.productCategory, [kb buttonForKeyCode:GCKeyCodeRightArrow] != nil]);
     kb.keyChangedHandler = ^(GCKeyboardInput *k, GCControllerButtonInput *key, GCKeyCode code, BOOL down) {
-        if (code == GCKeyCodeRightArrow) say([NSString stringWithFormat:@"key right %@ any %d", down ? @"down" : @"up", k.isAnyKeyPressed]);
+        if (dispatch_get_specific(&queueKey) && code == GCKeyCodeRightArrow) say([NSString stringWithFormat:@"key right %@ any %d", down ? @"down" : @"up", k.isAnyKeyPressed]);
     };
 }
 

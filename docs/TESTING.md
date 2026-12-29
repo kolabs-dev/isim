@@ -13,6 +13,18 @@ pytest-rerunfailures, Pillow, ninja) and runs pytest with `ISIM_TEST_JOBS` worke
 test is retried once (`ISIM_TEST_RETRY=0` turns that off); tests that only passed on the retry are listed as flaky.
 The longest tests start first (times of the last run are kept in `out/test-durations.json`).
 
+## SDL3 as a guest library
+
+To build the UIKit and input paths from an unmodified SDL 3.4.22 source tree and test taps on an iPhone and iPad,
+run the following from the repository root after building isim.
+
+```bash
+SDL3_SOURCE_DIR=/absolute/path/to/SDL3-3.4.22 isim/build.py test sdl3
+```
+
+This optional test uses SDL's iOS window and event code. UIKit paints the view. The test does not exercise a GPU
+renderer, audio or threading. The SDL library linked into the Linux host is independent of this build.
+
 ## Writing a test
 
 The `isimtest` driver runs an app headless on scratch device data with a live control channel and drives it step by

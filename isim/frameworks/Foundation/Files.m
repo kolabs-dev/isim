@@ -139,6 +139,7 @@ static NSString *remove_dot_segments(NSString *path) {
 - (NSString *)query { return _query; }
 - (NSString *)fragment { return _fragment; }
 - (NSString *)user { return _user; }
+- (NSURL *)filePathURL { return self.isFileURL ? self : nil; }
 - (BOOL)isFileURL { return [_scheme isEqualToString:@"file"]; }
 - (NSString *)lastPathComponent { return self.path.lastPathComponent; }
 - (NSString *)pathExtension { return self.path.pathExtension; }

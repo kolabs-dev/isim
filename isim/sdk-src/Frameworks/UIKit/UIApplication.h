@@ -2,6 +2,7 @@
 #import <UIKit/UIKitDefines.h>
 #import <UIKit/UIResponder.h>
 #import <UIKit/UIView.h>
+#import <UIKit/UIViewController.h>
 #import <UIKit/UIApplicationShortcutItem.h>
 #import <_CKShareMetadata/_CKShareMetadata.h>   /* CKShareMetadata, which Swift resolves to CloudKit's CKShare.Metadata (#630) */
 NS_ASSUME_NONNULL_BEGIN
@@ -117,7 +118,8 @@ NS_SWIFT_UI_ACTOR
 @property (class, nonatomic, readonly) UIApplication *sharedApplication;
 @property (nullable, nonatomic, assign) id<UIApplicationDelegate> delegate;
 @property (nonatomic, readonly) UIApplicationState applicationState;
-@property (nonatomic, readonly, getter=isStatusBarHidden) BOOL statusBarHidden;
+@property (nonatomic, getter=isStatusBarHidden) BOOL statusBarHidden;
+@property (nonatomic) UIStatusBarStyle statusBarStyle API_DEPRECATED("Use preferredStatusBarStyle", ios(2.0, 9.0));
 - (void)_isim_setStatusBarHidden:(BOOL)hidden;      /* isim-private: SwiftUI statusBarHidden(_:) */
 @property (nullable, nonatomic, readonly) UIWindow *keyWindow;
 @property (nonatomic, readonly) NSArray<__kindof UIWindow *> *windows;
