@@ -11,6 +11,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -137,6 +138,8 @@ static void testLibrary() {
     try { std::shared_ptr<int> p(std::weak_ptr<int>{}); CHECK(!"shared_ptr did not throw"); } catch (const std::bad_weak_ptr &) { CHECK(true); }
     try { throw std::system_error(std::make_error_code(std::errc::invalid_argument), "op"); }
     catch (const std::system_error &e) { CHECK(e.code() == std::errc::invalid_argument && strncmp(e.what(), "op:", 3) == 0); }
+    try { std::random_device rd("unsupported"); CHECK(!"random_device did not throw"); }
+    catch (const std::system_error &e) { CHECK(e.code() == std::errc::no_such_file_or_directory); }
     volatile size_t huge = (size_t)1 << 62;
     try { sink = new char[huge]; CHECK(!"new did not throw"); } catch (const std::bad_alloc &) { CHECK(true); }
     sink = new (std::nothrow) char[huge];

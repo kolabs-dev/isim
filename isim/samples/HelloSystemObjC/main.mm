@@ -23,6 +23,7 @@
 #include <sstream>
 #include <iomanip>
 #include <locale>
+#include <random>
 #include <regex>
 #include <string>
 
@@ -600,6 +601,8 @@ static void cxx(void) {
     std::string subject = "build-42";
     out << " regex=" << (std::regex_match(subject, mm, re) ? mm[2].str() : "none");
     out << " upper=" << std::use_facet<std::ctype<char>>(std::locale::classic()).toupper('q');
+    std::random_device rd;
+    out << " random=" << rd() << " entropy=" << rd.entropy();
     say([NSString stringWithFormat:@"c++ %s", out.str().c_str()]);
     std::cerr << "HelloSystemObjC: c++ cerr ok" << std::endl;
 }

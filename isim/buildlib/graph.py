@@ -123,8 +123,14 @@ def sdk_headers(c):
         old = "#    if _LIBCPP_CLANG_VER < 2001\n"
         assert old in ch, "libc++ __configuration/compiler.h: the Clang version check changed"
         act.write_if_changed(os.path.join(c.root, gen, "compiler.h"), ch.replace(old, "#    if _LIBCPP_CLANG_VER < 2001 && !defined(__swift__)\n"))
+        # Use libc++'s getentropy backend so random_device reports a failed read instead of arc4random's fallback.
+        config = open(os.path.join(c.root, L, "libcxx/include/__config")).read()
+        old = "#    define _LIBCPP_USING_ARC4_RANDOM"
+        assert old in config, "libc++ __config: the Darwin random_device backend changed"
+        act.write_if_changed(os.path.join(c.root, gen, "__config"), config.replace(old, "#    define _LIBCPP_USING_GETENTROPY"))
         spec += ["--tree", f"{L}/libcxx/include", v1, "--exclude", "*.in", "--exclude", "CMakeLists.txt",
-                 "--exclude", "__configuration/compiler.h",
+                 "--exclude", "__configuration/compiler.h", "--exclude", "__config",
+                 "--file", f"{gen}/__config", f"{v1}/__config",
                  "--file", f"{gen}/module.modulemap", f"{v1}/module.modulemap",
                  "--file", f"{gen}/compiler.h", f"{v1}/__configuration/compiler.h",
                  "--file", "sdk-src/libcxx/__config_site", f"{v1}/__config_site",

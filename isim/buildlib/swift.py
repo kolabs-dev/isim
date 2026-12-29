@@ -218,7 +218,7 @@ class Swift:
         srcs = [f"libcxx/src/{s}.cpp" for s in (
             "algorithm any atomic barrier bind call_once chrono condition_variable condition_variable_destructor "
             "error_category exception expected fstream functional future hash ios ios.instantiations iostream locale memory "
-            "memory_resource mutex mutex_destructor new_helpers optional ostream print random_shuffle regex shared_mutex "
+            "memory_resource mutex mutex_destructor new_helpers optional ostream print random random_shuffle regex shared_mutex "
             "stdexcept string strstream system_error thread valarray variant vector verbose_abort").split()]
         srcs += [f"libcxxabi/src/{s}.cpp" for s in (
             "abort_message cxa_aux_runtime cxa_default_handlers cxa_demangle cxa_exception cxa_exception_storage cxa_guard "
