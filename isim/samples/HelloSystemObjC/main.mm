@@ -618,6 +618,7 @@ static void cxx(void) {
     [vc.view addSubview:label];
     self.window.rootViewController = vc;
     [self.window makeKeyAndVisible];
+    say([NSString stringWithFormat:@"device idiom=%ld", (long)UI_USER_INTERFACE_IDIOM()]);
     javascript();
     media();
     security();

@@ -12,6 +12,12 @@ def has_host_jsc():
     return any(glob.glob(f"/usr/lib/*/libjavascriptcoregtk-{v}.so.*") for v in ("6.0", "4.1"))
 
 
+@pytest.mark.parametrize("device,idiom", [("iphone15", 0), ("ipadmini", 1)])
+def test_device_idiom(launch, device, idiom):
+    app = launch("HelloSystemObjC", device=device)
+    app.wait_log(rf"^HelloSystemObjC: device idiom={idiom}$")
+
+
 def test_system_objc(launch):
     app = launch("HelloSystemObjC")
     app.wait_log(r"^HelloSystemObjC: done")
