@@ -1,4 +1,8 @@
 // Foundation self-test for the isim runtime. Prints PASS/FAIL per check; exit code = failures.
+#import <Foundation/NSArray.h>
+#import <Foundation/NSURL.h>
+#import <Foundation/NSBundle.h>
+#import <Foundation/NSPathUtilities.h>
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
@@ -783,6 +787,7 @@ static void file_checks(void) {
     NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
     NSURL *note = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"note.txt"]];
+    CHECK(!strcmp(note.fileSystemRepresentation, note.path.fileSystemRepresentation));
     [@"hello" writeToURL:note atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     /* resource values: content types, the data volume, stored values, temporary values */
     NSDictionary *rv = [note resourceValuesForKeys:@[NSURLTypeIdentifierKey, NSURLLocalizedTypeDescriptionKey, NSURLVolumeTotalCapacityKey,
@@ -1689,6 +1694,7 @@ int main(int argc, char *argv[]) {
         CHECK(@[].count == 0 && @{}.count == 0);
         NSSet *set = [NSSet setWithArray:@[@1, @1, @2]];
         CHECK(set.count == 2 && [set containsObject:@2]);
+        CHECK(([[[NSSet alloc] initWithObjects:@1, @2, @1, nil] isEqual:set]));
 
         // large hashed collections (issue #86): building them is linear, removal leaves order intact
         {

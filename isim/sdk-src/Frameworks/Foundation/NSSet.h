@@ -19,6 +19,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)enumerateObjectsUsingBlock:(void (NS_NOESCAPE ^)(ObjectType obj, BOOL *stop))block;
 - (NSEnumerator<ObjectType> *)objectEnumerator;
 @end
+@interface NSSet<ObjectType> (IsimVariadic)
+- (instancetype)initWithObjects:(ObjectType)firstObj, ... NS_REQUIRES_NIL_TERMINATION;
+@end
 @interface NSMutableSet<ObjectType> : NSSet<ObjectType>
 - (void)addObject:(ObjectType)object;
 - (void)removeObject:(ObjectType)object;
