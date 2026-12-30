@@ -2,6 +2,7 @@
 // PASS/FAIL per check, then "libc test: N/M passed"; the exit code is the number of failures.
 #include <dispatch/dispatch.h>
 #include <arpa/inet.h>
+#include <assert.h>
 #include <errno.h>
 #include <stddef.h>
 #include <execinfo.h>
@@ -33,6 +34,20 @@
 
 static int failures, checks;
 #define CHECK(cond) do { checks++; if (cond) printf("PASS  %s\n", #cond); else { failures++; printf("FAIL  %s  (line %d, errno %d)\n", #cond, __LINE__, errno); } } while (0)
+
+static void test_assert(void) {
+    int calls = 0;
+#define fprintf(...) unavailable
+    assert(++calls == 1);
+#undef fprintf
+    CHECK(calls == 1);
+#define NDEBUG
+#include <assert.h>
+    assert(++calls == 2);
+    CHECK(calls == 1);
+#undef NDEBUG
+#include <assert.h>
+}
 
 static char tmpdir[1024];
 static const char *tmp_path(const char *name) {
@@ -322,6 +337,7 @@ static void test_notify(void) {
 int main(void) {
     snprintf(tmpdir, sizeof tmpdir, "%s", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     size_t l = strlen(tmpdir); if (l > 1 && tmpdir[l - 1] == '/') tmpdir[l - 1] = 0;
+    test_assert();
     test_mman();
     test_sysctl_uname();
     test_kqueue();
