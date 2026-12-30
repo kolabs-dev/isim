@@ -18,6 +18,25 @@ def about(got, want, tolerance=0.6):
     return all(w is None or abs(g - w) <= tolerance for g, w in zip(got, want))
 
 
+native_scales = pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+
+
+def settled_layout(launch, page, marker, **options):
+    """Wait for the requested page before measuring its frames in points."""
+    app = launch("SwiftUILayoutTest", args=["-page", page], **options)
+    app.wait_view(f"id={marker}")
+    return app, screen_frames(app.wait_still())
+
+
+def layout_snapshot(launch, page, marker, *, scale=None, **options):
+    if scale is not None:
+        options.setdefault("env", {})["ISIM_SHOT_SCALE"] = str(scale)
+    app, frames = settled_layout(launch, page, marker, **options)
+    shot = app.wait_shot_still()
+    assert app.quit() == 0
+    return frames, shot
+
+
 @pytest.mark.os_matrix
 def test_representable_measure_reentry(launch):
     """A query from updateUIView must not start a second update of the same view."""
@@ -129,11 +148,7 @@ def test_resized_symbol_touches(launch):
 @pytest.mark.parametrize("device", ["iphone15", "iphonese"])
 def test_represented_sizes(launch, device):
     """The containing frame can clip an intrinsic view, and priorities apply independently."""
-    app = launch("SwiftUILayoutTest", args=["-page", "represented-sizes"], os_version="27", device=device)
-    app.wait_view("id=photo-explicit")
-    f = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    f, shot = layout_snapshot(launch, "represented-sizes", "photo-explicit", os_version="27", device=device)
     for name, w, h in (("natural", 120, 64), ("relaxed", 60, 64), ("hug", 160, 64), ("explicit", 40, 32)):
         frame = f["photo-" + name]
         assert about(frame, (None, None, w, h)), (name, frame)
@@ -148,33 +163,30 @@ def test_represented_sizes(launch, device):
     assert count_px(shot, (x - 10, y + 8, 8, 16), lambda c: c[0] > 245 and c[1] < 10) == 0
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+def red_rows(shot, x, start, stop):
+    rows = []
+    for y in range(start, stop):
+        r, g, b = shot.getpixel((x, y))[:3]
+        if r > 220 and max(g, b) < 100:
+            rows.append(y)
+    return rows
+
+
+@native_scales
 def test_hosted_row(launch, device, scale):
     """A represented view in a row occupies the same pixels as its SwiftUI neighbour."""
-    app = launch("SwiftUILayoutTest", args=["-page", "hosted-row"], os_version="27", device=device,
-                 env={"ISIM_SHOT_SCALE": str(scale)})
-    app.wait_view("id=row-solid")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "hosted-row", "row-solid", device=device, os_version="27", scale=scale)
     x, y, w, h = [round(v * scale) for v in frames["row-solid"]]
-    def red_rows(center):
-        return [j for j in range(y - 5, y + h + 5)
-                if (lambda r, g, b: r > 220 and g < 100 and b < 100)(*shot.getpixel((center, j))[:3])]
-    hosted = red_rows(x + w // 2)
-    neighbour = red_rows(x + w // 2 - 50 * scale)
+    centre = x + w // 2
+    hosted = red_rows(shot, centre, y - 5, y + h + 5)
+    neighbour = red_rows(shot, centre - 50 * scale, y - 5, y + h + 5)
     assert hosted == neighbour and len(hosted) >= 60, (hosted, neighbour, frames["row-solid"])
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_symbol_cards(launch, device, scale):
     """An odd-sized symbol and its painted background share the centred box."""
-    app = launch("SwiftUILayoutTest", args=["-page", "symbol-cards"], os_version="27", device=device,
-                 env={"ISIM_SHOT_SCALE": str(scale)})
-    app.wait_view("id=line-9")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "symbol-cards", "line-9", device=device, os_version="27", scale=scale)
     for row in range(10):
         left, top, width, height = [round(v * scale) for v in frames[f"card-{row}"]]
         for col, style in enumerate(("frame", "pad", "line")):
@@ -188,15 +200,10 @@ def test_symbol_cards(launch, device, scale):
                 assert (r > 220 and max(g, b) < 100) == inside, (style, row, j, r, g, b)
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_hosted_pixels(launch, device, scale):
     """A hosted view's last pixel tracks its bounds across integral translations."""
-    app = launch("SwiftUILayoutTest", args=["-page", "hosted-pixels"], os_version="27", device=device,
-                 env={"ISIM_SHOT_SCALE": str(scale)})
-    app.wait_view("id=pane-inset")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "hosted-pixels", "pane-inset", device=device, os_version="27", scale=scale)
     for name, width, height in (("pane-top", 99, 55), ("pane-inset", 99, 55), ("pane-smaller", 98, 54)):
         x, y, w, h = [round(v * scale) for v in frames[name]]
         assert (w, h) == (width, height), (name, frames[name])
@@ -205,7 +212,7 @@ def test_hosted_pixels(launch, device, scale):
             assert (r > 240 and max(g, b) < 20) == expected, (name, dx, dy, (r, g, b))
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_glass_snap(launch, device, scale):
     """Rounding the centred pane's size at zero adds a pixel of width and loses one of height at both 3x and 2x."""
     app = launch("SwiftUILayoutTest", args=["-page", "glass-snap"], device=device, os_version="27",
@@ -225,15 +232,10 @@ def test_glass_snap(launch, device, scale):
         assert (r > 220 and max(g, b) < 100) == inside, (dx, dy, r, g, b)
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_pixel_ties(launch, device, scale):
     """An edge on half a pixel goes down, one short of it goes up, and neither changes a whole-pixel size."""
-    app = launch("SwiftUILayoutTest", args=["-page", "pixel-ties"], os_version="27", device=device,
-                 env={"ISIM_SHOT_SCALE": str(scale)})
-    app.wait_view("id=centred")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "pixel-ties", "centred", device=device, os_version="27", scale=scale)
     # The content starts on a whole pixel, so the three origins are known relative to each other.
     tops = {name: round(frames[name][1] * scale) for name in ("tie", "short", "centred")}
     start = tops["short"] - 610
@@ -242,18 +244,15 @@ def test_pixel_ties(launch, device, scale):
         x, y, w, h = [round(v * scale) for v in frames[name]]
         assert (w, h) == (40 * scale, height), (name, frames[name])
         for centre in (x + w // 2, x + w + w // 2):         # the hosted view, then the shape beside it
-            red = [j for j in range(max(0, y - 4), min(shot.height, y + h + 4))
-                   if (lambda r, g, b: r > 220 and max(g, b) < 100)(*shot.getpixel((centre, j))[:3])]
+            red = red_rows(shot, centre, max(0, y - 4), min(shot.height, y + h + 4))
             visible = min(shot.height, y + h) - y
             assert red == list(range(y, y + visible)), (name, centre - x, red[:1], red[-1:], (y, h))
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_represented_centres(launch, device, scale):
     """A represented symbol retains both bearings on odd and even enclosing rows."""
-    app = launch("SwiftUILayoutTest", args=["-page", "represented-centres"], os_version="27", device=device)
-    app.wait_view("id=centred-9")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "represented-centres", "centred-9", os_version="27", device=device)
     assert app.quit() == 0
     for row in range(10):
         x, y, w, h = frames[f"centred-{row}"]
@@ -263,9 +262,7 @@ def test_represented_centres(launch, device, scale):
 @pytest.mark.os_matrix
 def test_swiftui_foreground(launch, ios):
     """A foreground color can match the control tint and still behave differently under a sheet."""
-    app = launch("SwiftUILayoutTest", args=["-page", "foreground"], animations=False)
-    app.wait_view("id=show")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "foreground", "show", animations=False)
     before = app.wait_shot_still()
 
     def red(shot, name, threshold=100):
@@ -355,9 +352,7 @@ def test_solid_fills(launch, device):
 @pytest.mark.parametrize("device", ["iphone15", "iphonese"])
 def test_automatic_template_tint(launch, device):
     """A disabled template uses a neutral label colour. Explicit paint stays chromatic."""
-    app = launch("SwiftUILayoutTest", args=["-page", "display-fill"], device=device, os_version="27", animations=False)
-    app.wait_view(r"id=automatic-icon")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "display-fill", "automatic-icon", device=device, os_version="27", animations=False)
 
     def icon(shot, key="automatic-icon"):
         x, y, w, h = frames[key]
@@ -429,7 +424,7 @@ def test_secondary_material_ink(launch, device):
     assert app.quit() == 0
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_material_dividers(launch, device, scale):
     """Preserve a material's hue at a hairline and remove the effect on reuse."""
     # A divider is a single device pixel. A one-pixel-per-point snapshot
@@ -535,11 +530,7 @@ def test_sharp_ramp(launch):
 
 def test_dark_ramp(launch):
     """A black endpoint changes the falloff on either side of the perceptual midpoint."""
-    app = launch("SwiftUILayoutTest", args=["-page", "dark-ramp"])
-    app.wait_view("id=to-black")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "dark-ramp", "to-black")
 
     def color(name, t):
         x, y, w, h = frames[name]
@@ -556,11 +547,7 @@ def test_dark_ramp(launch):
 
 def test_gradient_limit_at_black(launch):
     """A sub-byte perturbation of black must approach the one-ray fade continuously."""
-    app = launch("SwiftUILayoutTest", args=["-page", "black-limit"], device="iphone15", os_version="27")
-    app.wait_view("id=mint-plum")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "black-limit", "mint-plum", device="iphone15", os_version="27")
 
     def sample(name, t):
         x, y, w, h = frames[name]
@@ -579,11 +566,7 @@ def test_gradient_limit_at_black(launch):
 
 def test_perceptual_tone_ramp(launch):
     """The two half ramps meet at the perceptual midpoint. Device-space stays linear in code values."""
-    app = launch("SwiftUILayoutTest", args=["-page", "tone-ramp"], device="iphone15", os_version="27")
-    app.wait_view("id=saturated-return")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "tone-ramp", "saturated-return", device="iphone15", os_version="27")
 
     def level(name, t):
         x, y, w, h = frames[name]
@@ -608,22 +591,14 @@ def test_perceptual_tone_ramp(launch):
 
 def test_wide_mesh_background(launch):
     """Display P3 red through a transparent mesh clips before premultiplication."""
-    app = launch("SwiftUILayoutTest", args=["-page", "wide-mesh"], os_version="18")
-    app.wait_view("id=wide-mesh")
-    x, y, w, h = screen_frames(app.wait_still())["wide-mesh"]
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "wide-mesh", "wide-mesh", os_version="18")
+    x, y, w, h = frames["wide-mesh"]
     assert rgb(shot, x + w / 2, y + h / 2) == pytest.approx((127, 0, 0), abs=1)
 
 
 def test_wide_gradient(launch):
-    app = launch("SwiftUILayoutTest", args=["-page", "wide-gradient"])
-    app.wait_view(r"id=wide-gradient")
-    app.wait_still()
-    frames = screen_frames(app.view_dump())
+    frames, shot = layout_snapshot(launch, "wide-gradient", "wide-gradient")
     x, y, w, h = frames["wide-gradient"]
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
 
     # Red is still below zero a fifth of the way down. Halfway in Oklab it reaches 0.558.
     assert count_px(shot, (x + w / 2, y + h / 5, 4, 4), lambda c: c[0] < 5 and c[1] > 250) >= 12
@@ -639,8 +614,7 @@ def test_wide_gradient(launch):
 def test_layout(launch):
     app = launch("SwiftUILayoutTest", args=["-page", "layout"])
     app.wait_view(r"id=box-two")
-    app.wait_still()
-    tree = app.view_dump()
+    tree = app.wait_still()
     frames = screen_frames(tree)
     shot = app.wait_shot_still()
     assert app.quit() == 0
@@ -775,9 +749,7 @@ def test_single_line_fitting(launch):
 @pytest.mark.os_matrix
 @pytest.mark.parametrize("device", ["iphone15", "iphonese"])
 def test_field_sizes(launch, ios, device):
-    app = launch("SwiftUILayoutTest", args=["-page", "field-sizes"], device=device)
-    app.wait_view(r"id=custom")
-    f = screen_frames(app.wait_still())
+    app, f = settled_layout(launch, "field-sizes", "custom", device=device)
     assert app.quit() == 0
     glass = ios_major(ios) >= 26
     assert f["name"][3] == (22 if glass else 21)
@@ -803,9 +775,7 @@ def test_field_sizes(launch, ios, device):
 
 
 def test_font_widths(launch):
-    app = launch("SwiftUILayoutTest", args=["-page", "font-widths"], os_version="26")
-    app.wait_view(r"id=named-width")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "font-widths", "named-width", os_version="26")
     assert app.quit() == 0
     widths = {key: frame[2] for key, frame in frames.items()}
     assert widths["compressed"] < widths["inherited"] < widths["ordinary"] < widths["expanded"]
@@ -868,9 +838,7 @@ def test_mixed_glass(launch):
 def test_glass_button_insets(launch, ios):
     if ios_major(ios) < 26:
         pytest.skip("Glass button styles require iOS 26")
-    app = launch("SwiftUILayoutTest", args=["-page", "glass-buttons"])
-    app.wait_view("id=share-label")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "glass-buttons", "share-label")
     assert app.quit() == 0
 
     # Insets apply to the whole label, even when a symbol extends above its title.
@@ -883,9 +851,7 @@ def test_glass_button_insets(launch, ios):
 
 def test_symbol_rows(launch):
     """Fractional symbol heights must not lose a pixel on each successive list row."""
-    app = launch("SwiftUILayoutTest", args=["-page", "symbol-rows"], device="iphone15", os_version="27")
-    app.wait_view(r"id=row-40")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "symbol-rows", "row-40", device="iphone15", os_version="27")
     assert app.quit() == 0
     for size, pixels in ((19, 80), (28, 117), (40, 167)):
         assert frames[f"row-{size}"][3] == pytest.approx(pixels / 3, abs=.01)
@@ -922,11 +888,7 @@ def test_resized_symbol_direction(launch, app_rtl):
 
 
 def test_image_layout(launch):
-    app = launch("SwiftUILayoutTest", args=["-page", "images"], device="iphone15", os_version="26")
-    app.wait_view(r"id=box-stretch")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "images", "box-stretch", device="iphone15", os_version="26")
 
     # The frame of the actual image view extends from its alignment rectangle.
     assert about(relative(frames, "represented", "represented"), (2, -4, 73, 51))
@@ -957,12 +919,7 @@ def test_image_layout(launch):
 
 @pytest.mark.os_matrix
 def test_baselines(launch):
-    app = launch("SwiftUILayoutTest", args=["-page", "baselines"])
-    app.wait_view(r"id=mixed")
-    app.wait_still()
-    frames = screen_frames(app.view_dump())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "baselines", "mixed")
     # One visible line in the same font, even when cut by a frame or nested in a padded stack.
     for i in range(3):
         left, right = frames[f"left-{i}"], frames[f"right-{i}"]
@@ -1074,7 +1031,7 @@ def test_stack_order(launch, device):
     assert app.quit() == 0
 
 
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_grouped_row_backing(launch, device, scale):
     """Rows paint inside their own snapped bounds. The gap exposes the list, even after a press."""
     app = launch("SwiftUILayoutTest", args=["-page", "row-backing"], device=device, os_version="27",
@@ -1126,9 +1083,7 @@ def test_nested_list_controls(launch, device):
 
 def test_nested_toggle_height(launch):
     """The toggle takes its label's height from the inner scroll view, even when the switch is taller."""
-    app = launch("SwiftUILayoutTest", args=["-page", "nested-toggle"], device="iphone15", os_version="26")
-    app.wait_view(r"id=toggle")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "nested-toggle", "toggle", device="iphone15", os_version="26")
     assert app.quit() == 0
     assert frames["label"][3] == pytest.approx(20, abs=0.5)
     assert frames["toggle"][3] == pytest.approx(20, abs=0.5)
@@ -1137,9 +1092,7 @@ def test_nested_toggle_height(launch):
 @pytest.mark.os_matrix
 def test_navigation_link_label_width(launch, ios):
     """A disclosure indicator takes space from the trailing end of a flexible label."""
-    app = launch("SwiftUILayoutTest", args=["-page", "link-width"])
-    app.wait_view(r"id=hidden-label")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "link-width", "hidden-label")
     assert app.quit() == 0
     leading, _, width, _ = frames["ordinary-row"]
     disclosure = 22 if ios_major(ios) >= 26 else 20
@@ -1151,9 +1104,7 @@ def test_navigation_link_label_width(launch, ios):
 @pytest.mark.os_matrix
 def test_lazy_grid_height(launch, ios):
     """Only the outer grid accounts for a fractional final point, even with a partial last row."""
-    app = launch("SwiftUILayoutTest", args=["-page", "grid-height"], device="iphone15")
-    app.wait_view("id=cell-3-4")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "grid-height", "cell-3-4", device="iphone15")
     assert app.quit() == 0
     for rows, pixels in [(2, 114 if ios_major(ios) >= 26 else 113), (3, 177)]:
         _, y, w, h = frames[f"grid-{rows}"]
@@ -1167,9 +1118,7 @@ def test_lazy_grid_height(launch, ios):
 
 def test_centered_row_edges(launch):
     """At 3x the two edges of a centered child can round in opposite directions."""
-    app = launch("SwiftUILayoutTest", args=["-page", "row-centers"], device="iphone15", os_version="26")
-    app.wait_view(r"id=small")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "row-centers", "small", device="iphone15", os_version="26")
     assert app.quit() == 0
     for row, child, top, bottom in [("tall", "short", 11, 156), ("large", "small", 6, 74)]:
         _, y, _, h = frames[child]
@@ -1253,9 +1202,7 @@ def test_grouped_empty_subtitle(launch, device, version, safe_top):
 
 
 def test_header_below_search_drawer(launch):
-    app = launch("SwiftUILayoutTest", args=["-page", "list-drawer"], device="iphone17", os_version="26")
-    app.wait_view(r"id=fruit-header")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "list-drawer", "fruit-header", device="iphone17", os_version="26")
     _, y, _, h = frames["search-field"]
     assert frames["fruit-header"][1] >= y + h, "the first section clears the search field under the inline title"
 
@@ -1269,10 +1216,7 @@ def test_priorities_cost(launch):
 
 @pytest.mark.parametrize("page", ["cover", "cover-stack", "cover-tab", "cover-background"])
 def test_picture_behind_the_screen(launch, page):
-    app = launch("SwiftUILayoutTest", args=["-page", page], device="iphone15", os_version="26")
-    app.wait_view(r"id=photo")
-    app.wait_still()
-    frames = screen_frames(app.view_dump())
+    app, frames = settled_layout(launch, page, "photo", device="iphone15", os_version="26")
     assert app.quit() == 0
     x, y, w, h = frames["photo"]
     assert abs(w - h) < 1, f"the picture keeps its shape: {frames['photo']}"
@@ -1287,20 +1231,16 @@ def test_picture_behind_the_screen(launch, page):
 
 @pytest.mark.parametrize("page", ["tall", "tall-pushed"])
 def test_content_taller_than_the_screen(launch, page):
-    app = launch("SwiftUILayoutTest", args=["-page", page], device="iphone15", os_version="26")
-    app.wait_view(r"id=tall-child")
-    app.wait_still()
-    x, y, w, h = screen_frames(app.view_dump())["tall-child"]
+    app, frames = settled_layout(launch, page, "tall-child", device="iphone15", os_version="26")
     assert app.quit() == 0
+    x, y, w, h = frames["tall-child"]
     assert abs(y + h / 2 - (59 + 852 - 34) / 2) < 1 and abs(h - 1000) < 1, f"it is centered on the safe area: {(x, y, w, h)}"
 
 
 def test_text_longer_than_the_screen(launch):
-    app = launch("SwiftUILayoutTest", args=["-page", "tall-text"], device="iphone15", os_version="26")
-    app.wait_view(r"id=tall-text")
-    app.wait_still()
-    x, y, w, h = screen_frames(app.view_dump())["tall-text"]
+    app, frames = settled_layout(launch, "tall-text", "tall-text", device="iphone15", os_version="26")
     assert app.quit() == 0
+    x, y, w, h = frames["tall-text"]
     # Body at the default type size: the first line and 33 more at 22 pt intervals.
     assert abs(h - (20.3 + 33 * 22)) < 1, f"only whole lines fit: {(x, y, w, h)}"
     assert abs(y + h / 2 - (59 + 852 - 34) / 2) < 1, "centered in the safe area"
@@ -1308,11 +1248,9 @@ def test_text_longer_than_the_screen(launch):
 
 @pytest.mark.parametrize("page, top", [("bar-none", 59), ("bar-keyboard", 59), ("bar-bottom", 59), ("bar-item", 59 + 54)])
 def test_empty_navigation_bar(launch, page, top):
-    app = launch("SwiftUILayoutTest", args=["-page", page], device="iphone15", os_version="26")
-    app.wait_view(r"id=top")
-    app.wait_still()
-    y = screen_frames(app.view_dump())["top"][1]
+    app, frames = settled_layout(launch, page, "top", device="iphone15", os_version="26")
     assert app.quit() == 0
+    y = frames["top"][1]
     assert abs(y - top) < 1, f"room for a navigation bar only with something in it: {y}, expected {top}"
 
 
@@ -1460,7 +1398,7 @@ def test_toolbar_model(launch, device):
 
 
 @pytest.mark.os_matrix
-@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+@native_scales
 def test_toolbar_highlight(launch, ios, device, scale):
     """Press multiplies the existing opacity. Repeated moves and releasing outside must preserve it."""
     app = launch("SwiftUILayoutTest", args=["-page", "toolbar-press"], device=device,
@@ -1516,11 +1454,9 @@ def test_bottom_bar_touches(launch, ios, rtl):
 
 @pytest.mark.parametrize("page, title", [("tab-short", "One"), ("tab-long", "Recommendations")])
 def test_single_tab(launch, page, title):
-    app = launch("SwiftUILayoutTest", args=["-page", page], device="iphone15", os_version="26")
-    app.wait_view(f"id=tab-{title}")
-    app.wait_still()
-    x, _, w, _ = screen_frames(app.view_dump())[f"tab-{title}"]
+    app, frames = settled_layout(launch, page, f"tab-{title}", device="iphone15", os_version="26")
     assert app.quit() == 0
+    x, _, w, _ = frames[f"tab-{title}"]
     assert abs(x + w / 2 - 196.5) < 1, f"in the middle: {(x, w)}"
     # The button sits 4 pt inside each end of the capsule. Title width varies with the font.
     if page == "tab-short":
@@ -1532,16 +1468,14 @@ def test_single_tab(launch, page, title):
 def test_single_tab_minimized(launch):
     app = launch("SwiftUILayoutTest", args=["-page", "tab-minimized"], device="iphone15", os_version="26")
     app.wait_view(r"id=accessory")
-    app.wait_still()
-    before = screen_frames(app.view_dump())
+    before = screen_frames(app.wait_still())
     ax, _, aw, _ = before["isim-tab-accessory"]
     x, _, w, _ = before["accessory"]
     assert abs(before["tab-One"][2] + 8 - aw) < 1
     assert abs(x + w / 2 - (ax + aw / 2)) < 1, "a short accessory is centered in its capsule"
     app.drag(200, 600, 200, 300, 0.3)
     app.wait_until(lambda: screen_frames(app.view_dump())["tab-One"][2] < 60, what="the bar to minimize")
-    app.wait_still()
-    frames = screen_frames(app.view_dump())
+    frames = screen_frames(app.wait_still())
     assert app.quit() == 0
     x, _, w, _ = frames["tab-One"]
     assert abs(x - 25) < 1, f"at the leading edge: {(x, w)}"
@@ -1549,9 +1483,7 @@ def test_single_tab_minimized(launch):
 
 
 def test_touches(launch):
-    app = launch("SwiftUILayoutTest", args=["-page", "touch"])
-    app.wait_view(r"id=tap-l")
-    frames = screen_frames(app.wait_still())
+    app, frames = settled_layout(launch, "touch", "tap-l")
 
     def check_tap(label, x, y, hits):
         # A dump follows touch-up in the event queue. Wait for it in the same
@@ -1713,8 +1645,7 @@ def test_navigation_destination_live_state(launch, device):
     app.wait_tap_id("nav-inline-row-0")
     app.wait_view(r"id=nav-inline-title text=Pottery")
     app.wait_tap_id("nav-inline-hide")
-    app.wait_still()
-    assert "id=nav-inline-title text=Pottery" in app.view_dump()
+    assert "id=nav-inline-title text=Pottery" in app.wait_still()
     app.wait_tap_id("isim-nav-back")
     app.wait_view(r"id=nav-inline-title", gone=True)
     assert app.quit() == 0
@@ -1844,12 +1775,7 @@ def test_toolbar_presented_content(launch):
 @pytest.mark.parametrize("scale", [1, 2, 3])
 def test_gradient_boundary(launch, scale):
     """A nearly opaque stop and a small colour excursion should not switch interpolation curves."""
-    app = launch("SwiftUILayoutTest", args=["-page", "color-boundary"], device="iphone15", os_version="27",
-                 env={"ISIM_SHOT_SCALE": str(scale)})
-    app.wait_view("id=almost-sharp")
-    frames = screen_frames(app.wait_still())
-    shot = app.wait_shot_still()
-    assert app.quit() == 0
+    frames, shot = layout_snapshot(launch, "color-boundary", "almost-sharp", device="iphone15", os_version="27", scale=scale)
 
     def row(name):
         x, y, w, h = frames[name]

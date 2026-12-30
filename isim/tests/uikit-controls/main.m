@@ -161,6 +161,13 @@ static void color_spaces(void) {
 - (void)_isim_renderFrame;
 @end
 
+static const unsigned char *window_pixels(UIWindow *window, CGContextRef c) {
+    UIGraphicsPushContext(c);
+    [window _isim_renderFrame];
+    UIGraphicsPopContext();
+    return CGBitmapContextGetData(c);
+}
+
 /* A flat system ink beside a material. Change only the opaque input to
    the blur. A dirty region that excludes the blur must give the same
    exposed colour. App exports and explicit RGB keep their source bytes. */
@@ -206,10 +213,7 @@ static void material_backing(void) {
         size_t row = 32 * CGBitmapContextGetBytesPerRow(c);
         if (i == wide) CHECK(((unsigned char *)CGBitmapContextGetData(c))[row + 120] == 0, "material export preserves RGB");
         if (i == dirty) CGContextClipToRect(c, CGRectMake(0, 0, 60, 32));
-        UIGraphicsPushContext(c);
-        [window _isim_renderFrame];
-        UIGraphicsPopContext();
-        const unsigned char *p = (const unsigned char *)CGBitmapContextGetData(c) + row;
+        const unsigned char *p = window_pixels(window, c) + row;
         CHECK(p[120] == red[i] && p[360] == 0, "exposed backing %d, red %d and authored red %d", i, p[120], p[360]);
         if (i == wide) {
             /* Insignificant foreground changes and translations leave the
@@ -217,10 +221,7 @@ static void material_backing(void) {
                to catch a backing decision based on animation history. */
             int expected = red[wide];
             void (^redraw)(const char *) = ^(const char *step) {
-                UIGraphicsPushContext(c);
-                [window _isim_renderFrame];
-                UIGraphicsPopContext();
-                const unsigned char *q = (const unsigned char *)CGBitmapContextGetData(c) + row;
+                const unsigned char *q = window_pixels(window, c) + row;
                 CHECK(q[120] == expected && q[360] == 0, "stable backing %s, red %d and literal %d",
                       step, q[120], q[360]);
             };
@@ -269,10 +270,7 @@ static void window_colors(void) {
         chip[1].backgroundColor = [UIColor colorWithRed:0 green:g / 255. blue:b / 255. alpha:1];
         chip[4].backgroundColor = [name colorWithAlphaComponent:1];
         CGContextRef c = bitmap(window, 2);
-        UIGraphicsPushContext(c);
-        [window _isim_renderFrame];
-        UIGraphicsPopContext();
-        const unsigned char *p = CGBitmapContextGetData(c);
+        const unsigned char *p = window_pixels(window, c);
         size_t row = CGBitmapContextGetBytesPerRow(c);
         for (int i = 0; i < 6; ++i) {
             const unsigned char *q = p + 20 * row + 4 * (i * 40 + 20);
@@ -336,10 +334,7 @@ static void progress_ink(void) {
                 exported &= !memcmp(q, q + stride, 4) && q[0] == 0;
             }
             CHECK(exported, "progress exports match literal paint (dark %d, scale %d)", dark, scale);
-            UIGraphicsPushContext(c);
-            [window _isim_renderFrame];
-            UIGraphicsPopContext();
-            p = CGBitmapContextGetData(c);
+            p = window_pixels(window, c);
             BOOL guarded = YES, same = YES, steady = YES;
             int lifted = 0;
             for (int y = 0; y < 4 * scale; ++y) {

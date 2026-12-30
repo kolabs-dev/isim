@@ -9,11 +9,36 @@ static cairo_surface_t *begin_glass_image(int width, int height) {
     screen_cr = cairo_create(s);
     return s;
 }
+static cairo_surface_t *begin_glass_data(uint32_t *px, int width, int height) {
+    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, width, height, width * 4);
+    screen_cr = cairo_create(s);
+    return s;
+}
+static void fill_pixels(uint32_t *px, int count, uint32_t argb) {
+    for (int i = 0; i < count; i++) px[i] = argb;
+}
+static cairo_surface_t *begin_glass_solid(int width, int height, uint32_t argb) {
+    cairo_surface_t *s = begin_glass_image(width, height);
+    fill_pixels((uint32_t *)cairo_image_surface_get_data(s), width * height, argb);
+    cairo_surface_mark_dirty(s);
+    return s;
+}
+static void clip_rect(double x, double y, double w, double h) {
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_clip(cr);
+}
 static uint32_t *glass_pixels(cairo_surface_t *s) {
     cairo_surface_flush(s);
     return (uint32_t *)cairo_image_surface_get_data(s);
 }
+static int channel_diff(uint32_t a, uint32_t b, int bits) {
+    int most = 0;
+    for (int c = 0; c < bits; c += 8)
+        most = MAX(most, abs((int)(a >> c & 255) - (int)(b >> c & 255)));
+    return most;
+}
 static void finish_glass_surface(cairo_surface_t *s) {
+    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     cairo_destroy(cr);
     cairo_surface_destroy(s);
     screen_cr = NULL;
@@ -78,14 +103,10 @@ static void spacing_bounds(void) {
     double shapes[] = {8, 9, 30, 28, 8, 47, 9, 30, 28, 8};
     double spacings[] = {0, -1, INFINITY, -INFINITY, NAN, w / 2., DBL_MAX};
     for (int i = 0; i < 7; i++) {
-        for (size_t k = 0; k < w * h; k++)
-            result[k] = 0xff334455;
-        cairo_surface_t *s =
-            cairo_image_surface_create_for_data((unsigned char *)result, CAIRO_FORMAT_ARGB32, w, h, w * 4);
-        screen_cr = cairo_create(s);
+        fill_pixels(result, w * h, 0xff334455);
+        cairo_surface_t *s = begin_glass_data(result, w, h);
         isim_gfx_glass_shapes(2, shapes, NULL, NULL, spacings[i], 0);
         cairo_surface_flush(s);
-        assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
         finish_glass_surface(s);
         if (i == 0 || i == 5) {
             assert(result[20 * w + 20] != 0xff334455);
@@ -94,7 +115,6 @@ static void spacing_bounds(void) {
             assert(!memcmp(reference, result, sizeof result));
         }
     }
-    screen_cr = NULL;
 }
 
 /* Draw one 150 x 160 pt pane over a flat backdrop, optionally redrawing only part of it. A backdrop of 0 is colourful. */
@@ -108,17 +128,11 @@ static uint32_t *pane(uint32_t color, const double *tint, int flags, const doubl
     assert(px);
     for (int i = 0; i < PANE_W * PANE_H; i++)
         px[i] = ground(color, i);
-    cairo_surface_t *s =
-        cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, PANE_W, PANE_H, PANE_W * 4);
-    screen_cr = cairo_create(s);
-    if (clip) {
-        cairo_rectangle(cr, clip[0], clip[1], clip[2], clip[3]);
-        cairo_clip(cr);
-    }
+    cairo_surface_t *s = begin_glass_data(px, PANE_W, PANE_H);
+    if (clip) clip_rect(clip[0], clip[1], clip[2], clip[3]);
     cairo_scale(cr, 3, 3);
     isim_gfx_glass(5, 20, 150, 160, 22, tint, flags);
     cairo_surface_flush(s);
-    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     finish_glass_surface(s);
     return px;
 }
@@ -169,8 +183,7 @@ static void edge_light(void) {
 static int peak(const uint32_t *a, const uint32_t *b) {
     int most = 0;
     for (int i = 0; i < PANE_W * PANE_H; i++)
-        for (int shift = 0; shift < 32; shift += 8)
-            most = MAX(most, abs((int)(a[i] >> shift & 255) - (int)(b[i] >> shift & 255)));
+        most = MAX(most, channel_diff(a[i], b[i], 32));
     return most;
 }
 
@@ -226,12 +239,8 @@ static uint32_t *above_strip(uint32_t strip, int flags, int clipped) {
     assert(px);
     for (int i = 0; i < W * H; i++)
         px[i] = i / W >= 200 ? strip : 0xff5a6478;
-    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, W, H, W * 4);
-    screen_cr = cairo_create(s);
-    if (clipped) {      /* the strip is outside what is redrawn */
-        cairo_rectangle(cr, 0, 0, W, 200);
-        cairo_clip(cr);
-    }
+    cairo_surface_t *s = begin_glass_data(px, W, H);
+    if (clipped) clip_rect(0, 0, W, 200);      /* the strip is outside what is redrawn */
     cairo_scale(cr, 3, 3);
     isim_gfx_glass(20, 10, 60, 50, 25, NULL, flags);
     finish_glass_surface(s);
@@ -272,8 +281,7 @@ static uint32_t *beside_colour(uint32_t around, double side, int at_left, int fl
         double x = (i % SIZE + .5) / 3 - at, y = (i / SIZE + .5) / 3 - .5 * (300 - side);
         px[i] = x > -3 && y > -3 && x < side + 3 && y < side + 3 ? 0xff808080 : around;
     }
-    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, SIZE, SIZE, SIZE * 4);
-    screen_cr = cairo_create(s);
+    cairo_surface_t *s = begin_glass_data(px, SIZE, SIZE);
     cairo_scale(cr, 3, 3);
     isim_gfx_glass(at, .5 * (300 - side), side, side, 20, NULL, flags);
     finish_glass_surface(s);
@@ -313,15 +321,15 @@ static void outer_lens_alpha(void) {
             px[y * W + x] = x < L - PAD || x >= W - L + PAD || y < L - PAD || y >= W - L + PAD
                               ? surrounds[i] : alpha << 24;
         cairo_surface_mark_dirty(s);
-        cairo_rectangle(cr, L, W / 2, N, 1); cairo_clip(cr);
+        clip_rect(L, W / 2, N, 1);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(50, 50, 140, 140, 20, NULL, 1);
         const uint32_t *row = glass_pixels(s) + W / 2 * W + L;
         if (!alpha) {
             assert((row[12] >> 16 & 255) > (row[N - 1] >> 16 & 255) + 5);
             memcpy(reference, row, sizeof reference);
-        } else for (int x = 0; x < N; x++) for (int c = 0; c < 32; c += 8)
-            assert(abs((int)(row[x] >> c & 255) - (int)(reference[x] >> c & 255)) <= 1);
+        } else for (int x = 0; x < N; x++)
+            assert(channel_diff(row[x], reference[x], 32) <= 1);
         finish_glass_surface(s);
     }
 }
@@ -372,23 +380,20 @@ static void through_wide(void) {
     enum { AT = 60 * 330 + 60, OUT = 60 * 330 + 270 };
     uint32_t seen[4];
     for (int how = 0; how < 4; how++) {      /* a fill, a group, a group at half alpha, a clipped fill */
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 330, 330);
-        cairo_t *screen = screen_cr = cairo_create(s);
+        cairo_surface_t *s = begin_glass_image(330, 330);
         isim_frame_begin();
         cairo_identity_matrix(cr);
         cairo_scale(cr, 3, 3);
         wide_fill(wide, 1, 110, 110);
         double full[] = {ink[0], ink[1], ink[2], 1};
         if (how == 1 || how == 2) isim_gfx_push_group();
-        if (how == 3) { cairo_rectangle(cr, 0, 0, 40, 110); cairo_clip(cr); }
+        if (how == 3) clip_rect(0, 0, 40, 110);
         cairo_rectangle(cr, 10, 10, 60, 60);
         fill_exact(how == 2 ? full : ink, 0);
         if (how == 1 || how == 2) isim_gfx_pop_group(how == 2 ? .5 : 1);
-        cairo_surface_flush(s);
-        const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(s);
+        const uint32_t *px = glass_pixels(s);
         seen[how] = px[AT];
         assert(px[OUT] == 0xff00b3ff);
-        assert(cairo_status(screen) == CAIRO_STATUS_SUCCESS);
         finish_glass_surface(s);
         for (int c = 0; c < 3; c++) {
             double is = .5 * ink[c] + .5 * wide[c];
@@ -423,7 +428,6 @@ static void clipped_solid(void) {
         px = glass_pixels(s);
         assert(px[LEFT] == 0xff80ccff && px[GAP] == 0xff66ccff);
         assert(px[RIGHT] == px[split == 1 ? LEFT : GAP] && px[CORNER] == px[split == 1 ? LEFT : GAP]);
-        assert(!cairo_status(cr));
         finish_glass_surface(s);
     }
 }
@@ -456,12 +460,12 @@ static uint32_t group_gradient(int crop, int parent, int turn, int wide) {
     cairo_surface_t *s = begin_glass_image(384, 320);
     isim_frame_begin();
     if (parent) wide_fill((double[]){1.09, -.15, .12}, 1, 384, 320);
-    if (crop) { cairo_rectangle(cr, 16, 16, 352, 288); cairo_clip(cr); }
+    if (crop) clip_rect(16, 16, 352, 288);
     isim_gfx_push_group();
     cairo_surface_t *g = cairo_get_group_target(cr);
     if (!parent) wide_fill((double[]){1.09, -.15, .12}, 1, 384, 320);
     if (!wide) isim_host_forget_gradients(parent ? s : g);
-    cairo_rectangle(cr, 148, 128, 88, 64); cairo_clip(cr);
+    clip_rect(148, 128, 88, 64);
     cairo_translate(cr, 192, 160);
     if (turn) cairo_rotate(cr, M_PI / 2);
     isim_gfx_glass(-60, -48, 120, 96, 20, NULL, 0);
@@ -484,9 +488,8 @@ static uint32_t wide_pixel(enum wide_case kind, int flags) {
     enum { SIZE = 330, AT = 165 * SIZE + 165 };
     const double wide[] = {-.2, .7, .9}, plain[] = {0, .7, .9}, tone[] = {.3, .6, .1, 0, 0};
     const double geom[] = {0, 0, 110, 0}, locs[] = {0, 1}, stops[] = {-.2, .7, .9, 1, -.2, .7, .9, 1};
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, SIZE, SIZE);
-    cairo_t *screen = cairo_create(s);
-    screen_cr = screen;
+    cairo_surface_t *s = begin_glass_image(SIZE, SIZE);
+    cairo_t *screen = cr;
     isim_frame_begin();
     cairo_identity_matrix(cr);
     cairo_scale(cr, 3, 3);
@@ -580,9 +583,7 @@ static uint32_t wide_pixel(enum wide_case kind, int flags) {
         cairo_pop_group_to_source(cr);
         cairo_paint(cr);
     }
-    cairo_surface_flush(s);
-    uint32_t px = ((uint32_t *)cairo_image_surface_get_data(s))[AT];
-    assert(!cairo_status(cr));
+    uint32_t px = glass_pixels(s)[AT];
     finish_glass_surface(s);
     return px;
 }
@@ -598,9 +599,7 @@ static void wide_backdrop(void) {
                 continue;
             /* A material holds wide colours with less precision, by up to a level. */
             uint32_t px = wide_pixel(kind, flags), want = kind <= IN_GROUP ? wide : plain;
-            int most = 0;
-            for (int shift = 0; shift < 32; shift += 8)
-                most = MAX(most, abs((int)(px >> shift & 255) - (int)(want >> shift & 255)));
+            int most = channel_diff(px, want, 32);
             if (most > (flags < 0))
                 fprintf(stderr, "wide case %d, flags %d: %08x instead of %08x\n", kind, flags, px, want);
             assert(most <= (flags < 0));
@@ -655,8 +654,7 @@ static void material_partial_blocks(void) {
     const double same[] = { 0, 1, 0, 0, 0 };
     const int sizes[][2] = { { 1, 1 }, { 9, 7 }, { 13, 11 }, { 15, 17 } };
     uint32_t pixels[N][N];
-    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)pixels, CAIRO_FORMAT_ARGB32, N, N, N * 4);
-    screen_cr = cairo_create(s);
+    cairo_surface_t *s = begin_glass_data(&pixels[0][0], N, N);
     for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++) {
         int w = sizes[k][0], h = sizes[k][1];
         cairo_surface_flush(s);
@@ -684,8 +682,7 @@ static void material_tone_order(void) {
     enum { N = 64 };
     const double square[] = { 0, 0, 0, 1, 0 };
     uint32_t pixels[N][N];
-    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)pixels, CAIRO_FORMAT_ARGB32, N, N, N * 4);
-    screen_cr = cairo_create(s);
+    cairo_surface_t *s = begin_glass_data(&pixels[0][0], N, N);
     for (int stripe = 1; stripe <= 4; stripe *= 4) {
         cairo_surface_flush(s);
         for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) pixels[y][x] = x / stripe % 2 ? 0xffffffff : 0xff000000;
@@ -706,8 +703,7 @@ static void narrow_material(void) {
         cairo_set_source_rgb(cr, 1, 1, 1); cairo_paint(cr);
         cairo_set_source_rgb(cr, .2, .4, .6); cairo_rectangle(cr, 27, 5, 6, 30); cairo_fill(cr);
         isim_gfx_backdrop_tone(27, 5, 6, 30, 0, sigma, tone);
-        cairo_surface_flush(s);
-        const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(s);
+        const uint32_t *px = glass_pixels(s);
         for (int y = 0; y < 40; y++)
             for (int x = 0; x < 60; x++)
                 assert(px[y * 60 + x] == (x >= 27 && x < 33 && y >= 5 && y < 35 ? 0xff336699 : 0xffffffff));
@@ -836,13 +832,12 @@ static void glass_light_grid(void) {
 static void glass_reflected_light(void) {
     enum { W = 960, H = 720, T = 180, CX = W / 2 };
     for (int width = 201; width <= 204; width += 3) for (int dark = 0; dark < 2; dark++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+        cairo_surface_t *s = begin_glass_image(W, H);
         uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
         for (int y = 0; y < H; y++)
             for (int x = 0; x < W; x++)
                 px[y * W + x] = y < T - 30 ? (fabs(x + .5 - CX) < width ? 0xff0000ff : 0xffff0000) : 0xff101010;
         cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(50, T / 3., 220, 120, 16, NULL, dark);
         cairo_surface_flush(s);
@@ -879,8 +874,7 @@ static uint32_t body_over_grey(const double *tint, double grey, int dark) {
     cairo_surface_t *s = begin_glass_image(W, W);
     cairo_set_source_rgb(cr, grey, grey, grey); cairo_paint(cr);
     isim_gfx_glass(6, 6, W - 12, W - 12, 8, tint, 4 | dark);
-    cairo_surface_flush(s);
-    uint32_t p = ((const uint32_t *)cairo_image_surface_get_data(s))[MID];
+    uint32_t p = glass_pixels(s)[MID];
     glass_ground_clear();
     finish_glass_surface(s);
     return p;
@@ -894,11 +888,14 @@ static void regular_tint_colour(void) {
         { { .30, .94, .34, 1 }, { 0, .74793, .04307 }, { .4276, .9364, .4594 } },
         { { .5, .5, .5, 1 }, { .3, .3, .3 }, { .55, .55, .55 } },
     };
+    uint32_t plain[2][10];
+    for (int dark = 0; dark <= 1; dark++) for (int step = 0; step < 10; step++)
+        plain[dark][step] = body_over_grey(NULL, step ? .1 * step : .45, dark);
     for (int i = 0; i < 3; i++) for (int dark = 0; dark <= 1; dark++) for (int step = 0; step < 10; step++) {
         double grey = step ? .1 * step : .45, rest = dark ? .15 : 1, other = dark ? .75 : .15, rgb[3], want[3], is[3], codes[3];
         const double *t = known[i].tint, *far = dark ? known[i].dark : known[i].light;
-        uint32_t plain = body_over_grey(NULL, grey, dark), p = body_over_grey(t, grey, dark);
-        double seen = (plain >> 8 & 255) / 255.;
+        uint32_t p = body_over_grey(t, grey, dark);
+        double seen = (plain[dark][step] >> 8 & 255) / 255.;
         for (int c = 0; c < 3; c++) {
             rgb[c] = (p >> (16 - 8 * c) & 255) / 255.;
             want[c] = t[c] + (far[c] - t[c]) * (seen - rest) / (other - rest);
@@ -1025,8 +1022,7 @@ static void regular_tint_alpha(void) {
         cairo_set_source_rgba(cr, .65, .65, .65, .5);
         cairo_paint(cr);
         isim_gfx_glass(4, 4, W - 8, W - 8, 8, (double[]){ .5, .5, 1.033, .95 }, 4 | dark);
-        cairo_surface_flush(s);
-        const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(s);
+        const uint32_t *px = glass_pixels(s);
         uint32_t mid = px[(W + 1) * (W / 2)];
         assert((mid >> 24) < 255 && (mid & 255) == (mid >> 24));
         for (int i = 0; i < W * W; i++) for (int c = 0; c < 24; c += 8)
@@ -1050,8 +1046,7 @@ static void regular_tint_rim(void) {
             uint32_t *px = glass_pixels(s);
             for (int j = 0; j < W * H; j++) px[j] = j < 72 * W ? 0xffcccccc : alpha[i] << 24;
             cairo_surface_mark_dirty(s);
-            cairo_rectangle(cr, W / 2, Y, 1, 1);
-            cairo_clip(cr);
+            clip_rect(W / 2, Y, 1, 1);
             cairo_scale(cr, 3, 3);
             isim_gfx_glass(10, (Y + .5 * half) / 3, 150, 150, 25, tint, 4 | dark);
             uint32_t p = glass_pixels(s)[Y * W + W / 2];
@@ -1248,14 +1243,10 @@ static void glass_edge_response(void) {
         cairo_surface_t *s = begin_glass_image(W, H);
         cairo_set_source_rgb(cr, .1, .64, .73);
         cairo_paint(cr);
-        if (partial) {
-            cairo_rectangle(cr, 7, 79, W - 14, H - 158);
-            cairo_clip(cr);
-        }
+        if (partial) clip_rect(7, 79, W - 14, H - 158);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(6.25, 5.25, 175, 135, 67.5, NULL, 2);
-        cairo_surface_flush(s);
-        const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(s);
+        const uint32_t *px = glass_pixels(s);
         if (!partial) {
             image = malloc(W * H * sizeof *image);
             assert(image);
@@ -1294,8 +1285,7 @@ static void glass_clear_light(void) {
     cairo_rectangle(cr, 32, 32, 16, 16);
     cairo_fill(cr);
     isim_host_pop_ink(on);
-    cairo_surface_flush(s);
-    uint32_t p = ((uint32_t *)cairo_image_surface_get_data(s))[AT];
+    uint32_t p = glass_pixels(s)[AT];
     assert((p & 0xff00ffffu) == 0xff000000u);
     assert(abs((int)(p >> 16 & 255) - 95) <= 3);
     finish_glass_surface(s);
@@ -1335,14 +1325,10 @@ static void glass_spread_order(void) {
                 cairo_set_source_rgb(cr, 1, 1, 1);
                 cairo_rectangle(cr, W / 2, 0, W / 2, H);
                 cairo_fill(cr);
-                if (clipped) {
-                    cairo_rectangle(cr, W / 2 - 24, H / 2 - 1, 48, 2);
-                    cairo_clip(cr);
-                }
+                if (clipped) clip_rect(W / 2 - 24, H / 2 - 1, 48, 2);
                 cairo_scale(cr, 3, 3);
                 isim_gfx_glass(10, (180 - heights[k]) / 2., 220, heights[k], 16, NULL, dark | 4);
-                cairo_surface_flush(s);
-                const uint32_t *row = (const uint32_t *)cairo_image_surface_get_data(s) + (H / 2) * W + W / 2 - 24;
+                const uint32_t *row = glass_pixels(s) + (H / 2) * W + W / 2 - 24;
                 if (!clipped) memcpy(line, row, sizeof line);
                 else assert(!memcmp(line, row, sizeof line));
                 finish_glass_surface(s);
@@ -1354,7 +1340,6 @@ static void glass_spread_order(void) {
             old = spread;
         }
     }
-    screen_cr = NULL;
 }
 
 /* Resolve a sampled texture below a translucent pane. Use a reverse
@@ -1380,7 +1365,7 @@ static void glass_sampled_backdrop(void) {
             cairo_set_source_rgb(cr, 0, (match >> 8 & 255) / 255., (match & 255) / 255.);
             cairo_paint(cr);
         }
-        if (damage) { cairo_rectangle(cr, 128, 0, 128, 128); cairo_clip(cr); }
+        if (damage) clip_rect(128, 0, 128, 128);
         wide_fill((double[]){ -.2, .7, 1.2 }, 1, 110, 128);
         cairo_arc(cr, 192, 64, 58, 0, 2 * M_PI);
         if (hole) {
@@ -1423,7 +1408,6 @@ static void glass_sampled_backdrop(void) {
         assert(list && gradient_wide_visible(list, 88, 64) == !parent);
         assert(gradient_wide_visible(list, 128, 64) == parent);
         assert(gradient_wide_visible(list, 168, 64) == !parent);
-        assert(!cairo_status(cr));
         glass_ground_clear();
         finish_glass_surface(s);
     }
@@ -1463,7 +1447,6 @@ static void glass_sampled_backdrop(void) {
             }
         assert(opaque && clear && partial);
         cairo_pattern_destroy(cairo_pop_group(cr));
-        assert(!cairo_status(cr));
         glass_ground_clear();
         finish_glass_surface(s);
     }
@@ -1474,21 +1457,17 @@ static void glass_sampled_backdrop(void) {
             glass_ground_clear();
             cairo_scale(cr, 3, 3);
             isim_path_gradient(2, 0, geom, 5, location, color, 5 | (2 << 3), 0, NULL);
-            cairo_surface_flush(s);
+            const uint32_t *row = glass_pixels(s) + (H / 2) * W;
             const struct wide_list *gradients = cairo_surface_get_user_data(s, &wide_key);
             assert(gradients && gradients->n == 1);
             const struct wide_gradient *w = &gradients->at[0];
-            const uint32_t *row = (const uint32_t *)cairo_image_surface_get_data(s) + (H / 2) * W;
             double rgb[3];
             assert(isim_host_gradient_sample(w->shown, 146, 82, rgb, 1));
             assert(rgb[0] < -.01 && rgb[1] > .5 && rgb[2] > .6);
             uint32_t page = row[W / 2];
             int under = row[W / 2 - 9] >> 8 & 255, replacement = row[W / 2 + 9] >> 8 & 255;
             cairo_save(cr);
-            if (clipped) {
-                cairo_rectangle(cr, 117, 61, 58, 42);
-                cairo_clip(cr);
-            }
+            if (clipped) clip_rect(117, 61, 58, 42);
             isim_gfx_push_group();
             isim_gfx_glass(24, 15, 244, 134, 19, NULL, 4 | (clear ? 2 : 0));
             if (!clear) {
@@ -1513,12 +1492,10 @@ static void glass_sampled_backdrop(void) {
                 assert(!memcmp(line, row + W / 2 - 48, sizeof line));
                 assert(page != line[48]);
             }
-            assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
             glass_ground_clear();
             finish_glass_surface(s);
         }
     }
-    screen_cr = NULL;
 }
 
 /* A wide backdrop receives the unclipped glass. On a plain sRGB
@@ -1531,8 +1508,7 @@ static void glass_source_colour(void) {
     for (int wide = 0; wide <= 1; wide++) for (int sign = -1; sign <= 1; sign += 2) {
         cairo_surface_t *s = begin_glass_image(W, W);
         cairo_scale(cr, 2, 2);
-        cairo_rectangle(cr, 3, 5, 80, 76);
-        cairo_clip(cr);
+        clip_rect(3, 5, 80, 76);
         const double paint[] = { .4, .5, sign < 0 ? 0 : 1, 1 };
         float off[3 * 4 * 4] = { 0 };
         for (int i = 0; i < 16; i++) off[3 * i] = (float)(sign * .12);
@@ -1550,8 +1526,7 @@ static void glass_source_colour(void) {
             }
             if (layers == 2) isim_gfx_pop_group(1);
             isim_gfx_pop_group(.5);
-            cairo_surface_flush(s);
-            const uint32_t *p = (const uint32_t *)cairo_image_surface_get_data(s);
+            const uint32_t *p = glass_pixels(s);
             for (int x = 48; x <= 124; x += 76) for (int covered = 0; covered <= 1; covered++) {
                 uint32_t v = p[(covered ? 58 : 38) * W + x];
                 double blue = paint[2] + (!wide || covered || repeat ? 0 : sign * .12);
@@ -1576,8 +1551,7 @@ static void glass_group_colour(void) {
         cairo_scale(cr, 3, 3);
         wide_fill((double[]){ i == 0 ? 0 : -.16, .7, .9 }, 1, 116, 116);
         if (i >= 2) {
-            cairo_rectangle(cr, 4, 6, 109, 102);
-            cairo_clip(cr);
+            clip_rect(4, 6, 109, 102);
             isim_gfx_push_group();
         }
         if (i == 3) {
@@ -1586,15 +1560,12 @@ static void glass_group_colour(void) {
         }
         isim_gfx_glass(15, 18, 86, 76, 19, NULL, 4);
         if (i >= 2) isim_gfx_pop_group(1);
-        cairo_surface_flush(s);
-        samples[i] = ((uint32_t *)cairo_image_surface_get_data(s))[AT];
+        samples[i] = glass_pixels(s)[AT];
         finish_glass_surface(s);
     }
     assert(samples[1] == samples[2]);
     assert((int)(samples[0] >> 16 & 255) - (int)(samples[1] >> 16 & 255) > 20);
-    for (int c = 0; c < 24; c += 8)
-        assert(abs((int)(samples[3] >> c & 255) - (int)(samples[0] >> c & 255)) <= 2);
-    screen_cr = NULL;
+    assert(channel_diff(samples[3], samples[0], 24) <= 2);
 }
 
 /* A coloured highlight beyond white survives black ink on clear glass.
@@ -1615,8 +1586,7 @@ static void glass_colour_ink(void) {
         cairo_rectangle(cr, 32, 32, 16, 16);
         cairo_fill(cr);
         if (on) isim_host_pop_ink(on);
-        cairo_surface_flush(s);
-        uint32_t p = ((uint32_t *)cairo_image_surface_get_data(s))[AT];
+        uint32_t p = glass_pixels(s)[AT];
         assert((p & 0xff00ffffu) == 0xff000000u);
         int red = p >> 16 & 255;
         if (cover) assert(!red);
@@ -1672,11 +1642,10 @@ static void nested_glass(void) {
             if (pass == PLAIN) glass_ground_clear();
             if (pass == COVERED) glass_ground_hide_pixels(cairo_region_create_rectangle(
                     &(cairo_rectangle_int_t){ 38 * sc, 32 * sc, 100 * sc, 68 * sc }));
-            if (pass == PARTIAL) { cairo_rectangle(cr, 74, 63, 28, 6); cairo_clip(cr); }
+            if (pass == PARTIAL) clip_rect(74, 63, 28, 6);
             const double panes[] = { 40, 34, 96, 64, 13, 16, 54, 18, 18, 9 };
             isim_gfx_glass_shapes(layers, panes, NULL, NULL, 10, clear | 4);
-            cairo_surface_flush(s);
-            const uint32_t *row = px + 66 * sc * w + 74 * sc;
+            const uint32_t *row = glass_pixels(s) + 66 * sc * w + 74 * sc;
             size_t bytes = (size_t)28 * sc * sizeof *row;
             if (pass <= NESTED) memcpy(saved[pass], row, bytes);
             else assert(!memcmp(saved[pass == PARTIAL], row, bytes));
@@ -1693,7 +1662,6 @@ static void nested_glass(void) {
         }
         assert(span[0] >= 16 && span[1] < span[0] / 2);
     }
-    screen_cr = NULL;
 }
 
 /* The amount of a nested look: in proportion to a pane's opacity and to how far a control has moved off it, and none
@@ -1921,7 +1889,6 @@ static void glass_effect_groups(void) {
             if (i & 1) isim_gfx_pop_group_filtered(NULL, 1, 0, 0, W, W); else isim_gfx_pop_group(1);
             assert(glass_ground.n == 2 && isim_host_on_glass(12, 46, 4, 4));
         }
-        assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
         finish_glass_surface(s);
     }
 }
@@ -1946,13 +1913,11 @@ static void glass_stacked_backdrop(void) {
         isim_gfx_glass(15, 16, 90, 86, 17, NULL, 4);
         int half = faded == 1 ? 0 : faded == 2 ? depth - 1 : -1;
         for (int j = depth - 1; j >= 0; j--) isim_gfx_pop_group(j == half ? .5 : 1);
-        cairo_surface_flush(s);
-        uint32_t v = ((uint32_t *)cairo_image_surface_get_data(s))[120 * W + 120];
+        uint32_t v = glass_pixels(s)[120 * W + 120];
         if (faded == 2) {
             /* Applying half opacity before empty parents only changes
                rounding, even for the highlights that go beyond white. */
-            for (int c = 0; c < 24; c += 8)
-                assert(abs((int)(v >> c & 255) - (int)(direct[1][0] >> c & 255)) <= 1);
+            assert(channel_diff(v, direct[1][0], 24) <= 1);
         } else {
             if (depth == 1) direct[faded][cover] = v;
             else assert(direct[faded][cover] == v);
@@ -1982,7 +1947,7 @@ static void glass_shadow_fallback(void) {
         assert(glass_ground.n == 1 && !glass_ground.covers);
     }
     for (int j = 0; j < 16; j++) isim_gfx_pop_shadow_group(invisible, 0, 0, 0);
-    assert(cr == screen_cr && !cairo_status(cr));
+    assert(cr == screen_cr);
     finish_glass_surface(s);
 }
 
@@ -2074,11 +2039,10 @@ static void measured_edge(void) {
         { 0, 0xfff2f2f7, 136, 119, 4 }, { 1, 0xff000000, 32, 53, 4 },
     };
     for (size_t i = 0; i < sizeof phone / sizeof *phone; i++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+        cairo_surface_t *s = begin_glass_image(W, H);
         uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
         for (int k = 0; k < W * H; k++) px[k] = k / W < top - 42 || k / W >= top + high + 42 ? phone[i].page : 0xff000000;
         cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(left / 3., top / 3., wide / 3., high / 3., 28, NULL, phone[i].dark);
         cairo_surface_flush(s);
@@ -2108,16 +2072,14 @@ static void edge_reach(void) {
     enum { W = 480, H = 720, card = 120 };
     static const struct { double height, gap; int coloured; } glass[] = { { 34, 22, 0 }, { 42, 22, 0 }, { 34, 4, 1 }, { 152, 26, 1 }, { 152, 60, 0 } };
     for (size_t i = 0; i < sizeof glass / sizeof *glass; i++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+        cairo_surface_t *s = begin_glass_image(W, H);
         uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
         for (int k = 0; k < W * H; k++) px[k] = k / W < card ? 0xff5e82ff : 0xff000000;
         cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
-        cairo_scale(cr, 3, 3);
         double top = card / 3 + glass[i].gap;
+        cairo_scale(cr, 3, 3);
         isim_gfx_glass(10, top, 140, glass[i].height, dmin(28, glass[i].height / 2), NULL, 1);
-        cairo_surface_flush(s);
-        uint32_t p = px[(int)(top * 3) * W + W / 2];
+        uint32_t p = glass_pixels(s)[(int)(top * 3) * W + W / 2];
         int more = (int)(p & 255) - (int)(p >> 16 & 255);
         printf("%.0f pt glass %.0f pt below a blue card: its edge is %d bluer\n", glass[i].height, glass[i].gap, more);
         fflush(stdout);
@@ -2138,15 +2100,11 @@ static void edge_line(void) {
         { 1, 44, 0xffec9080, { .65, .43, .39 }, 1 }, { 1, 150, 0xffec9080, { .39, .25, .22 }, 1 },
     };
     for (size_t i = 0; i < sizeof line / sizeof *line; i++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-        uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
-        for (int k = 0; k < W * H; k++) px[k] = line[i].page;
-        cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
+        cairo_surface_t *s = begin_glass_solid(W, H, line[i].page);
         cairo_scale(cr, 3, 3);
         int size = line[i].size, y = 120 - size / 2;
         isim_gfx_glass(50, y, 300, size, dmin(28, size / 2), NULL, line[i].dark);
-        cairo_surface_flush(s);
+        const uint32_t *px = glass_pixels(s);
         uint32_t side = px[360 * W + 149], beside = px[360 * W + 146], top = px[(y * 3 - 1) * W + 600], above = px[(y * 3 - 4) * W + 600];
         if (line[i].page == 0xffffffff) {
             /* 70% of the half-width, on both sides. Compare against the shadow just outside the line. */
@@ -2168,15 +2126,11 @@ static void edge_line(void) {
    and the pixels the edge runs through are mixed before the light is cut off at white. */
 static void clear_rim(void) {
     enum { W = 1200, H = 480 };
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-    uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
-    for (int k = 0; k < W * H; k++) px[k] = 0xff3060c0;
-    cairo_surface_mark_dirty(s);
-    screen_cr = cairo_create(s);
+    cairo_surface_t *s = begin_glass_solid(W, H, 0xff3060c0);
     cairo_scale(cr, 3, 3);
     double shape[] = { 50, 40 + 1 / 6., 300, 80, 28 };
     isim_gfx_glass_shapes(1, shape, NULL, NULL, 0, 2);
-    cairo_surface_flush(s);
+    const uint32_t *px = glass_pixels(s);
     uint32_t half = px[120 * W + 600], first = px[121 * W + 600], inner = px[126 * W + 600];
     int red = (int)(first >> 16 & 255) - (int)(inner >> 16 & 255), green = (int)(first >> 8 & 255) - (int)(inner >> 8 & 255);
     printf("clear rim: edge pixel %08x, first %08x, inside %08x\n", half, first, inner); fflush(stdout);
@@ -2222,8 +2176,7 @@ static void clear_tint_mix(void) {
                     int left = i % W < W / 2;
                     px[a][i] = translucent ? (left ? 0x40102004 : 0x20050810) : (left ? 0xff10604c : 0xff60288a);
                 }
-                cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px[a], CAIRO_FORMAT_ARGB32, W, H, W * 4);
-                screen_cr = cairo_create(s);
+                cairo_surface_t *s = begin_glass_data(px[a], W, H);
                 cairo_scale(cr, 3, 3);
                 tints[t][3] = a / 2.;
                 isim_gfx_glass(4, 4, 52, 40, 10, a ? tints[t] : NULL, flags[f]);
@@ -2248,8 +2201,7 @@ static void clear_tint_edge_alpha(void) {
         cairo_translate(cr, 4.125, 4.125);
         cairo_scale(cr, scale, scale);
         isim_gfx_glass(0, 0, 54. / scale, 54. / scale, 15. / scale, (double[]){ 1, 1, 1, .75 }, 6 | dark);
-        cairo_surface_flush(s);
-        const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(s);
+        const uint32_t *px = glass_pixels(s);
         assert(px[4 * W + 27] >> 24 && px[4 * W + 27] >> 24 < 255);
         for (int i = 0; i < W * W; i++) for (int c = 0; c < 24; c += 8)
             assert((px[i] >> c & 255) <= (px[i] >> 24));
@@ -2293,13 +2245,11 @@ static void clear_single_tap(void) {
     const uint32_t stripe = 0xff456789, page[] = { stripe, 0xff000000, 0xffffffff };
     uint32_t expected = 0;
     for (int i = 0; i < 3; i++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, W);
+        cairo_surface_t *s = begin_glass_image(W, W);
         uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
         for (int k = 0; k < W * W; k++) px[k] = k % W >= 72 && k % W < 108 ? stripe : page[i];
         cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
-        cairo_rectangle(cr, X, Y, 1, 1);
-        cairo_clip(cr);
+        clip_rect(X, Y, 1, 1);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(0, 0, W / 3, W / 3, 22, NULL, 2);
         cairo_surface_flush(s);
@@ -2315,14 +2265,13 @@ static void clear_single_tap(void) {
 static void clear_corners(void) {
     enum { W = 360 };
     for (int r = 16; r <= 32; r += 8) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, W);
+        cairo_surface_t *s = begin_glass_image(W, W);
         uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
         for (int i = 0; i < W * W; i++) {
             int x = i % W, inset = x < W / 2 ? x : W - 1 - x;
             px[i] = inset >= 35 * 3 && inset < 38 * 3 ? 0xffffffff : 0xff000000;
         }
         cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(0, 0, W / 3, W / 3, r, NULL, 2);
         cairo_surface_flush(s);
@@ -2342,15 +2291,11 @@ static void edge_shadow(void) {
         { 0, 90, { 31, 20, 10, 3 }, 3 }, { 1, 90, { 44, 29, 17, 5 }, 2 }, { 0, 151, { 70, 55, 44, 28 }, 29 }, { 1, 151, { 104, 84, 68, 45 }, 43 },
     };
     for (size_t i = 0; i < sizeof shadow / sizeof *shadow; i++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-        uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
-        for (int k = 0; k < W * H; k++) px[k] = 0xffc8c8c8;
-        cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
+        cairo_surface_t *s = begin_glass_solid(W, H, 0xffc8c8c8);
         cairo_scale(cr, 3, 3);
         int size = shadow[i].size, y = 130 - size / 2, end = 3 * (y + size);
         isim_gfx_glass(50, y, 300, size, dmin(28, size / 2), NULL, shadow[i].dark);
-        cairo_surface_flush(s);
+        const uint32_t *px = glass_pixels(s);
         printf("%s %d pt, shadow:", shadow[i].dark ? "dark" : "light", size);
 #define SHADE(row) (1000 - 1000 * (int)(px[(row) * W + 600] & 255) / 200)
         for (int k = 0; k < 4; k++) {
@@ -2383,15 +2328,11 @@ static void shadow_highlights(void) {
             if (pass == COVER)
                 isim_gfx_fill_rounded(70, 113, 32, 18, 0, (double[]){ .50, .75, 1, 1 });
             if (pass == LATER) isim_gfx_glass_ground(70, 113, 32, 18, 0, NULL, 0, 0);
-            if (pass == CLIP) {
-                cairo_rectangle(cr, 80, 114, 12, 4);
-                cairo_clip(cr);
-            }
+            if (pass == CLIP) clip_rect(80, 114, 12, 4);
             isim_gfx_glass(37, 36, 98, 76, 16, NULL, 0);
             uint32_t *px = glass_pixels(s);
             result[pass] = px[115 * sc * w + 86 * sc];
             if (pass == CLIP) assert((px[118 * sc * w + 86 * sc] & 255) == 255);
-            assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
             glass_ground_clear();
             finish_glass_surface(s);
         }
@@ -2456,7 +2397,6 @@ static void rim_end(void) {
             /* A saturated tint keeps headroom before the 50% edge mix. */
             if (cases[k].tint) assert((edge[0] & 255) > (191 + 255) / 2 + 12);
         }
-        assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
         glass_ground_clear();
         finish_glass_surface(s);
     }
@@ -2478,12 +2418,9 @@ static void wide_rim_clip(void) {
         cairo_rectangle(cr, 0, 0, 256, 120);
         isim_path_gradient(0, 0, geom, 2, locs, stops, 1, 0, NULL);
         cairo_new_path(cr);
-        cairo_rectangle(cr, .5 * rect[i][0], .5 * rect[i][1], .5 * rect[i][2], .5 * rect[i][3]);
-        cairo_clip(cr);
+        clip_rect(.5 * rect[i][0], .5 * rect[i][1], .5 * rect[i][2], .5 * rect[i][3]);
         isim_gfx_glass(16.25, 24.25, 223.5, 72, 28, NULL, 2);
-        cairo_surface_flush(s);
-        assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
-        uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
+        uint32_t *px = glass_pixels(s);
         if (!i) memcpy(full, px, W * H * sizeof *full);
         else for (int y = rect[i][1]; y < rect[i][1] + rect[i][3]; y++)
             for (int x = rect[i][0]; x < rect[i][0] + rect[i][2]; x++)
@@ -2520,7 +2457,6 @@ static void compact_coverage(void) {
             for (int c = 0; c < 3; c++)
                 assert(abs((int)(p >> (8 * c) & 255) - expected[phase ^ side][i]) <= 3);
         }
-        assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
         glass_ground_clear();
         finish_glass_surface(s);
     }
@@ -2598,12 +2534,11 @@ static uint32_t *faded(int groups, double alpha, int kind, int flags) {
     uint32_t *px = malloc(W * H * sizeof *px);
     assert(px);
     for (int i = 0; i < W * H; i++) px[i] = i % W / 30 % 2 ? 0xff2060f0 : 0xfff0a030;
-    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, W, H, W * 4);
-    screen_cr = cairo_create(s);
+    cairo_surface_t *s = begin_glass_data(px, W, H);
     cairo_scale(cr, 3, 3);
     const double tone[] = { .1, 1, .8, 0, 0 };
     /* a clip gives the groups surfaces of their own size and place */
-    if (groups) { cairo_rectangle(cr, 3, 2, 164, 156); cairo_clip(cr); }
+    if (groups) clip_rect(3, 2, 164, 156);
     for (int i = 0; i < groups; i++) isim_gfx_push_group();
     if (kind == 0) isim_gfx_glass(48, 48, 70, 50, 14, NULL, flags);
     else if (kind == 1) isim_gfx_backdrop_blur(48, 48, 70, 50, 14, 6);
@@ -2654,11 +2589,11 @@ static void cropped_group_backdrop(void) {
             cairo_rectangle(cr, 0, 0, X, H);
             cairo_fill(cr);
             memcpy(page, glass_pixels(s), sizeof page);
-            if (clipped) { cairo_rectangle(cr, X, Y, cw, ch); cairo_clip(cr); }
+            if (clipped) clip_rect(X, Y, cw, ch);
             isim_gfx_push_group();
             if (kind == OBLIQUE) {
                 /* Keep the draw clip the same on both group surfaces. */
-                cairo_rectangle(cr, X, Y, cw, ch); cairo_clip(cr);
+                clip_rect(X, Y, cw, ch);
                 cairo_translate(cr, W / 2, H / 2);
                 cairo_rotate(cr, .19);
                 cairo_translate(cr, -W / 2, -H / 2);
@@ -2689,7 +2624,7 @@ static void quarter_turn_border(void) {
     cairo_surface_t *s = begin_glass_image(720, 720);
     isim_frame_begin();
     cairo_set_source_rgb(cr, 0, .2, .9); cairo_paint(cr);
-    cairo_rectangle(cr, 10, 10, 700, 700); cairo_clip(cr);
+    clip_rect(10, 10, 700, 700);
     isim_gfx_push_group();
     cairo_translate(cr, 360.5, 359.5);
     cairo_rotate(cr, M_PI / 2);
@@ -2747,7 +2682,7 @@ static void backdrop_margin(void) {
     cairo_surface_t *s = begin_glass_image(32, 24);
     isim_frame_begin();
     cairo_set_source_rgba(cr, 0, 0, 1, .5); cairo_paint(cr);
-    cairo_rectangle(cr, 2, 2, 28, 20); cairo_clip(cr);
+    clip_rect(2, 2, 28, 20);
     isim_gfx_push_group();
     cairo_set_source_rgba(cr, 1, 0, 0, .5);
     cairo_rectangle(cr, 12, 2, 18, 20); cairo_fill(cr);
@@ -2769,8 +2704,7 @@ static void cropped_group_ink(int x, double sx, double sy) {
     cairo_surface_t *s = begin_glass_image(400, 400);
     isim_frame_begin();
     cairo_set_source_rgb(cr, .2, .4, .8); cairo_paint(cr);
-    cairo_rectangle(cr, 10, 10, 380, 380);
-    cairo_clip(cr);
+    clip_rect(10, 10, 380, 380);
     isim_gfx_push_group();
     cairo_set_source_rgb(cr, 1, 0, 0);
     cairo_rectangle(cr, x, 200, 1, 1);
@@ -2795,8 +2729,7 @@ static uint32_t *turned(int quarters, double degrees, int flags) {
         for (int q = 0; q < quarters; q++) { int t = u; u = v; v = N - 1 - t; }
         px[y * N + x] = degrees ? 0xff5a6478 : 0xff000000u | (uint32_t)(60 + u / 6) << 16 | (uint32_t)(60 + v / 5) << 8 | 0x78;
     }
-    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, N, N, N * 4);
-    screen_cr = cairo_create(s);
+    cairo_surface_t *s = begin_glass_data(px, N, N);
     cairo_translate(cr, N / 2, N / 2);
     if (degrees) cairo_rotate(cr, degrees * M_PI / 180);
     else if (quarters) { static const double turn[][2] = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } };
@@ -2804,7 +2737,6 @@ static uint32_t *turned(int quarters, double degrees, int flags) {
     cairo_scale(cr, 3, 3);
     isim_gfx_glass(-60, -35, 120, 70, 20, NULL, flags);
     cairo_surface_flush(s);
-    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     finish_glass_surface(s);
     return px;
 }
@@ -2818,7 +2750,7 @@ static void turned_glass(void) {
             for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
                 int u = x, v = y;
                 for (int q = 0; q < quarters; q++) { int t = u; u = v; v = N - 1 - t; }
-                for (int shift = 0; shift < 24; shift += 8) worst = MAX(worst, abs((int)(px[y * N + x] >> shift & 255) - (int)(upright[v * N + u] >> shift & 255)));
+                worst = MAX(worst, channel_diff(px[y * N + x], upright[v * N + u], 24));
             }
             assert(worst <= 2);
             free(px);
@@ -2826,8 +2758,7 @@ static void turned_glass(void) {
         free(upright);
         /* any other angle: the same body, and nothing changes far from the pane */
         uint32_t *flat = turned(0, 1e-9, flags), *px = turned(0, 30, flags);
-        for (int shift = 0; shift < 24; shift += 8)
-            assert(abs((int)(px[N / 2 * N + N / 2] >> shift & 255) - (int)(flat[N / 2 * N + N / 2] >> shift & 255)) <= 2);
+        assert(channel_diff(px[N / 2 * N + N / 2], flat[N / 2 * N + N / 2], 24) <= 2);
         assert(px[5 * N + 5] == 0xff5a6478 && px[(N - 5) * N + 5] == 0xff5a6478);
         free(flat); free(px);
     }
@@ -2841,8 +2772,7 @@ static void turned_ground(void) {
         uint32_t *px = malloc(sizeof *px * N * N);
         assert(px);
         for (int i = 0; i < N * N; i++) px[i] = i % N < N / 2 ? 0xffff2000 : 0xff00d0ff;
-        cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, N, N, N * 4);
-        screen_cr = cairo_create(s);
+        cairo_surface_t *s = begin_glass_data(px, N, N);
         glass_ground_clear();                              /* of an earlier context at the same address */
         cairo_translate(cr, N / 2, N / 2);
         cairo_rotate(cr, degrees * M_PI / 180);
@@ -2867,7 +2797,6 @@ static void turned_ground(void) {
             }
             free(was);
         }
-        assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
         finish_glass_surface(s); free(px);
     }
 }
@@ -2884,9 +2813,7 @@ static uint32_t turned_over(double degrees, int is_wide, int covered) {
     if (covered) isim_gfx_fill_rounded(30, 0, 80, 110, 0, rgb);        /* all but the left, in the colour already on screen */
     cairo_translate(cr, 55, 55); cairo_rotate(cr, degrees * M_PI / 180);
     isim_gfx_glass(-20, -12, 40, 24, 8, NULL, 0);
-    cairo_surface_flush(s);
-    uint32_t px = ((uint32_t *)cairo_image_surface_get_data(s))[165 * SIZE + 195];
-    assert(!cairo_status(cr));
+    uint32_t px = glass_pixels(s)[165 * SIZE + 195];
     finish_glass_surface(s);
     return px;
 }
@@ -2921,7 +2848,6 @@ static void kept_ground(void) {
     isim_gfx_glass_ground(10, 60, 30, 30, 0, NULL, 0, 0);
     isim_gfx_glass_ground(60, 60, 30, 30, 0, beyond, 1, 1);
     assert(glass_ground.n == 3 && !glass_past_of(2) && glass_past_of(3));
-    assert(!cairo_status(cr));
     finish_glass_surface(s);
 }
 
@@ -2949,9 +2875,8 @@ static void cover_fill(int shape) {
 static uint32_t *control(int shape, int how, int glass, int text, double x1, double x2) {
     uint32_t *px = malloc(COVER_W * COVER_H * sizeof *px);
     assert(px);
-    for (int i = 0; i < COVER_W * COVER_H; i++) px[i] = shape == TAKEN ? 0xffff91ff : 0xff000000;
-    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, COVER_W, COVER_H, COVER_W * 4);
-    screen_cr = cairo_create(s);
+    fill_pixels(px, COVER_W * COVER_H, shape == TAKEN ? 0xffff91ff : 0xff000000);
+    cairo_surface_t *s = begin_glass_data(px, COVER_W, COVER_H);
     glass_ground_clear();
     cairo_scale(cr, 3, 3);
     if (how == TURNED) { cairo_translate(cr, 60, 30); cairo_rotate(cr, .1); cairo_translate(cr, -60, -30); }
@@ -2960,11 +2885,11 @@ static uint32_t *control(int shape, int how, int glass, int text, double x1, dou
     int groups = how == GROUPED || how == LABEL_AFTER_GROUP || how == FAINT_GROUP || how == SHADOW_GROUP ? 1 : how == GROUPS ? 3 : 0, after = groups && how >= LABEL_AFTER_GROUP;
     for (int i = 0; i < groups; i++) {
         /* on a surface of its own size and place */
-        if (i == 1) { cairo_new_path(cr); cairo_rectangle(cr, 20, 10, 80, 40); cairo_clip(cr); }
+        if (i == 1) { cairo_new_path(cr); clip_rect(20, 10, 80, 40); }
         isim_gfx_push_group();
     }
     isim_gfx_save();
-    if (how == HALF_CLIPPED) { cairo_rectangle(cr, 0, 0, 60, 60); cairo_clip(cr); }
+    if (how == HALF_CLIPPED) clip_rect(0, 0, 60, 60);
     if (how == ROUND_CLIP) isim_gfx_clip_rounded(20, 10, 40, 40, 20);
     cover_fill(shape);
     isim_gfx_restore();
@@ -2991,7 +2916,6 @@ static uint32_t *control(int shape, int how, int glass, int text, double x1, dou
     for (int i = after ? groups : 0; i < groups; i++) isim_gfx_pop_group(1);
     isim_gfx_restore();
     cairo_surface_flush(s);
-    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     assert(!glass || glass_ground.on == cr);
     finish_glass_surface(s);
     return px;
@@ -3015,7 +2939,7 @@ static void opaque_controls(void) {
                 uint32_t *glass = control(shape, how, 1, text, 40, 80), *plain = control(shape, how, 0, text, 40, 80);
                 /* a turned label is a picture, which a group for its ink rounds once more */
                 for (int i = 0; how == TURNED && text && i < COVER_W * COVER_H; i++)
-                    for (int c = 0; c < 32; c += 8) assert(abs((int)(glass[i] >> c & 255) - (int)(plain[i] >> c & 255)) <= 2);
+                    assert(channel_diff(glass[i], plain[i], 32) <= 2);
                 assert((how == TURNED && text) || !memcmp(glass, plain, sizeof *plain * COVER_W * COVER_H));
                 free(glass); free(plain);
             }
@@ -3113,7 +3037,6 @@ static void covers_kept(void) {
     }
     isim_gfx_fill_rounded(0, 0, 120, 60, 0, cover_blue);
     assert(!glass_ground.n && !glass_ground.covers);
-    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     finish_glass_surface(s);
 }
 /* Fills between panes are none of theirs, and a group's become the surface's own: one cover for each batch of panes, and
@@ -3179,7 +3102,6 @@ static void covers_few(void) {
     isim_gfx_restore();
     assert(glass_ground.n == 1 && !isim_host_on_glass(45, 25, 10, 10));
     assert(isim_host_on_glass(21, 1, 3, 3) && isim_host_on_glass(76, 1, 3, 3) && isim_host_on_glass(21, 56, 3, 3) && isim_host_on_glass(76, 56, 3, 3));
-    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     glass_ground_clear();
     finish_glass_surface(s);
 }
@@ -3200,7 +3122,6 @@ static void blended_wide(void) {
         isim_gfx_set_blend(0);
         if (!paints) assert(l->n == 1 && l->at[0].beyond && !l->at[0].covered);
         else assert(kind == 0 ? !l->n : kind == 1 ? l->n == 1 && l->at[0].covered : l->n == 2);
-        assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
         finish_glass_surface(s);
     }
 }
@@ -3222,7 +3143,6 @@ static void recycled_wide(void) {
         assert(cairo_surface_get_user_data(shape, &wide_key));
         isim_gfx_pop_shadow_group(black, 4, 0, 0);
     }
-    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     finish_glass_surface(s);
 }
 /* What glass has beyond white and black is not there on an opaque control, and stays around it. */
@@ -3242,8 +3162,7 @@ static void opaque_past(void) {
             isim_gfx_fill_rounded(10, 5, 100, 50, 0, adds ? add : thin);
             isim_gfx_set_blend(0);
             assert(glass_ground.n == 1 && glass_past_of(1));
-            cairo_surface_flush(s);
-            const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(s) + 90 * COVER_W;
+            const uint32_t *px = glass_pixels(s) + 90 * COVER_W;
             double part = adds ? .1 * twice : twice == 1 ? .5 : .75, left = adds ? fmax(0, part - .2) : part - .2 * (1 - part);
             for (int x = 36; x < 324; x++)
                 assert(abs((int)(px[x] & 255) - (int)lround(255 * (covered && x >= 90 && x < 270 ? part : left))) <= 1);
@@ -3262,8 +3181,7 @@ static void kept_white(void) {
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(10, 10, 180, size, 31, NULL, 0);
         isim_gfx_fill_rounded(60, 30, 60, 20, 0, (const double[]){ 0, 0, 0, .07 });
-        cairo_surface_flush(s);
-        const uint32_t *px = (const uint32_t *)cairo_image_surface_get_data(s) + 120 * 600;
+        const uint32_t *px = glass_pixels(s) + 120 * 600;
         assert((px[150] & 255) == 255);
         for (int c = 0; c < 24; c += 8) assert(abs((int)(px[270] >> c & 255) - 244) <= 2);
         finish_glass_surface(s);
@@ -3285,13 +3203,12 @@ static void narrow_glass(void) {
         uint32_t full[H], step[6];
         enum { FULL, CLIPPED, FAINT, SIBLING };
         for (int mode = FULL; mode <= SIBLING; mode++) {
-            cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+            cairo_surface_t *s = begin_glass_image(W, H);
             uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
                 px[y * W + x] = (vertical ? y < H / 2 : x < W / 2) ? 0xff000000 : 0xffffffff;
             cairo_surface_mark_dirty(s);
-            screen_cr = cairo_create(s);
-            if (mode != FULL) { cairo_rectangle(cr, W / 2 - 4, 0, 8, H); cairo_clip(cr); }
+            if (mode != FULL) clip_rect(W / 2 - 4, 0, 8, H);
             cairo_scale(cr, 3, 3);
             /* Neither a vanishing tint nor an opaque tint on another pane changes the spread. */
             const double shapes[] = { 10, 15, 140, 89, 20, 152, 55, 6, 6, 3 };
@@ -3302,8 +3219,7 @@ static void narrow_glass(void) {
                 int pos = H / 2 * W + W / 2 + (i - 3) * (vertical ? W : 1);
                 assert(abs((int)(px[pos] & 255) - phone[dark][i]) <= 3);
                 if (mode == FULL) step[i] = px[pos];
-                else for (int c = 0; c < 32; c += 8)
-                    assert(abs((int)(px[pos] >> c & 255) - (int)(step[i] >> c & 255)) <= (mode == FAINT));
+                else assert(channel_diff(px[pos], step[i], 32) <= (mode == FAINT));
             }
             if (mode <= CLIPPED) for (int y = 0; y < H; y++) {
                 uint32_t p = px[y * W + W / 2 - 2];
@@ -3312,7 +3228,6 @@ static void narrow_glass(void) {
             finish_glass_surface(s);
         }
     }
-    screen_cr = NULL;
 }
 
 /* The stripe is the same grey at a higher alpha. Both spreads stay below the glass's
@@ -3320,18 +3235,16 @@ static void narrow_glass(void) {
 static void translucent_stripe(void) {
     enum { W = 480, H = 360 };
     for (int dark = 0; dark < 2; dark++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+        cairo_surface_t *s = begin_glass_image(W, H);
         uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
         for (int i = 0; i < W * H; i++) px[i] = i % W == W / 2 ? 0xc0606060 : 0x40202020;
         cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
-        cairo_rectangle(cr, W / 2 - 4, H / 2, 9, 1); cairo_clip(cr);
+        clip_rect(W / 2 - 4, H / 2, 9, 1);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(10, 15, 140, 89, 20, NULL, dark);
-        cairo_surface_flush(s);
-        const uint32_t *mid = px + H / 2 * W + W / 2;
-        for (int x = -3; x <= 3; x++) for (int c = 0; c < 32; c += 8)
-            assert(abs((int)(mid[x] >> c & 255) - (int)(mid[-4] >> c & 255)) <= 1);
+        const uint32_t *mid = glass_pixels(s) + H / 2 * W + W / 2;
+        for (int x = -3; x <= 3; x++)
+            assert(channel_diff(mid[x], mid[-4], 32) <= 1);
         finish_glass_surface(s);
     }
 }
@@ -3446,14 +3359,13 @@ static void phone_panes(void) {
         { L + 110, T + 24, { 134, 31 } }, { L + 110, T + 45, { 134, 31 } }, { L + 110, T + 70, { 136, 31 } }, { L + 110, T + 426, { 136, 32 } },
     };
     for (int dark = 0; dark < 2; dark++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+        cairo_surface_t *s = begin_glass_image(W, H);
         uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
             int in = y >= 207 && y < 741, white = dark ? in && x >= 312 && x < 576 : !in || x < 48 || (x >= 312 && x < 603);
             px[y * W + x] = white ? 0xffffffff : 0xff000000;
         }
         cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(L / 3., T / 3., 152, 150, 20, NULL, dark);
         cairo_surface_flush(s);
@@ -3479,9 +3391,8 @@ static void outside_line(void) {
             px[i] = malloc(sizeof **px * W * H);
             for (int k = 0; k < W * H; k++) px[i][k] = k % W < L || k / W % 36 < 6 ? 0xffffffff : 0xff000000;
             for (int y = 270; y < H; y++) for (int x = 0; x < L; x++) px[i][y * W + x] = y % 36 < 6 ? 0xffffffff : 0xff000000;
-            cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px[i], CAIRO_FORMAT_ARGB32, W, H, W * 4);
-            screen_cr = cairo_create(s);
-            if (i) { cairo_rectangle(cr, 0, 0, L - 1, H); cairo_clip(cr); }
+            cairo_surface_t *s = begin_glass_data(px[i], W, H);
+            if (i) clip_rect(0, 0, L - 1, H);
             cairo_scale(cr, 3, 3);
             isim_gfx_glass(L / 3., T / 3., 150, 150, 20, NULL, kind ? kind - 1 : 2);
             cairo_surface_flush(s);
@@ -3503,13 +3414,10 @@ static void outside_line(void) {
 static void stroke_alpha(void) {
     enum { W = 120, at = 60 * W + 59 };
     for (int i = 0; i <= 2; i++) {
-        cairo_surface_t *s = begin_glass_image(W, W);
-        uint32_t *px = glass_pixels(s);
-        for (int j = 0; j < W * W; j++) px[j] = 0xffffffff;
-        px[at] = 0;
+        cairo_surface_t *s = begin_glass_solid(W, W, 0xffffffff);
+        glass_pixels(s)[at] = 0;
         cairo_surface_mark_dirty(s);
-        cairo_rectangle(cr, 59, 60, 1, 1);
-        cairo_clip(cr);
+        clip_rect(59, 60, 1, 1);
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(20, -50, 140, 140, 16, (double[]){ 1, 1, 1, i / 4. }, 0);
         uint32_t p = glass_pixels(s)[at];
@@ -3536,8 +3444,7 @@ static void stroke_profile(void) {
         cairo_scale(cr, 3, 3);
         /* clear glass has no shadow of its own; the pixel beside it is centred at L - 1.5 */
         isim_gfx_glass((L - device[i][0]) / 3, 10, 40, 90, 12, NULL, 2);
-        cairo_surface_flush(s);
-        int got = ((uint32_t *)cairo_image_surface_get_data(s))[H / 2 * cairo_image_surface_get_stride(s) / 4 + L - 2] & 255;
+        int got = glass_pixels(s)[H / 2 * cairo_image_surface_get_stride(s) / 4 + L - 2] & 255;
         double full = c * (.095 + .605 * c), part = (c - got / 255.) / (c - full);
         assert(fabs(part - device[i][1]) < .03 + .6 / (255 * (c - full)));
         finish_glass_surface(s);
@@ -3668,37 +3575,34 @@ static void corner_unions(void) {
 /* A pane that starts between pixels, redrawn in strips and tiles through its corners and the line around them. */
 static void corner_clips(void) {
     enum { W = 231, H = 207 };
-    uint32_t *whole = malloc(sizeof *whole * W * H), *part = malloc(sizeof *part * W * H);
-    assert(whole && part);
-    for (int flags = 0; flags < 4; flags++) for (int step = 1; step <= 37; step += 18) {
-        for (int pass = 0; pass < 2; pass++) {
-            uint32_t *px = pass ? part : whole;
-            for (int i = 0; i < W * H; i++) px[i] = 0xff000000u | (uint32_t)(i % W) << 16 | (uint32_t)(i / W) << 8 | (i / 9 % 2 ? 190 : 60);
-            uint32_t *from = malloc(sizeof *from * W * H);
-            assert(from);
-            memcpy(from, px, sizeof *px * W * H);
-            for (int y = 0; y < (pass ? H : 1); y += pass ? step : 1) for (int x = 0; x < (pass && step > 1 ? W : 1); x += pass ? step + 4 : 1) {
-                uint32_t *to = malloc(sizeof *to * W * H);
-                assert(to);
-                memcpy(to, from, sizeof *to * W * H);
-                cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)to, CAIRO_FORMAT_ARGB32, W, H, W * 4);
-                screen_cr = cairo_create(s);
-                glass_ground_clear();
-                int w = pass ? step > 1 ? MIN(step + 4, W - x) : W : W, h = pass ? MIN(step, H - y) : H;
-                cairo_rectangle(cr, x, y, w, h); cairo_clip(cr);
-                cairo_scale(cr, 3, 3);
-                isim_gfx_glass(9.2, 8.6, 57.3, 49.1, 17, NULL, flags);
-                cairo_surface_flush(s);
-                assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
-                finish_glass_surface(s);
-                for (int j = y; j < y + h; j++) memcpy(px + j * W + x, to + j * W + x, sizeof *px * w);
-                free(to);
+    /* Full pane, one-pixel strips and two tile sizes with partial edge tiles. */
+    const int tiles[][2] = { { W, H }, { W, 1 }, { 23, 19 }, { 41, 37 } };
+    static uint32_t page[W * H], full[W * H], part[W * H];
+    for (int i = 0; i < W * H; i++)
+        page[i] = 0xff000000u | (uint32_t)(i % W) << 16 | (uint32_t)(i / W) << 8 | (i / 9 % 2 ? 190 : 60);
+    for (int flags = 0; flags < 4; flags++) for (size_t t = 0; t < G_N_ELEMENTS(tiles); t++) {
+        int dx = tiles[t][0], dy = tiles[t][1];
+        uint32_t *pixels = t == 0 ? full : part;
+        for (int y = 0; y < H; y += dy) for (int x = 0; x < W; x += dx) {
+            int w = MIN(dx, W - x), h = MIN(dy, H - y);
+            memcpy(pixels, page, sizeof page);
+            cairo_surface_t *s = begin_glass_data(pixels, W, H);
+            glass_ground_clear();
+            clip_rect(x, y, w, h);
+            cairo_scale(cr, 3, 3);
+            isim_gfx_glass(9.2, 8.6, 57.3, 49.1, 17, NULL, flags);
+            cairo_surface_flush(s);
+            finish_glass_surface(s);
+            if (!t) continue;
+            /* Each tile matches the full render. Restore it, then check for writes outside the clip. */
+            for (int row = y; row < y + h; row++) {
+                int at = row * W + x;
+                assert(!memcmp(full + at, part + at, w * sizeof *part));
+                memcpy(part + at, page + at, w * sizeof *part);
             }
-            free(from);
+            assert(!memcmp(part, page, sizeof page));
         }
-        assert(!memcmp(whole, part, sizeof *whole * W * H));
     }
-    free(whole); free(part);
 }
 
 /* The same pane at 2x and 3x has the same outline in points. Its place is read from the covered part of rows and columns. */
@@ -3929,9 +3833,8 @@ static void screen_cells(void) {
     for (int i = 0; i < 3; i++) {
         px[i] = malloc(sizeof **px * W * H);
         for (int k = 0; k < W * H; k++) px[i][k] = k % W / 20 % 2 ? 0xffffffff : k / W / 28 % 2 ? 0xff2040c0 : 0xff000000;
-        cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px[i], CAIRO_FORMAT_ARGB32, W, H, W * 4);
-        screen_cr = cairo_create(s);
-        if (i) { cairo_rectangle(cr, i == 1 ? 1 : 7, i == 1 ? 5 : 11, 590, 500); cairo_clip(cr); cairo_push_group(cr); cairo_set_source_surface(cr, s, 0, 0); cairo_paint(cr); }
+        cairo_surface_t *s = begin_glass_data(px[i], W, H);
+        if (i) { clip_rect(i == 1 ? 1 : 7, i == 1 ? 5 : 11, 590, 500); cairo_push_group(cr); cairo_set_source_surface(cr, s, 0, 0); cairo_paint(cr); }
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(15, 12, 170, 150, 20, NULL, 0);
         if (i) { cairo_pop_group_to_source(cr); cairo_paint(cr); }
@@ -3964,7 +3867,6 @@ static void material_without_backdrop(void) {
     isim_gfx_push_group();
     assert(!isim_gfx_backdrop_tone(4, 4, 32, 32, 6, 3, tone));
     isim_gfx_pop_group(1);
-    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
     finish_glass_surface(s);
 }
 
@@ -3975,9 +3877,8 @@ static void two_tones(void) {
     for (int i = 0; i < 3; i++) {
         double one[5] = { .1, .5, 0, 0, 0 }, more[6] = { 12, 0, 1, 0, 0, 0 };     /* half the colour and a tenth of white; the backdrop as it is */
         px[i] = malloc(sizeof **px * N * N);
-        for (int k = 0; k < N * N; k++) px[i][k] = 0xff4080c0;
-        cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px[i], CAIRO_FORMAT_ARGB32, N, N, N * 4);
-        screen_cr = cairo_create(s);
+        fill_pixels(px[i], N * N, 0xff4080c0);
+        cairo_surface_t *s = begin_glass_data(px[i], N, N);
         cairo_scale(cr, 3, 3);
         if (i < 2) assert(isim_gfx_backdrop_tones(10, 10, 40, 40, 0, 6, one, i ? .4 : 0, i ? more : NULL));
         else assert(isim_gfx_backdrop_tone(10, 10, 40, 40, 0, 6, one));
@@ -4002,14 +3903,10 @@ static void selected_tab(void) {
     enum { W = 1200, H = 300 };
     static const double full[2][3] = { { 1.098, -.1688, 1.212 }, { .877, -.0735, 1.221 } }, blue[] = { 0, 145 / 255., 1, 1 };
     for (int dark = 0; dark < 2; dark++) for (int part = 1; part <= 2; part++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-        uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
-        for (int k = 0; k < W * H; k++) px[k] = 0xffa07868;      /* (not so bright that its glass is cut off at white) */
-        cairo_surface_mark_dirty(s);
-        screen_cr = cairo_create(s);
+        cairo_surface_t *s = begin_glass_solid(W, H, 0xffa07868);      /* (not so bright that its glass is cut off at white) */
         cairo_scale(cr, 3, 3);
         isim_gfx_glass(20, 20, 351, 62, 31, NULL, dark);
-        cairo_surface_flush(s);
+        const uint32_t *px = glass_pixels(s);
         uint32_t glass = px[150 * W + 600];
         isim_gfx_glass_shapes(1, (double[]){ 150, 24, 96, 54, 27 }, NULL, NULL, part / 2., 32 | dark);
         cairo_surface_flush(s);
@@ -4064,7 +3961,7 @@ static void selected_tab_surface(void) {
             int neighbour = sc * (49 * w + 227);
             int end = 49 * sc * w + (int)ceil(76.5 * sc + floor(91.25 * sc));
             uint32_t outside = px[neighbour], before = px[centre], last = px[end - 1], beyond = px[end];
-            if (clipped) { cairo_rectangle(cr, 113, 21, 18, 59); cairo_clip(cr); }
+            if (clipped) clip_rect(113, 21, 18, 59);
             isim_gfx_glass_shapes(1, (double[]){ 76.5, 22, 91.25, 54, 27 }, NULL, NULL, 1, 32);
             cairo_surface_flush(s);
             uint32_t middle = px[centre], near_top = px[shoulder];
@@ -4106,11 +4003,10 @@ static void selected_tab_detail(void) {
     for (int dark = 0; dark < 2; dark++) {
         uint8_t row[2][W];
         for (int on = 0; on < 2; on++) {
-            cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+            cairo_surface_t *s = begin_glass_image(W, H);
             uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
             for (int k = 0; k < W * H; k++) px[k] = abs(k % W - 600) < 9 ? 0xff303030 : 0xffa0a0a0;
             cairo_surface_mark_dirty(s);
-            screen_cr = cairo_create(s);
             cairo_scale(cr, 3, 3);
             isim_gfx_glass(20, 20, 351, 62, 31, NULL, dark);
             if (on) isim_gfx_glass_shapes(1, (double[]){ 150, 24, 96, 54, 27 }, NULL, NULL, 1, 32 | dark);
@@ -4121,29 +4017,18 @@ static void selected_tab_detail(void) {
         double deep = row[0][500] - row[0][600], kept = (row[1][520] - row[1][600]) / deep, near = (row[1][520] - row[1][627]) / deep;
         assert(deep > 20 && kept > .18 && kept < .6 && near < .5 * kept);
     }
-    screen_cr = NULL;
 }
 
 /* The middle of a regular capsule over an even page, straight from the surface. */
 static uint32_t compact_body(double size, double scale, uint32_t page, int dark, int clipped) {
     int W = (int)ceil(160 * scale), H = (int)ceil((size + 60) * scale), x = W / 2, y = H / 2;
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-    uint32_t *px = (uint32_t *)cairo_image_surface_get_data(s);
-    for (int k = 0; k < W * H; k++) px[k] = page;
-    cairo_surface_mark_dirty(s);
-    screen_cr = cairo_create(s);
-    if (clipped) { cairo_rectangle(cr, x - 2, y - 2, 5, 5); cairo_clip(cr); }
+    cairo_surface_t *s = begin_glass_solid(W, H, page);
+    if (clipped) clip_rect(x - 2, y - 2, 5, 5);
     cairo_scale(cr, scale, scale);
     isim_gfx_glass(20, 30, 120, size, size / 2, NULL, dark);
-    cairo_surface_flush(s);
-    uint32_t p = px[y * W + x];
+    uint32_t p = glass_pixels(s)[y * W + x];
     finish_glass_surface(s);
     return p;
-}
-static int away(uint32_t a, uint32_t b) {
-    int most = 0;
-    for (int c = 0; c < 24; c += 8) most = MAX(most, abs((int)(a >> c & 255) - (int)(b >> c & 255)));
-    return most;
 }
 /* Controls up to 64 points are one material, whatever their size. It then turns into
    that of the broad panes without a step, and in dark mode gets darker on the way.
@@ -4152,14 +4037,15 @@ static void compact_response(void) {
     static const uint32_t pages[] = { 0xffe0a020, 0xff20b8c8, 0xffc85090, 0xff4868d0, 0xff90c050, 0xffb0b0b0 };
     for (int dark = 0; dark < 2; dark++) {
         for (size_t i = 0; i < sizeof pages / sizeof *pages; i++) {
-            uint32_t small = compact_body(36, 3, pages[i], dark, 0), last = small;
-            assert(away(small, compact_body(50, 3, pages[i], dark, 0)) <= 1);
-            assert(away(small, compact_body(64, 3, pages[i], dark, 0)) <= 1);
-            for (int scale = 1; scale <= 2; scale++) assert(away(small, compact_body(50, scale, pages[i], dark, 0)) <= 1);
-            assert(compact_body(50, 3, pages[i], dark, 1) == compact_body(50, 3, pages[i], dark, 0));
+            uint32_t small = compact_body(36, 3, pages[i], dark, 0);
+            uint32_t mid = compact_body(50, 3, pages[i], dark, 0);
+            uint32_t last = small;
+            assert(channel_diff(small, mid, 24) <= 1);
+            for (int scale = 1; scale <= 2; scale++) assert(channel_diff(small, compact_body(50, scale, pages[i], dark, 0), 24) <= 1);
+            assert(compact_body(50, 3, pages[i], dark, 1) == mid);
             for (double size = 64; size <= 92; size++) {
                 uint32_t p = compact_body(size, 3, pages[i], dark, 0);
-                assert(away(p, last) <= 1);
+                assert(channel_diff(p, last, 24) <= 1);
                 if (dark) for (int c = 0; c < 24; c += 8) assert((p >> c & 255) <= (small >> c & 255) + 1);
                 last = p;
             }
@@ -4168,7 +4054,7 @@ static void compact_response(void) {
         for (int v = 0; v <= 255; v += 5) {
             uint32_t p = compact_body(44, 3, 0xff000000u | (uint32_t)v * 0x10101u, dark, 0);
             int grey = p >> 8 & 255;
-            assert(away(p, 0xff000000u | (uint32_t)grey * 0x10101u) == 0 && grey >= before);
+            assert(channel_diff(p, 0xff000000u | (uint32_t)grey * 0x10101u, 24) == 0 && grey >= before);
             before = grey;
         }
         assert(abs((int)(compact_body(66, 3, 0xff000000, dark, 0) & 255) - (dark ? 32 : 134)) <= 1);
@@ -4248,11 +4134,10 @@ static uint32_t tint_at(const double *tint, int grey, double size, double depth,
     int H = (int)(3 * size) + 60, x = W / 2, y = 30 + (int)(3 * depth);
     cairo_surface_t *s = begin_glass_image(3 * W, H);
     cairo_set_source_rgb(cr, grey / 255., grey / 255., grey / 255.); cairo_paint(cr);
-    if (clipped) { cairo_rectangle(cr, 3 * x - 3, y - 3, 7, 7); cairo_clip(cr); }
+    if (clipped) clip_rect(3 * x - 3, y - 3, 7, 7);
     cairo_scale(cr, 3, 3);
     isim_gfx_glass(10, 10, W - 20, size, 12, tint, 4 | flags);
-    cairo_surface_flush(s);
-    uint32_t p = ((const uint32_t *)cairo_image_surface_get_data(s))[y * 3 * W + 3 * x];
+    uint32_t p = glass_pixels(s)[y * 3 * W + 3 * x];
     glass_ground_clear();
     finish_glass_surface(s);
     return p;
@@ -4369,7 +4254,11 @@ static void lens_colour_response(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--rim-only")) {
+        compact_coverage();
+        return 0;
+    }
     lens_colour_response();
     display_steps();
     finished_tint();

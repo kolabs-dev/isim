@@ -1,15 +1,46 @@
 /* Exercise what transparent groups, blend modes and shadows leave behind on a surface. */
 #include "host.c"
+#include <assert.h>
 enum { N = 120 };
 static int failures;
 #define CHECK(ok, ...) do { if (!(ok)) { failures++; printf("line %d: ", __LINE__); printf(__VA_ARGS__); puts(""); } } while (0)
-static void begin(uint32_t page) {
-    screen_cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, N, N));
+static void begin_sized(int w, int h) {
+    screen_cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h));
     cairo_surface_destroy(cairo_get_target(cr));
+}
+static void begin_data(uint32_t *px, int w, int h, int stride) {
+    cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, w, h, stride * 4);
+    screen_cr = cairo_create(s);
+    cairo_surface_destroy(s);
+}
+static void begin(uint32_t page) {
+    begin_sized(N, N);
     cairo_set_source_rgb(cr, (page >> 16 & 255) / 255., (page >> 8 & 255) / 255., (page & 255) / 255.);
     cairo_paint(cr);
 }
-static void end(void) { CHECK(!cairo_status(cr), "%s", cairo_status_to_string(cairo_status(cr))); cairo_destroy(cr); screen_cr = NULL; }
+static void clip_rect(double x, double y, double w, double h) {
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_clip(cr);
+}
+static void end(void) {
+    cairo_surface_flush(cairo_get_target(cr));
+    CHECK(!cairo_status(cr), "%s", cairo_status_to_string(cairo_status(cr)));
+    cairo_destroy(cr);
+    screen_cr = NULL;
+}
+static int max_rgb_delta(uint32_t a, uint32_t b) {
+    int m = 0;
+    for (int sh = 0; sh < 24; sh += 8) {
+        int d = abs((int)((a >> sh) & 255) - (int)((b >> sh) & 255));
+        if (d > m) m = d;
+    }
+    return m;
+}
+static int max_argb_delta(uint32_t a, uint32_t b) {
+    int m = max_rgb_delta(a, b);
+    int d = abs((int)(a >> 24) - (int)(b >> 24));
+    return d > m ? d : m;
+}
 static uint32_t at(int x, int y) {
     cairo_surface_t *s = cairo_get_group_target(cr);
     double ox, oy; cairo_surface_get_device_offset(s, &ox, &oy);
@@ -39,8 +70,7 @@ static void clipped_bitmaps(void) {
             int edges = 0, worst = 0;
             for (int image = 0; image <= 1; image++) {
                 begin(0);
-                cairo_rectangle(cr, part ? 44 : 4, 8, part ? 23 : 109, N - 12);
-                cairo_clip(cr);
+                clip_rect(part ? 44 : 4, 8, part ? 23 : 109, N - 12);
                 cairo_push_group(cr);
                 cairo_arc(cr, 57.25, 51.125, 39.25, 0, 2 * M_PI);
                 cairo_clip(cr);
@@ -57,8 +87,8 @@ static void clipped_bitmaps(void) {
                     if (!image) {
                         expected[y * N + x] = v;
                         if ((v & 255) > 0 && (v & 255) < 255) edges++;
-                    } else for (int shift = 0; shift < 24; shift += 8) {
-                        int d = abs((int)(v >> shift & 255) - (int)(expected[y * N + x] >> shift & 255));
+                    } else {
+                        int d = max_rgb_delta(v, expected[y * N + x]);
                         if (d > worst) worst = d;
                     }
                 }
@@ -114,13 +144,8 @@ static void long_gradient(void) {
     const double t[] = { 0, .5, 1 }, rgba[] = { .9, .4, .15, 1, -.06, .75, .41, 1, .25, .126, 1.125, 1 };
     for (int vertical = 0; vertical < 2; vertical++) for (int reverse = 0; reverse < 2; reverse++)
         for (int part = 0; part < 2; part++) {
-            cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, vertical ? 3 : Pixels, vertical ? Pixels : 3);
-            screen_cr = cairo_create(s);
-            cairo_surface_destroy(s);
-            if (part) {
-                cairo_rectangle(cr, vertical ? 0 : 27, vertical ? 27 : 0, vertical ? 3 : Pixels - 54, vertical ? Pixels - 54 : 3);
-                cairo_clip(cr);
-            }
+            begin_sized(vertical ? 3 : Pixels, vertical ? Pixels : 3);
+            if (part) clip_rect(vertical ? 0 : 27, vertical ? 27 : 0, vertical ? 3 : Pixels - 54, vertical ? Pixels - 54 : 3);
             cairo_scale(cr, 2, 2);
             cairo_translate(cr, .25, .25);
             double a = 1.5, b = a + Length / 2;
@@ -164,9 +189,7 @@ static void perceptual_axis(void) {
     const double t[] = {0, .25, .5, .75, 1};
     const double rgba[] = {.15, -.03, .32, 1, 1.21, .1, .125, 1, .53, .94, -.018, 1,
                            -.02, .92, .739, 1, .023, .46, .6, 1};
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Length + 1, 1);
-    screen_cr = cairo_create(s);
-    cairo_surface_destroy(s);
+    begin_sized(Length + 1, 1);
     isim_path_gradient(2, 0, (double[]){.5, 0, Length + .5, 0}, 5, t, rgba, 5, 0, NULL);
     uint32_t previous = at(0, 0);
     for (int i = 1; i <= Length; i++) {
@@ -203,9 +226,7 @@ static void gradient_crossing(void) {
     const double identity[] = { 1, 0, 0, 1, 0, 0 };
     const int tenths[] = { 1, 2, 5 };
     for (int length = 510; length <= 520; length += 10) for (int matrix = 0; matrix < 2; matrix++) {
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, length + 1, 1);
-        screen_cr = cairo_create(s);
-        cairo_surface_destroy(s);
+        begin_sized(length + 1, 1);
         const double g[] = { .5, 0, .5 + length, 0 };
         isim_path_gradient(2, 0, g, 2, locs, rgba, 1, 0, matrix ? identity : NULL);
         for (int over = 0; over <= 1; over++) {
@@ -238,8 +259,7 @@ static void perceptual_padding(void) {
             double a = reverse ? finish : start, b = reverse ? start : finish;
             begin(0x1642a9);
             cairo_scale(cr, scale, scale);
-            cairo_rectangle(cr, 4./scale, 0, (N-8.)/scale, N/(double)scale);
-            cairo_clip(cr);
+            clip_rect(4./scale, 0, (N-8.)/scale, N/(double)scale);
             isim_path_gradient(2, 0, (double[]){a, 0, b, 0}, 5, stops, rgba, tag ? 5 : 1, 0, NULL);
             uint32_t cyan = at(reverse ? N-9 : 8, 30), orange = at(reverse ? 8 : N-9, 30);
             CHECK(at(2, 30) == 0xff1642a9 && at(N-3, 30) == 0xff1642a9, "perceptual pad outside clip");
@@ -268,8 +288,7 @@ static void held_sweep(void) {
         for (int scale = 1; scale <= 3; scale++) for (int tag = 0; tag <= 1; tag++) {
             begin(0x123456);
             cairo_scale(cr, scale, scale);
-            cairo_rectangle(cr, 7. / scale, 7. / scale, (N - 14.) / scale, (N - 14.) / scale);
-            cairo_clip(cr);
+            clip_rect(7. / scale, 7. / scale, (N - 14.) / scale, (N - 14.) / scale);
             isim_path_gradient(2, 2, (double[]){ 60. / scale, 60. / scale, 0, M_PI / 2 },
                                3, t, colors, tag ? 5 : 1, 0, NULL);
             uint32_t first = at(93, 28), last = at(18, 60);
@@ -284,28 +303,23 @@ static void held_sweep(void) {
     }
 }
 
-static int max_rgb_delta(uint32_t a, uint32_t b) {
-    int m = 0;
-    for (int sh = 0; sh < 24; sh += 8) {
-        int d = abs((int)((a >> sh) & 255) - (int)((b >> sh) & 255));
-        if (d > m) m = d;
-    }
-    return m;
+/* Read the two padded ends from the same render when testing reversal. */
+static uint32_t padded_sample(int kind, int n, const double *locs, const double *rgba, uint32_t *last) {
+    static const double geom[][6] = { { 20, 0, 100, 0 }, { 60, 60, 15, 60, 60, 50 }, { 60, 60, 0, M_PI / 2 } };
+    begin(0);
+    isim_path_gradient(2, kind, geom[kind], n, locs, rgba, 5, 0, NULL);
+    uint32_t first = kind == 0 ? at(8, 30) : kind == 1 ? at(60, 60) : at(93, 28);
+    if (last) *last = kind == 0 ? at(112, 30) : at(18, 60);
+    end();
+    return first;
 }
 
-/* Analytical smoothing in padded_average must stay continuous across the
-   .5/255 and .01 overshoot transitions, avoid flooring strong channels when
-   another channel crosses .04045, stay continuous near 0 and 1, keep tight
-   endpoint subdivisions symmetric between linear and partial-conic ramps,
-   preserve reverse symmetry, and never bleed across hard stops. */
 static void padded_stability(void) {
     int display = isim_os_version() >= 260000;
-    const double g_lin[] = { 20, 0, 100, 0 };
-    const double g_rad[] = { 60, 60, 15, 60, 60, 50 };
-    const double g_con[] = { 60, 60, 0, M_PI / 2 };
     const double locs_pad[] = { 0, 1. / 512, .5, 1 - 1. / 512, 1 };
     const double locs_raw[] = { 0, .5, 1 };
 
+    /* The conic uses the middle three stops of the padded ramp, without repeated endpoints. */
     /* 1. Overshoot continuation across .5/255 and .01 (0 .. 0.024). */
     for (int kind = 0; kind <= 2; kind++) {
         uint32_t prev = 0, last_px = 0;
@@ -313,13 +327,8 @@ static void padded_stability(void) {
             double e = s * 0.0004;
             double mid_b = 1.0 + e;
             double rgba_pad[] = { 0, .96, .7, 1,  0, .96, .7, 1,  .8, .22, mid_b, 1,  .95, .8, 0, 1,  .95, .8, 0, 1 };
-            double rgba_raw[] = { 0, .96, .7, 1,  .8, .22, mid_b, 1,  .95, .8, 0, 1 };
-            begin(0);
-            if (kind == 0) isim_path_gradient(2, 0, g_lin, 5, locs_pad, rgba_pad, 5, 0, NULL);
-            else if (kind == 1) isim_path_gradient(2, 1, g_rad, 5, locs_pad, rgba_pad, 5, 0, NULL);
-            else isim_path_gradient(2, 2, g_con, 3, locs_raw, rgba_raw, 5, 0, NULL);
-            uint32_t px = kind == 0 ? at(8, 30) : kind == 1 ? at(60, 60) : at(93, 28);
-            end();
+            uint32_t px = kind == 2 ? padded_sample(kind, 3, locs_raw, rgba_pad + 4, NULL)
+                                    : padded_sample(kind, 5, locs_pad, rgba_pad, NULL);
             if (s > 0) CHECK(max_rgb_delta(px, prev) <= 1, "overshoot jump kind=%d e=%.4f: %08x->%08x", kind, e, prev, px);
             prev = px;
             last_px = px;
@@ -331,21 +340,15 @@ static void padded_stability(void) {
 
     /* 2. Weak channel crossing .04045 must not floor or jump strong channels. */
     for (int conic = 0; conic <= 1; conic++) {
+        int kind = conic ? 2 : 0;
         uint32_t prev = 0;
         int base_g = -1, base_b = -1;
         for (int s = 0; s <= 36; s++) {
             double r = s * 0.5 / 255.;
             double gch = 204.85 / 255., bch = 127.85 / 255.;
-            begin(0);
-            if (!conic) {
-                double rgba[] = { r, gch, bch, 1,  r, gch, bch, 1,  .8, .22, 1.003, 1,  .95, .8, 0, 1,  .95, .8, 0, 1 };
-                isim_path_gradient(2, 0, g_lin, 5, locs_pad, rgba, 5, 0, NULL);
-            } else {
-                double rgba[] = { r, gch, bch, 1,  .8, .22, 1.003, 1,  .95, .8, 0, 1 };
-                isim_path_gradient(2, 2, g_con, 3, locs_raw, rgba, 5, 0, NULL);
-            }
-            uint32_t px = conic ? at(93, 28) : at(8, 30);
-            end();
+            double rgba_pad[] = { r, gch, bch, 1,  r, gch, bch, 1,  .8, .22, 1.003, 1,  .95, .8, 0, 1,  .95, .8, 0, 1 };
+            uint32_t px = kind == 2 ? padded_sample(kind, 3, locs_raw, rgba_pad + 4, NULL)
+                                    : padded_sample(kind, 5, locs_pad, rgba_pad, NULL);
             int gv = (px >> 8) & 255, bv = px & 255;
             if (s == 0) { base_g = gv; base_b = bv; }
             else {
@@ -365,10 +368,7 @@ static void padded_stability(void) {
             double r = axis == 0 ? -0.01 + s * 0.0005 : 0;
             double gch = axis == 1 ? 0.985 + s * 0.0005 : .96;
             double rgba[] = { r, gch, .7, 1,  r, gch, .7, 1,  .8, .22, 1.003, 1,  .95, .8, 0, 1,  .95, .8, 0, 1 };
-            begin(0);
-            isim_path_gradient(2, 0, g_lin, 5, locs_pad, rgba, 5, 0, NULL);
-            uint32_t px = at(8, 30);
-            end();
+            uint32_t px = padded_sample(0, 5, locs_pad, rgba, NULL);
             if (s > 0) CHECK(max_rgb_delta(px, prev) <= 1, "saturation jump axis=%d s=%d: %08x->%08x", axis, s, prev, px);
             prev = px;
         }
@@ -388,12 +388,7 @@ static void padded_stability(void) {
             for (int j = 0; j < 4; j++)
                 rgba[4 * i + j] = t <= .5 ? a[j] + (m[j] - a[j]) * (t / .5) : m[j] + (b[j] - m[j]) * ((t - .5) / .5);
         }
-        begin(0);
-        if (kind == 0) isim_path_gradient(2, 0, g_lin, n, locs, rgba, 5, 0, NULL);
-        else isim_path_gradient(2, 2, g_con, n, locs, rgba, 5, 0, NULL);
-        uint32_t first = kind == 0 ? at(8, 30) : at(93, 28);
-        uint32_t last = kind == 0 ? at(112, 30) : at(18, 60);
-        end();
+        uint32_t last, first = padded_sample(kind ? 2 : 0, n, locs, rgba, &last);
         uint32_t sea = rev ? last : first, sun = rev ? first : last;
         if (kind == 0 && wi == 0 && rev == 0) { ref0 = sea; ref1 = sun; }
         else CHECK(sea == ref0 && sun == ref1,
@@ -409,25 +404,22 @@ static void padded_stability(void) {
     const double hc1[] = { 0, 0, 0, 1,  0, 0, 0, 1,  1, 0, 0, 1,  1, .5, 1.003, 1,  1, 1, 0, 1 };
     const double hl2[] = { 0, .5, .999, .999, 1 };
     const double hc2[] = { 1, 1, 0, 1,  1, .5, 1.003, 1,  1, 0, 0, 1,  0, 0, 0, 1,  0, 0, 0, 1 };
+    const struct { int n, end, sat; const double *locs, *rgba; const char *label; } hcases[] = {
+        { 4, 0, 0, hl0, hc0, "hard stop at t=0" },
+        { 4, 0, 1, hl0, hc0s, "saturated hard stop at t=0" },
+        { 5, 0, 0, hl1, hc1, "hard stop at t=0.001" },
+        { 5, 1, 0, hl2, hc2, "hard stop at t=0.999" },
+    };
     for (int kind = 0; kind < 2; kind++) {
-        const double *g = kind == 0 ? g_lin : g_con;
-        begin(0);
-        isim_path_gradient(2, kind == 0 ? 0 : 2, g, 4, hl0, hc0, 5, 0, NULL);
-        CHECK((kind == 0 ? at(8, 30) : at(93, 28)) == 0xff000000u, "hard stop at t=0 leaked (kind=%d)", kind);
-        end();
-        begin(0);
-        isim_path_gradient(2, kind == 0 ? 0 : 2, g, 4, hl0, hc0s, 5, 0, NULL);
-        uint32_t sat_px = kind == 0 ? at(8, 30) : at(93, 28);
-        CHECK(((sat_px >> 16) & 255) == (display ? 2u : 0u), "saturated hard stop at t=0 leaked (kind=%d): %08x", kind, sat_px);
-        end();
-        begin(0);
-        isim_path_gradient(2, kind == 0 ? 0 : 2, g, 5, hl1, hc1, 5, 0, NULL);
-        CHECK((kind == 0 ? at(8, 30) : at(93, 28)) == 0xff000000u, "hard stop at t=0.001 leaked (kind=%d)", kind);
-        end();
-        begin(0);
-        isim_path_gradient(2, kind == 0 ? 0 : 2, g, 5, hl2, hc2, 5, 0, NULL);
-        CHECK((kind == 0 ? at(112, 30) : at(18, 60)) == 0xff000000u, "hard stop at t=0.999 leaked (kind=%d)", kind);
-        end();
+        int gk = kind ? 2 : 0;
+        for (size_t hi = 0; hi < G_N_ELEMENTS(hcases); hi++) {
+            uint32_t last, first = padded_sample(gk, hcases[hi].n, hcases[hi].locs, hcases[hi].rgba, &last);
+            uint32_t px = hcases[hi].end ? last : first;
+            if (hcases[hi].sat)
+                CHECK(((px >> 16) & 255) == (display ? 2u : 0u), "%s leaked (kind=%d): %08x", hcases[hi].label, kind, px);
+            else
+                CHECK(px == 0xff000000u, "%s leaked (kind=%d)", hcases[hi].label, kind);
+        }
     }
 }
 
@@ -459,9 +451,7 @@ static void gradient_channels(void) {
     for (int length = 256; length <= 512; length *= 2) {
         const double g[] = { .5, 0, .5 + length, 0 };
         const double rgba[] = { .25, .062, .84, 1, 1.005, .186, .942, 1, .25, .062, .84, 1 };
-        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, length + 1, 1);
-        screen_cr = cairo_create(s);
-        cairo_surface_destroy(s);
+        begin_sized(length + 1, 1);
         isim_path_gradient(2, 0, g, 3, t, rgba, 1, 0, NULL);
         CHECK((at(length / 4, 0) & 0xffff) == 0x20e3, "small overshoot at %d pixels", length);
         end();
@@ -490,38 +480,44 @@ static void short_gradient_transition(void) {
 
     /* 1. Overshoot sweeps across .01 (fine de=0.0005 across all 10 configs, and coarser
           de=0.0022 animation sweep across make_gradient fallback configs past the toe ramp). */
+    enum { THREE, HIGH, LOW };
+    const struct ramp_case {
+        const double *geom, *matrix;
+        int colors, extend, width, height;
+        int radial, stroke, check_crossing;
+    } cases[] = {
+        { g_short,  NULL,    THREE, 5, .width = 120, .height = 4 },
+        { g_short,  NULL,    HIGH,  1, .width = 120, .height = 4, .check_crossing = 1 },
+        { g_short,  NULL,    LOW,   1, .width = 120, .height = 4, .check_crossing = 1 },
+        { g_short,  rot_mat, THREE, 1, .width = 120, .height = 120 },
+        { g_steep,  id_mat,  HIGH,  1, .width = 640, .height = 4 },
+        { g_steep,  NULL,    THREE, 1, .width = 640, .height = 4 },
+        { g_rad,    NULL,    HIGH,  1, .width = 120, .height = 120, .radial = 1, .check_crossing = 1 },
+        { g_rad_in, ell_mat, LOW,   1, .width = 120, .height = 120, .radial = 1 },
+        { g_short,  NULL,    THREE, 1, .width = 120, .height = 120, .stroke = 1 },
+        { g_short,  NULL,    THREE, 3, .width = 120, .height = 120 },
+    };
     for (int step_mode = 0; step_mode < 2; step_mode++) {
         double de = step_mode == 0 ? 0.0005 : 0.0022;
         int steps = step_mode == 0 ? 50 : 12;
-        for (int cfg = 0; cfg < 10; cfg++) {
-            if (step_mode == 1 && cfg == 5) continue; /* wide_linear P3 step above .01 is outside make_gradient */
-            int start_s = step_mode == 1 && cfg == 0 ? 2 : 0; /* skip initial toe-lift ramp for coarse tagged step */
-            int wide = cfg == 4 || cfg == 5;
-            int w = wide ? 640 : 120, h = (cfg == 3 || cfg >= 6) ? 120 : 4;
-            int py = h / 2, x0 = cfg >= 6 && cfg <= 7 ? 60 : 0, len = w - x0;
+        for (int cfg = 0; cfg < (int)G_N_ELEMENTS(cases); cfg++) {
+            const struct ramp_case *c = &cases[cfg];
+            if (step_mode && c->geom == g_steep && c->colors == THREE) continue; /* wide_linear bypasses make_gradient */
+            int start_s = step_mode && c->extend == 5 ? 2 : 0;  /* skip the coarse tagged step's initial toe lift */
+            int w = c->width, py = c->height / 2, x0 = c->radial ? 60 : 0, len = w - x0;
             uint32_t *prev = calloc((size_t)len, sizeof *prev);
             for (int s = start_s; s <= steps; s++) {
                 double e = s * de;
                 double rgba3[] = { 0, .96, .7, 1,  .8, .22, 1 + e, 1,  .95, .8, 0, 1 };
                 double rgba_hi[] = { .25, .062, 0, 1,  .75, .942, 1 + e, 1 };
                 double rgba_lo[] = { .25, .062, 1, 1,  .75, .942, -e, 1 };
-                cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-                screen_cr = cairo_create(sf);
-                cairo_surface_destroy(sf);
+                const double *rgba = c->colors == THREE ? rgba3 : c->colors == HIGH ? rgba_hi : rgba_lo;
+                begin_sized(w, c->height);
                 cairo_set_source_rgb(cr, 0, 0, 0);
                 cairo_paint(cr);
-                int mode = cfg == 8 ? 1 : 2;
-                if (mode == 1) { cairo_move_to(cr, 0, py + .5); cairo_line_to(cr, w, py + .5); }
-                if (cfg == 0) isim_path_gradient(2, 0, g_short, 3, locs3, rgba3, 5, 0, NULL);
-                else if (cfg == 1) isim_path_gradient(2, 0, g_short, 2, locs2, rgba_hi, 1, 0, NULL);
-                else if (cfg == 2) isim_path_gradient(2, 0, g_short, 2, locs2, rgba_lo, 1, 0, NULL);
-                else if (cfg == 3) isim_path_gradient(2, 0, g_short, 3, locs3, rgba3, 1, 0, rot_mat);
-                else if (cfg == 4) isim_path_gradient(2, 0, g_steep, 2, locs2, rgba_hi, 1, 0, id_mat);
-                else if (cfg == 5) isim_path_gradient(2, 0, g_steep, 3, locs3, rgba3, 1, 0, NULL);
-                else if (cfg == 6) isim_path_gradient(2, 1, g_rad, 2, locs2, rgba_hi, 1, 0, NULL);
-                else if (cfg == 7) isim_path_gradient(2, 1, g_rad_in, 2, locs2, rgba_lo, 1, 0, ell_mat);
-                else if (cfg == 8) isim_path_gradient(1, 0, g_short, 3, locs3, rgba3, 1, 4, NULL);
-                else isim_path_gradient(2, 0, g_short, 3, locs3, rgba3, 3, 0, NULL);
+                if (c->stroke) { cairo_move_to(cr, 0, py + .5); cairo_line_to(cr, w, py + .5); }
+                isim_path_gradient(c->stroke ? 1 : 2, c->radial, c->geom, c->colors == THREE ? 3 : 2,
+                                   c->colors == THREE ? locs3 : locs2, rgba, c->extend, c->stroke ? 4 : 0, c->matrix);
                 int sw, sh, stride;
                 const uint32_t *row = surface_argb(cairo_get_group_target(cr), &sw, &sh, &stride) + (size_t)py * stride;
                 if (s > start_s) {
@@ -530,7 +526,7 @@ static void short_gradient_transition(void) {
                         int d = max_rgb_delta(prev[i], row[x0 + i]);
                         CHECK(d <= 1, "fallback jump step_mode=%d cfg=%d e=%.4f x=%d: %08x->%08x",
                               step_mode, cfg, e, x0 + i, prev[i], row[x0 + i]);
-                        if (cross01 && (cfg == 1 || cfg == 2 || cfg == 6)) {
+                        if (cross01 && c->check_crossing) {
                             int dr = abs((int)((prev[i] >> 16) & 255) - (int)((row[x0 + i] >> 16) & 255));
                             int dg = abs((int)((prev[i] >> 8) & 255) - (int)((row[x0 + i] >> 8) & 255));
                             CHECK(dr == 0 && dg == 0, "unrelated channel popped at .01 cfg=%d x=%d: %08x->%08x",
@@ -562,9 +558,7 @@ static void short_gradient_transition(void) {
                 memcpy(rgba, cases[ci] + (r ? 4 : 0), 4 * sizeof(double));
                 memcpy(rgba + 4, cases[ci] + (r ? 0 : 4), 4 * sizeof(double));
                 const double g[] = { r ? 100. : 20., 0, r ? 20. : 100., 0 };
-                cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 120, 1);
-                screen_cr = cairo_create(sf);
-                cairo_surface_destroy(sf);
+                begin_sized(120, 1);
                 isim_path_gradient(2, 0, g, 2, locs2, rgba, 1, 0, NULL);
                 for (int x = 0; x < 120; x++) (r ? rev : fwd)[x] = at(x, 0);
                 end();
@@ -589,8 +583,7 @@ static void short_gradient_transition(void) {
         const double es[] = { 0, .005, .010, .015, .05 };
         for (int i = 0; i < 5; i++) {
             double rgba[] = { 0, 0, 0, 1,  0, 0, 1 + es[i], 1,  0, 1, 0, 1,  0, 1, 0, 1 };
-            cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 100, 1);
-            screen_cr = cairo_create(sf); cairo_surface_destroy(sf);
+            begin_sized(100, 1);
             isim_path_gradient(2, 0, g, 4, locs_hs, rgba, 1, 0, NULL);
             uint32_t l = at(49, 0), r = at(50, 0);
             CHECK(((l >> 16) & 255) == 0 && ((l >> 8) & 255) == 0 && (l & 255) >= 252 && r == 0xff00ff00u,
@@ -601,8 +594,7 @@ static void short_gradient_transition(void) {
         for (int i = 0; i < 3; i++) {
             double locs_nh[] = { 0, .5, .5, .5 + dts[i], 1 };
             double rgba[] = { 0, 0, 1, 1,  0, 0, 1, 1,  0, 0, 0, 1,  1.008, 0, 0, 1,  1.008, 0, 0, 1 };
-            cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 100, 1);
-            screen_cr = cairo_create(sf); cairo_surface_destroy(sf);
+            begin_sized(100, 1);
             isim_path_gradient(2, 0, g, 5, locs_nh, rgba, 1, 0, NULL);
             CHECK(at(49, 0) == 0xff0000ffu && at(50, 0) == 0xffff0000u,
                   "near-hard stop collision dt=%.1e: %08x %08x", dts[i], at(49, 0), at(50, 0));
@@ -627,13 +619,11 @@ static void short_gradient_transition(void) {
         for (int i = 0; i < 4; i++) {
             double rgba[] = { .25, .062, 0, 1,  .75, .942, 1 + es[i], 1 };
             double g510[] = { .5, 0, 510.5, 0 }, g520[] = { .5, 0, 520.5, 0 };
-            cairo_surface_t *s1 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 512, 1);
-            screen_cr = cairo_create(s1); cairo_surface_destroy(s1);
+            begin_sized(512, 1);
             isim_path_gradient(2, 0, g510, 2, locs2, rgba, 1, 0, NULL);
             uint32_t p510 = at(505, 0);
             end();
-            cairo_surface_t *s2 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 522, 1);
-            screen_cr = cairo_create(s2); cairo_surface_destroy(s2);
+            begin_sized(522, 1);
             isim_path_gradient(2, 0, g520, 2, locs2, rgba, 1, 0, NULL);
             uint32_t p520 = at(515, 0);
             isim_path_gradient(2, 0, g520, 2, locs2, rgba, 1, 0, id_mat);
@@ -646,8 +636,7 @@ static void short_gradient_transition(void) {
             double e = pass == 0 ? .005 : pass == 1 ? .010 : .050;
             double rgba[] = { 0, 0, 0, 1,  1 + e, 0, 0, 1 };
             double g[] = { .5, 0, 80.5, 0 };
-            cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 82, 1);
-            screen_cr = cairo_create(sf); cairo_surface_destroy(sf);
+            begin_sized(82, 1);
             isim_path_gradient(2, 0, g, 2, locs2, rgba, 1, 0, NULL);
             isim_gfx_fill_rounded(0, 0, 82, 1, 0, (double[]){ 0, 0, 0, .5 });
             unsigned r = (at(80, 0) >> 16) & 255;
@@ -770,25 +759,28 @@ static void covers(void) {
 /* Large capsules that start to join do so alike in either order, also where only one of them eases into its end. */
 static void joined(void) {
     enum { W = 700, H = 700 };
-    uint32_t *px[2];
+    uint32_t *px[2] = { malloc(sizeof **px * W * H), malloc(sizeof **px * W * H) };
+    assert(px[0] && px[1]);
     for (int gap = 0; gap < 5; gap++) for (int side = 0; side < 2; side++) {
         for (int k = 0; k < 2; k++) {
-            px[k] = malloc(sizeof **px * W * H);
             for (int i = 0; i < W * H; i++) px[k][i] = i / W / 8 % 2 ? 0xff2060f0 : 0xfff0a030;
-            cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px[k], CAIRO_FORMAT_ARGB32, W, H, W * 4);
-            screen_cr = cairo_create(s);
+            begin_data(px[k], W, H, W);
             const double a[] = { 20, 20, 540, 300, 150 }, b[] = { 120, 321 + gap, 540, 300, 150 };
             double two[10];
             memcpy(two + (k ? 5 : 0), a, sizeof a); memcpy(two + (k ? 0 : 5), b, sizeof b);
             if (side) for (int i = 0; i < 10; i += 5) { double t = two[i]; two[i] = two[i + 1]; two[i + 1] = t; t = two[i + 2]; two[i + 2] = two[i + 3]; two[i + 3] = t; }
             isim_gfx_glass_shapes(2, two, NULL, NULL, 1 + gap, 4);
-            end(); cairo_surface_destroy(s);
+            end();
         }
         int differ = 0, worst = 0;
-        for (int i = 0; i < W * H; i++) for (int c = 0; c < 24; c += 8) { int d = abs((int)(px[0][i] >> c & 255) - (int)(px[1][i] >> c & 255)); differ += d > 0; worst = MAX(worst, d); }
-        CHECK(worst <= 1, "capsules %d apart, side %d: the order changes %d channels, up to %d", 1 + gap, side, differ, worst);
-        free(px[0]); free(px[1]);
+        for (int i = 0; i < W * H; i++) {
+            int d = max_rgb_delta(px[0][i], px[1][i]);
+            differ += d > 0;
+            worst = MAX(worst, d);
+        }
+        CHECK(worst <= 1, "capsules %d apart, side %d: the order changes %d pixels, up to %d", 1 + gap, side, differ, worst);
     }
+    free(px[0]); free(px[1]);
 }
 
 
@@ -834,8 +826,7 @@ static void shadow_paths(void) {
         int sz = rad > 100 ? 64 : N;
         uint32_t *a = malloc(sizeof *a * (size_t)sz * sz), *b = malloc(sizeof *b * (size_t)sz * sz);
         for (int pass = 0; pass < 2; pass++) {
-            cairo_surface_t *sf = cairo_image_surface_create_for_data((unsigned char *)(pass ? b : a), CAIRO_FORMAT_ARGB32, sz, sz, sz * 4);
-            screen_cr = cairo_create(sf);
+            begin_data(pass ? b : a, sz, sz, sz);
             cairo_set_source_rgb(cr, 0.9, 0.85, 0.8); cairo_paint(cr);
             if (pass) {
                 /* Exercise pool reuse: draw an earlier shadow, then an empty shadow, then the target shadow */
@@ -852,8 +843,7 @@ static void shadow_paths(void) {
             cairo_rectangle(cr, 20, 20, 24, 20); cairo_set_source_rgba(cr, 0, 0, 0, 1); cairo_fill(cr);
             if (pass) isim_gfx_pop_shadow_group(shade, rad, 2, 3);
             else isim_gfx_pop_group_shadow(shade, rad, 2, 3);
-            cairo_surface_flush(sf);
-            cairo_destroy(cr); screen_cr = NULL; cairo_surface_destroy(sf);
+            end();
         }
         int diffs = 0;
         for (int i = 0; i < sz * sz; i++) diffs += a[i] != b[i];
@@ -899,7 +889,7 @@ static void shadow_paths(void) {
     end();
     /* 3. Fractional clip and translucent target respect clip/alpha (fallback from direct in-place shade_exact) */
     begin(0xffffffff);
-    cairo_rectangle(cr, 20.5, 20.5, 40, 40); cairo_clip(cr);
+    clip_rect(20.5, 20.5, 40, 40);
     cairo_push_group(cr);
     cairo_rectangle(cr, 10, 10, 80, 80); cairo_set_source_rgba(cr, 0, 0, 0, 1); cairo_fill(cr);
     isim_gfx_pop_group_shadow((double[]){ 0, 0, 0, 0.5 }, 4, 0, 0);
@@ -908,8 +898,7 @@ static void shadow_paths(void) {
           "fractional clip shadow edge wrong: out=%08x edge=%08x in=%08x", outside, edge, inside);
     end();
     /* Translucent target */
-    screen_cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, N, N));
-    cairo_surface_destroy(cairo_get_target(cr));
+    begin_sized(N, N);
     cairo_push_group(cr);
     cairo_rectangle(cr, 30, 30, 40, 40); cairo_set_source_rgba(cr, 0, 0, 0, 1); cairo_fill(cr);
     isim_gfx_pop_group_shadow((double[]){ 0, 0, 0, 0.5 }, 4, 0, 0);
@@ -971,8 +960,7 @@ static void filtered_shadows(void) {
         begin(0xff000000);
         int mirror = n % 2;
         if (mirror) { cairo_translate(cr, N, N); cairo_scale(cr, -1, -1); }
-        cairo_rectangle(cr, 7, 4, N - 12, N - 13);
-        cairo_clip(cr);
+        clip_rect(7, 4, N - 12, N - 13);
         cairo_scale(cr, scale, scale);
         isim_gfx_push_group();
         cairo_rectangle(cr, 18 / scale, 31 / scale, 35 / scale, 65 / scale);
@@ -1050,8 +1038,7 @@ static void filtered_blurs(void) {
         int W = 73, H = 59;
         uint32_t *got = calloc((size_t)W * H, sizeof *got);
         uint32_t *ref = calloc((size_t)W * H, sizeof *ref);
-        cairo_surface_t *sg = cairo_image_surface_create_for_data((unsigned char *)got, CAIRO_FORMAT_ARGB32, W, H, W * 4);
-        screen_cr = cairo_create(sg);
+        begin_data(got, W, H, W);
         cairo_push_group(cr);
         cairo_set_source_rgba(cr, 0.8, 0.3, 0.1, 1); cairo_rectangle(cr, 18, 15, 21, 19); cairo_fill(cr);
         cairo_set_source_rgba(cr, 0.1, 0.6, 0.9, 0.7); cairo_rectangle(cr, 31, 21, 17, 23); cairo_fill(cr);
@@ -1059,8 +1046,7 @@ static void filtered_blurs(void) {
         v[20] = radii[ri];
         v[29] = opq ? 4 : 0;
         isim_gfx_pop_group_filtered(v, 1.0, 18, 15, 30, 29);
-        cairo_surface_flush(sg);
-        cairo_destroy(cr); screen_cr = NULL; cairo_surface_destroy(sg);
+        end();
 
         cairo_surface_t *sr = cairo_image_surface_create_for_data((unsigned char *)ref, CAIRO_FORMAT_ARGB32, W, H, W * 4);
         cairo_t *rc = cairo_create(sr);
@@ -1224,13 +1210,11 @@ static void tinted_groups(void) {
         for (size_t ti = 0; ti < sizeof tints / sizeof *tints; ti++) {
             memset(got, 0, (size_t)sz * sz * sizeof *got);
             memset(ref, 0, (size_t)sz * sz * sizeof *ref);
-            cairo_surface_t *sg = cairo_image_surface_create_for_data((unsigned char *)got, CAIRO_FORMAT_ARGB32, sz, sz, sz * 4);
-            screen_cr = cairo_create(sg);
+            begin_data(got, sz, sz, sz);
             cairo_push_group(cr);
             if (!shapes[si].empty) paint_tint_sample(cr, sz);
             isim_gfx_pop_group_tinted(tints[ti], shapes[si].alpha);
-            cairo_surface_flush(sg);
-            cairo_destroy(cr); screen_cr = NULL; cairo_surface_destroy(sg);
+            end();
 
             cairo_surface_t *sr = cairo_image_surface_create_for_data((unsigned char *)ref, CAIRO_FORMAT_ARGB32, sz, sz, sz * 4);
             cairo_t *rc = cairo_create(sr);
@@ -1292,7 +1276,7 @@ static void perspective_quads(void) {
         int diffs = 0, worst = 0;
         for (int i = 0; i < N * N; i++) if (got[i] != ref[i]) {
             diffs++;
-            for (int c = 0; c < 32; c += 8) worst = MAX(worst, abs((int)(got[i] >> c & 255) - (int)(ref[i] >> c & 255)));
+            worst = MAX(worst, max_argb_delta(got[i], ref[i]));
         }
         CHECK(diffs == 0, "draw_quad case %zu: %d differing pixels (max ch diff %d)", qi, diffs, worst);
     }
@@ -1341,8 +1325,7 @@ static void fill_exact_over_glass(void) {
                 : (before >> 8 * k & 255) / 255. * half_float(1 - half_float(tint[3])) + half_float(half_float(tint[2 - k]) * half_float(tint[3]));
             want |= (uint32_t)lround(255 * fmin(1, fmax(0, c))) << 8 * k;
         }
-        int worst = 0;
-        for (int k = 0; k < 3; k++) worst = MAX(worst, abs((int)(after >> 8 * k & 255) - (int)(want >> 8 * k & 255)));
+        int worst = max_rgb_delta(after, want);
         CHECK(worst <= 1 && (after >> 24) == 255 && at(2, 2) == bgs[bi] && (!tiny || at(25, 25) == beside),
               "fill_exact bg=%d tiny=%d: got=%08x want=%08x corner=%08x", bi, tiny, after, want, at(2, 2));
         end();
@@ -1410,12 +1393,11 @@ static void shadow_blur_bounds(void) {
         int pad = 3 * r + 2, sz = 40;
         uint32_t *got = calloc((size_t)sz * sz, sizeof *got);
         for (int i = 0; i < sz * sz; i++) got[i] = 0xffffffffu;
-        cairo_surface_t *sf = cairo_image_surface_create_for_data((unsigned char *)got, CAIRO_FORMAT_ARGB32, sz, sz, sz * 4);
-        screen_cr = cairo_create(sf);
+        begin_data(got, sz, sz, sz);
         cairo_push_group(cr);
         cairo_rectangle(cr, 12, 11, rw, rh); cairo_set_source_rgba(cr, 0, 0, 0, 1); cairo_fill(cr);
         isim_gfx_pop_group_shadow((double[]){ 0, 0, 0, 1.0 }, rad, 0, 0);
-        cairo_surface_flush(sf); cairo_destroy(cr); screen_cr = NULL; cairo_surface_destroy(sf);
+        end();
 
         int W = rw + 2 * pad, H = rh + 2 * pad;
         uint8_t *a8 = calloc((size_t)W * H, 1);
@@ -1444,13 +1426,12 @@ static void filtered_color_matrix(void) {
         v[10] = -0.05; v[11] = 0.20; v[12] = 0.80; v[14] = 0.12;
         v[18] = 0.90; v[19] = bias ? 0.25 : 0.0;
         v[29] = 1;
-        cairo_surface_t *sg = cairo_image_surface_create_for_data((unsigned char *)got, CAIRO_FORMAT_ARGB32, W, H, W * 4);
-        screen_cr = cairo_create(sg);
+        begin_data(got, W, H, W);
         cairo_push_group(cr);
         cairo_set_source_rgba(cr, 0.9, 0.3, 0.2, 1.0); cairo_rectangle(cr, 12, 10, 20, 18); cairo_fill(cr);
         cairo_set_source_rgba(cr, 0.2, 0.7, 0.95, 0.55); cairo_rectangle(cr, 24, 18, 22, 20); cairo_fill(cr);
         isim_gfx_pop_group_filtered(v, 1.0, 12, 10, 34, 28);
-        cairo_surface_flush(sg); cairo_destroy(cr); screen_cr = NULL; cairo_surface_destroy(sg);
+        end();
 
         cairo_surface_t *sr = cairo_image_surface_create_for_data((unsigned char *)ref, CAIRO_FORMAT_ARGB32, W, H, W * 4);
         cairo_t *rc = cairo_create(sr);
@@ -1496,10 +1477,8 @@ static void translucent_fills(void) {
             /* The two ends of a nonuniform row can be identical. */
             px[5][width - 1] = px[5][2];
             memcpy(before, px, sizeof px);
-            cairo_surface_t *s = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_ARGB32, W, H, S * 4);
-            screen_cr = cairo_create(s);
-            cairo_rectangle(cr, 2, 1, width - 2, H - 2);
-            cairo_clip(cr);
+            begin_data(&px[0][0], W, H, S);
+            clip_rect(2, 1, width - 2, H - 2);
             const double *rgba = colours[c];
             if (hole) {
                 cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
@@ -1508,7 +1487,7 @@ static void translucent_fills(void) {
                 isim_path_fill(rgba);
                 CHECK(cairo_has_current_point(cr), "lost the preserved path");
             } else isim_gfx_fill_rounded(2, 1, width - 2, H - 2, 0, rgba);
-            cairo_surface_flush(s);
+            end();
             double part = half_float(rgba[3]), rest = half_float(1 - part);
             int diffs = 0;
             for (int y = 0; y < H; y++) for (int x = 0; x < S; x++) {
@@ -1526,7 +1505,6 @@ static void translucent_fills(void) {
                 }
             }
             CHECK(!diffs, "translucent fill %zu, hole %d, width %d: %d errors", c, hole, width, diffs);
-            end(); cairo_surface_destroy(s);
         }
 }
 
@@ -1551,8 +1529,7 @@ static void translucent_gradient(void) {
     const uint32_t bg[] = { 0xffffffff, 0xff808080, 0xff000000, 0x80602040, 0 };
     for (int vertical = 0; vertical < 2; vertical++) for (int whole = 0; whole < 2; whole++) for (int split = 0; split < 2; split++) {
         begin(0xff123456);
-        cairo_rectangle(cr, 5, 7, 44, 40);
-        cairo_clip(cr);
+        clip_rect(5, 7, 44, 40);
         cairo_push_group(cr);
         cairo_surface_t *group = cairo_get_group_target(cr);
         int w, h, stride;
@@ -1626,8 +1603,7 @@ static void sampled_gradient_cover(void) {
         double g[] = {45, 60, 645, shape == 1 ? 60 : 120};
         if (pane) isim_gfx_glass_ground(0, 0, N, N, 0, (float[]){0, 0, -.2f}, 1, 1);
         else {
-            cairo_rectangle(cr, 7, 11, 106, 96);
-            cairo_clip(cr);
+            clip_rect(7, 11, 106, 96);
             cairo_push_group(cr);
             isim_path_gradient(2, 0, g, 2, loc, black, 1, 0, NULL);
         }
@@ -1666,8 +1642,7 @@ static void gradient_history(void) {
     const double wide[] = { -.20, .5, .5, 1, -.20, .5, .5, 1 };
     const double ink[] = { .25, .5, 1.1, .25, .75, .5, 1.1, .75 };
     begin(0xff808080);
-    cairo_rectangle(cr, 7, 11, 100, 96);
-    cairo_clip(cr);
+    clip_rect(7, 11, 100, 96);
     cairo_push_group(cr);
     isim_path_gradient(2, 0, g, 2, locs, wide, 1, 0, NULL);
     isim_gfx_fill_rounded(10, 15, 36, 90, 0, (double[]){ 0, .5, .5, 1 });
@@ -1813,8 +1788,7 @@ static void sparse_groups(void) {
         isim_path_gradient(0, 0, (double[]){0, 0, N, 0}, 2, (double[]){0, 1}, stops, 1, 0, NULL);
         cairo_new_path(cr);
         uint32_t background = at(0, 0);
-        cairo_rectangle(cr, 7, 11, 89, 83);
-        cairo_clip(cr);
+        clip_rect(7, 11, 89, 83);
         isim_gfx_push_group();
         int w, h, stride;
         cairo_surface_t *group = cairo_get_group_target(cr);
@@ -1862,8 +1836,7 @@ static void material_ink(void) {
         uint32_t ref[3];
         for (int nested = 0; nested <= 1; nested++) {
             begin(sky);
-            cairo_rectangle(cr, 7, 8, 103, 99);
-            cairo_clip(cr);
+            clip_rect(7, 8, 103, 99);
             if (nested) isim_gfx_push_group();
             if (wash) {
                 cairo_set_source_rgba(cr, .93, .37, .09, wash == 1 ? .4 : 1);
@@ -1872,11 +1845,9 @@ static void material_ink(void) {
             /* The same mask crosses a second colour in the same layer. */
             cairo_set_source_rgb(cr, .24, .57, .31);
             cairo_rectangle(cr, 55, 27, 17, 30); cairo_fill(cr);
-            cairo_rectangle(cr, 23, 12, 76, 75);
-            cairo_clip(cr);
+            clip_rect(23, 12, 76, 75);
             if (nested) isim_gfx_push_group();
-            cairo_rectangle(cr, 31, 23, 52, 39);
-            cairo_clip(cr);
+            clip_rect(31, 23, 52, 39);
             uint32_t before = at(32, 24);
             if (!nested) {
                 ref[0] = 0xff000000u | (~before & 0xffffff);
@@ -1928,13 +1899,11 @@ static void material_art(void) {
     const uint32_t art[] = { 0x99242428, 0x99994203, 0x99282828, 0xff3c3c43, 0xffffffff, 0, 0x4c121214 };
     double v[32] = { 0 };
     v[4] = 1; v[18] = 1 / .6; v[29] = 2; v[30] = 0x013c3c43;
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-    screen_cr = cairo_create(s);
-    cairo_surface_destroy(s);
+    begin_sized(W, H);
     cairo_set_source_rgb(cr, .2, .45, .8); cairo_paint(cr);
-    cairo_rectangle(cr, 7, 5, W - 11, H - 6); cairo_clip(cr);
+    clip_rect(7, 5, W - 11, H - 6);
     isim_gfx_push_group();
-    cairo_rectangle(cr, 27, 17, W - 56, 8); cairo_clip(cr);
+    clip_rect(27, 17, W - 56, 8);
     isim_gfx_push_group();
     int w, h, stride;
     cairo_surface_t *g = cairo_get_group_target(cr);
@@ -1963,8 +1932,7 @@ static void material_intrinsic(void) {
     for (int offset = 0; offset <= 1; offset++) {
         begin(0xff004080);
         if (offset) {
-            cairo_rectangle(cr, 8, 7, N - 14, N - 22);
-            cairo_clip(cr);
+            clip_rect(8, 7, N - 14, N - 22);
             cairo_translate(cr, 17, 19);
         }
         isim_gfx_push_group();
@@ -2058,8 +2026,7 @@ static void perceptual_texture(void) {
         int kind = g == 3 ? 0 : g;
         begin(0xff203040);
         if (clip) {
-            cairo_rectangle(cr, 21, 13, 77, 96);
-            cairo_clip(cr);
+            clip_rect(21, 13, 77, 96);
             cairo_push_group(cr);
         }
         cairo_translate(cr, -.375, 4.125);
@@ -2121,8 +2088,7 @@ static void perceptual_texture(void) {
             c[4*i+3] = 1;
         }
         begin(0);
-        cairo_rectangle(cr, N/2 - 4, N/2 - 4, 8, 8);
-        cairo_clip(cr);
+        clip_rect(N/2 - 4, N/2 - 4, 8, 8);
         if (masked) cairo_arc(cr, N/2, N/2, N/3, 0, 2*M_PI);
         else cairo_rectangle(cr, 8, 8, N - 16, N - 16);
         isim_path_gradient(0, 0, axis, tagged ? 5 : 3, stops, c, tagged ? 5 | (2 << 3) : 1, 0, NULL);
@@ -2172,11 +2138,9 @@ static void masked_card_resize(void) {
         uint32_t expected[Span*Span], bottom = 0;
         for (int pass = 0; pass < (large ? 3 : 6); pass++) {
             int h = Edge + (pass != 0), group = pass == 3 || pass == 5;
-            screen_cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Edge, h));
-            cairo_surface_destroy(cairo_get_target(cr));
+            begin_sized(Edge, h);
             if (group) {
-                cairo_rectangle(cr, 71, 65, 274, 287);
-                cairo_clip(cr);
+                clip_rect(71, 65, 274, 287);
                 cairo_push_group(cr);
             }
             cairo_set_source_rgb(cr, 1, 1, 1);
@@ -2227,12 +2191,10 @@ static void gradient_resize(void) {
         const double colors[] = {.05, .82, .12, a, -.11, .51, .66, a, .07, .12, .97, a,
                                  .05, .82, .12, a, .07, .12, .97, a};
         for (int pass = 0; pass < 3; pass++) {
-            screen_cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Edge, Edge + 8));
-            cairo_surface_destroy(cairo_get_target(cr));
+            begin_sized(Edge, Edge + 8);
             int left = (Edge - Columns)/2, top = (Edge - Rows)/2;
             if (pass == 2) {
-                cairo_rectangle(cr, left, top, Columns, Rows);
-                cairo_clip(cr);
+                clip_rect(left, top, Columns, Rows);
                 cairo_push_group(cr);
             }
             cairo_rectangle(cr, 0, 0, Edge, Edge + (pass != 0));
@@ -2274,11 +2236,9 @@ static void large_gradient_redraw(void) {
         const double sweep[] = {w/4, h/4, -M_PI/2, 3*M_PI/2};
         int sampled = 0;
         for (int pass = 0; pass < 3; pass++) {
-            screen_cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h));
-            cairo_surface_destroy(cairo_get_target(cr));
+            begin_sized(w, h);
             if (pass) {
-                cairo_rectangle(cr, left, top, Columns, Rows);
-                cairo_clip(cr);
+                clip_rect(left, top, Columns, Rows);
                 if (pass == 2) cairo_push_group(cr);
             }
             cairo_scale(cr, 2, 2);
@@ -2324,11 +2284,9 @@ static void fractional_gradient_grid(void) {
     const double shifts[] = {0, 1./4096, .25, .5, .75, -.75};
     struct glass_wide ref[sizeof shifts / sizeof *shifts];
     for (int pass = 0; pass < 2; pass++) {
-        screen_cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 2048, 2048 + pass));
+        begin_sized(2048, 2048 + pass);
         cairo_surface_t *src = cairo_get_target(cr);
-        cairo_surface_destroy(src);
-        cairo_rectangle(cr, 960, 896, 128, 128);
-        cairo_clip(cr);
+        clip_rect(960, 896, 128, 128);
         isim_path_gradient(2, 2, sweep, 5, loc, colors, 5 | (2 << 3), 0, NULL);
         for (size_t i = 0; i < sizeof shifts / sizeof *shifts; i++) {
             cairo_surface_t *to = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 64, 64);
@@ -2369,8 +2327,7 @@ static void texture_repaint(void) {
             begin(0xff263645);
             rgba[4] = -edge[j];
             if (clip) {
-                cairo_rectangle(cr, 19, 19, N - 38, N - 38);
-                cairo_clip(cr);
+                clip_rect(19, 19, N - 38, N - 38);
                 cairo_push_group(cr);
             }
             cairo_rectangle(cr, 8, 8, N - 16, N - 16);
@@ -2411,10 +2368,7 @@ static void texture_coverage(void) {
             for (int part = 0; part < 2; part++) {
                 begin(0);
                 cairo_push_group(cr);
-                if (part) {
-                    cairo_rectangle(cr, 7, 15, span - 13, 8);
-                    cairo_clip(cr);
-                }
+                if (part) clip_rect(7, 15, span - 13, 8);
                 isim_path_gradient(2, 0, axis, 5, loc, colors, 5 | (2 << 3), 0, NULL);
                 for (int x = 0; x < span; x++) {
                     uint32_t p = at(x, 18);
@@ -2459,10 +2413,7 @@ static void sustained_highlight(void) {
                 c[4*n + 3] = a + t*(1-a);
             }
             begin(0xff304050);
-            if (j == 4) {
-                cairo_rectangle(cr, 9, 7, N - 18, N - 14);
-                cairo_clip(cr);
-            }
+            if (j == 4) clip_rect(9, 7, N - 18, N - 14);
             isim_path_gradient(2, 0, g, 5, loc, c, 5 | (2 << 3), 0, NULL);
             int jump = 0;
             for (int x = 9; x < N - 9; x++) {
@@ -2576,7 +2527,7 @@ static void sweep_stroke(void) {
         for (int pass = 0; pass < 4; pass++) {
             int part = pass & 1, mirror = pass & 2, errors = 0, peak = 0;
             begin(0xff00ff00);
-            if (part) { cairo_rectangle(cr, 22, 14, 91, 97); cairo_clip(cr); }
+            if (part) clip_rect(22, 14, 91, 97);
             cairo_push_group(cr);
             cairo_translate(cr, 60, 60);
             if (mirror) cairo_scale(cr, -1, 1);
@@ -2642,8 +2593,7 @@ static void masked_opacity(void) {
         if (direction == 2) { g[0] = -215; g[1] = -215; g[2] = 370; g[3] = 370; }
         for (int pass = 0; pass < 4; pass++) {
             begin(0x123456);
-            cairo_rectangle(cr, L, T, W, H);
-            cairo_clip(cr);
+            clip_rect(L, T, W, H);
             cairo_push_group(cr);
             cairo_surface_t *s = cairo_get_group_target(cr);
             int w,h,stride;
@@ -2659,7 +2609,7 @@ static void masked_opacity(void) {
                     px[y*stride+x] = bg[(x+y)&3];
                 cairo_surface_mark_dirty(s);
             }
-            if (pass == 3) { cairo_rectangle(cr, 21, 16, 41, 59); cairo_clip(cr); }
+            if (pass == 3) clip_rect(21, 16, 41, 59);
             cairo_scale(cr, 2, 2);
             cairo_arc(cr, 28.25, 28.75, 20.375, 0, 2*M_PI);
             if (pass == 1) { cairo_set_source_rgb(cr, 1,1,1); cairo_fill(cr); }
@@ -2707,7 +2657,7 @@ static void unrelated_gradient(void) {
             CHECK(w && w->n, "wide background was not retained");
             cairo_new_path(cr);
         }
-        if (pass == 2) { cairo_rectangle(cr, 9, 50, N-18, 30); cairo_clip(cr); }
+        if (pass == 2) clip_rect(9, 50, N - 18, 30);
         cairo_rectangle(cr, .25, 40.25, N-.5, 60);
         isim_path_gradient(0, 0, g, 3, t, over, 5, 0, NULL);
         int errors = 0;
@@ -2807,7 +2757,7 @@ static void gradient_overlap(void) {
         for (int pass = 0; pass < 3; pass++) {
             begin(0xffffffff);
             glass_ground_clear();
-            if (pass == 2) { cairo_rectangle(cr, 36, 36, 48, 48); cairo_clip(cr); }
+            if (pass == 2) clip_rect(36, 36, 48, 48);
             int h = 18 + (pass != 0);
             if (pane) {
                 if (pass != 2) isim_gfx_glass_ground(0, 0, N, h, 0, (float[]){.1f, 0, 0}, 1, 1);
@@ -2849,7 +2799,7 @@ static void short_diagonal(void) {
             double r = (512 + (pass ? -1e-6 : 1e-6)) / sqrt(8.);
             double g[] = {60-r, 60-r, 60+r, 60+r};
             begin(0xffffffff);
-            if (pass == 2) { cairo_rectangle(cr, 52, 52, 16, 16); cairo_clip(cr); }
+            if (pass == 2) clip_rect(52, 52, 16, 16);
             isim_path_gradient(2, 0, g, 5, loc, colors, 5 | (2 << 3), 0, NULL);
             int peak = 0;
             for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {

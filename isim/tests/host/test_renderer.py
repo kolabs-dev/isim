@@ -47,5 +47,11 @@ def test_renderer(renderer, name, tmp_path, device_data):
         (tmp_path / "share").mkdir()
         (tmp_path / "share/fonts").symlink_to(fonts)
         env["EXPECT_UI_FACES"] = "1"
-    for version in (("26.0", "27.0", "27.3.1") if name in ("clip", "composite", "glass") else ("26.0",)):
-        subprocess.run([exe], env=dict(env, ISIM_OS_VERSION=version), check=True)
+    subprocess.run([exe], env=env, check=True)
+    if name in ("clip", "composite", "glass"):
+        # Early iOS 27 shades the inner rim. Sweep each style once.
+        subprocess.run([exe], env=dict(env, ISIM_OS_VERSION="27.0"), check=True)
+    if name == "glass":
+        # The rim returns to the iOS 26 profile at 27.3.1. Check both sides of that boundary.
+        for version in ("27.3.0", "27.3.1"):
+            subprocess.run([exe, "--rim-only"], env=dict(env, ISIM_OS_VERSION=version), check=True)

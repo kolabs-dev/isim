@@ -64,39 +64,44 @@ static void check_symbol_metrics(void) {
             }
         isim_image_free(id);
     }
-
-    /* Additional iPhone measurements at fractional sizes and intermediate
-       weights. The first two share a four-pixel vertical margin with 14 pt. */
-    int circle = isim_image_symbol("circle", &w, &h), share = isim_image_symbol("square.and.arrow.up", &w, &h);
-    assert(isim_image_symbol_size(circle, 13.5, 4, 2, size));
-    assert(lround(size[0] * 3) == 49 && lround(size[1] * 3) == 49 && lround(size[2] * 3) == 10);
-    assert(isim_image_symbol_size(share, 13.5, 4, 2, size));
-    assert(lround(size[0] * 3) == 46 && lround(size[1] * 3) == 56 && lround(size[2] * 3) == 10);
-    assert(isim_image_symbol_size(share, 42, 4, 2, size));
-    assert(lround(size[2] * 3) == 30);
-    assert(isim_image_symbol_size(circle, 32, 5, 2, size));
-    assert(lround(size[1] * 3) == 113 && lround(size[2] * 3) == 23);
-    isim_image_free(share);
-    isim_image_free(circle);
-
-    /* The advance next to text at small and large scale, outside the table. */
-    int heart = isim_image_symbol("heart", &w, &h);
-    assert(isim_image_symbol_size(heart, 21, 4, 1, size) && lround(size[0] * 3) == 61);
-    assert(isim_image_symbol_size(heart, 29, 4, 3, size) && lround(size[0] * 3) == 136);
-    isim_image_free(heart);
+    /* Further iPhone measurements at 3x. Width, height and baseline are in
+       pixels. Zero means we only measured the other dimensions here. */
+    static const struct { const char *name; double pt; int weight, scale, px[3]; } cases[] = {
+        /* Fractional sizes and intermediate weights. The first two share
+           a four-pixel vertical margin with 14 pt. */
+        { "circle", 13.5, 4, 2, { 49, 49, 10 } }, { "square.and.arrow.up", 13.5, 4, 2, { 46, 56, 10 } },
+        { "square.and.arrow.up", 42, 4, 2, { 0, 0, 30 } }, { "circle", 32, 5, 2, { 0, 113, 23 } },
+        /* The advance next to text at small and large scale, outside the table. */
+        { "heart", 21, 4, 1, { 61 } }, { "heart", 29, 4, 3, { 136 } },
+        /* Advances beside text. The 28 pt case is checked in every rounding mode below. */
+        { "tram.fill", 33, 4, 2, { 106 } }, { "tram.fill", 40, 4, 2, { 129 } },
+        { "tram.fill", 47, 4, 2, { 152 } }, { "tram.fill", 53, 4, 2, { 171 } },
+        /* Both bearings count toward the height a symbol contributes to a row. */
+        { "location.fill", 15, 4, 2, { 0, 52 } }, { "location", 17, 4, 2, { 0, 58 } }, { "location.fill", 22, 7, 2, { 0, 82 } },
+        { "seal", 15, 4, 2, { 0, 60 } }, { "tag", 15, 4, 2, { 0, 58 } }, { "cloud.sun.fill", 15, 4, 2, { 0, 55 } },
+        { "wind", 22, 4, 2, { 0, 70 } }, { "tv.fill", 22, 4, 2, { 0, 77 } }, { "lightbulb.fill", 22, 4, 2, { 0, 87 } },
+        { "music.note", 22, 4, 2, { 0, 78 } },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        int id = isim_image_symbol(cases[i].name, &w, &h);
+        assert(id && isim_image_symbol_size(id, cases[i].pt, cases[i].weight, cases[i].scale, size));
+        for (int k = 0; k < 3; k++) {
+            int expected = cases[i].px[k];
+            if (!expected || lround(size[k] * 3) == expected) continue;
+            static const char *const dimension[] = { "width", "height", "baseline" };
+            fprintf(stderr, "%s at %g pt, weight %d, scale %d: %s %g px, expected %d\n",
+                    cases[i].name, cases[i].pt, cases[i].weight, cases[i].scale, dimension[k], size[k] * 3, expected);
+            abort();
+        }
+        isim_image_free(id);
+    }
 }
 
-/* Regular symbol widths in pixels at 3x, measured from the start of the text beside the image
-   in an HStack. The two side bearings can move the text either way from a scaled image width. */
+/* Both side bearings contribute to the advance of a symbol next to text in an HStack. */
 static void check_symbol_widths(void) {
-    static const int samples[][2] = { {28, 89}, {33, 106}, {40, 129}, {47, 152}, {53, 171} };
     double w, h, box[3];
     int id = isim_image_symbol("tram.fill", &w, &h);
     assert(id);
-    for (size_t i = 0; i < sizeof samples / sizeof *samples; i++) {
-        assert(isim_image_symbol_size(id, samples[i][0], 4, 2, box));
-        assert(lround(box[0] * 3) == samples[i][1]);
-    }
     /* At 23 pt, the semibold ink needs 62 pixels plus two 9-pixel bearings.
        Check the interpolated weights too, across changes in those bearings. */
     assert(isim_image_symbol_size(id, 23, 6, 2, box) && fabs(box[0] * 3 - 80) < 1e-6);
@@ -204,31 +209,25 @@ static int check_ink_inside(int id, int style, int density, int cols, int rows) 
 }
 
 static void check_fitted_bounds(void) {
-    /* A wider or taller destination only adds empty space around a circle.
-       Check the ink as well as the bounds so clipping cannot hide an oversized ring. */
-    const char *round_marks[] = { "circle", "clock", "checkmark.circle.fill", "ellipsis.circle", "ellipsis.circle.fill" };
-    for (size_t i = 0; i < sizeof round_marks / sizeof *round_marks; ++i) {
+    static const struct { const char *name; int round; } resized[] = {
+        { "circle", 1 }, { "clock", 1 }, { "checkmark.circle.fill", 1 }, { "ellipsis.circle", 1 }, { "ellipsis.circle.fill", 1 },
+        /* These use measured, non-square boxes, even when the rounded width
+           and height happen to agree at a particular point size or weight. */
+        { "ellipsis", 0 }, { "minus", 0 }, { "gift", 0 }, { "heart.fill", 0 }, { "bolt", 0 },
+    };
+    for (size_t i = 0; i < sizeof resized / sizeof *resized; ++i) {
         double w, h;
-        int id = isim_image_symbol(round_marks[i], &w, &h);
+        int id = isim_image_symbol(resized[i].name, &w, &h);
         int style = 4 | (2 << 8) | (17 * 32 << 10);
         assert(id);
         int square = check_ink_inside(id, style, 2, 48, 48);
-        int wide = check_ink_inside(id, style, 2, 96, 48);
-        int tall = check_ink_inside(id, style, 2, 48, 96);
-        assert(abs(wide - square) < 255 && abs(tall - square) < 255);
-        check_ink_inside(id, style, 2, 96, 6);
-        check_ink_inside(id, style, 2, 6, 96);
-        isim_image_free(id);
-    }
-    /* These use measured, non-square boxes, even when the rounded width
-       and height happen to agree at a particular point size or weight. */
-    const char *resized[] = { "ellipsis", "minus", "gift", "heart.fill", "bolt" };
-    for (size_t i = 0; i < sizeof resized / sizeof *resized; ++i) {
-        double w, h;
-        int id = isim_image_symbol(resized[i], &w, &h);
-        int style = 4 | (2 << 8) | (17 * 32 << 10);
-        assert(id);
-        check_ink_inside(id, style, 2, 48, 48);
+        if (resized[i].round) {
+            /* A wider or taller destination only adds empty space around a circle.
+               Check the ink as well as the bounds so clipping cannot hide an oversized ring. */
+            int wide = check_ink_inside(id, style, 2, 96, 48);
+            int tall = check_ink_inside(id, style, 2, 48, 96);
+            assert(abs(wide - square) < 255 && abs(tall - square) < 255);
+        }
         check_ink_inside(id, style, 2, 96, 6);
         check_ink_inside(id, style, 2, 6, 96);
         isim_image_free(id);
@@ -280,19 +279,6 @@ static void check_symbol_rounding(void) {
     double w, h, box[3];
     int tram = isim_image_symbol("tram.fill", &w, &h), chevron = isim_image_symbol("chevron.down", &w, &h);
     assert(tram && chevron);
-    /* Heights include both bearings. A row can get its height from the
-       symbol rather than the adjacent label, especially at bold weights. */
-    static const struct { const char *name; int pt, weight, pixels; } heights[] = {
-        { "location.fill", 15, 4, 52 }, { "location", 17, 4, 58 }, { "location.fill", 22, 7, 82 },
-        { "seal", 15, 4, 60 }, { "tag", 15, 4, 58 }, { "cloud.sun.fill", 15, 4, 55 },
-        { "wind", 22, 4, 70 }, { "tv.fill", 22, 4, 77 }, { "lightbulb.fill", 22, 4, 87 }, { "music.note", 22, 4, 78 },
-    };
-    for (size_t i = 0; i < sizeof heights / sizeof *heights; ++i) {
-        int id = isim_image_symbol(heights[i].name, &w, &h);
-        assert(id && isim_image_symbol_size(id, heights[i].pt, heights[i].weight, 2, box));
-        assert(lround(box[1] * 3) == heights[i].pixels);
-        isim_image_free(id);
-    }
     int saved = fegetround();
     const int modes[] = { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO };
     for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
