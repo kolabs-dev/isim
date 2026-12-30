@@ -51,4 +51,8 @@ NS_SWIFT_UI_ACTOR
 /* isim: the simulated device's marketing name ("iPhone 15") */
 @property (nonatomic, readonly, strong) NSString *_isim_deviceName;
 @end
+
+static inline UIUserInterfaceIdiom UI_USER_INTERFACE_IDIOM(void) API_DEPRECATED("Use -[UIDevice userInterfaceIdiom] directly.", ios(2.0, 13.0)) {
+    return UIDevice.currentDevice.userInterfaceIdiom;
+}
 NS_ASSUME_NONNULL_END
