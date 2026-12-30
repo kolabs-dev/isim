@@ -65,7 +65,7 @@ struct rt_class {
     struct method_list_t **cat_lists; int ncat, catcap;
     struct protocol_list_t **cat_protos; int ncatp;
     void **cat_props; int ncatprops;           /* categories' instance property lists (class_getProperty) */
-    IMP cxx_destruct;
+    IMP cxx_construct, cxx_destruct;
     int swift_inited;                          /* RO_HAS_SWIFT_INITIALIZER: the Swift metadata initializer ran */
 };
 
@@ -194,7 +194,7 @@ static IMP lookup_nofail(Class cls, SEL sel) {
 
 /* ================= +initialize ================= */
 static SEL s_initialize, s_load, s_alloc, s_init, s_new, s_retain, s_release, s_autorelease, s_dealloc,
-           s_class, s_isKindOfClass, s_respondsToSelector, s_copy, s_mutableCopy, s_cxx_destruct;
+           s_class, s_isKindOfClass, s_respondsToSelector, s_copy, s_mutableCopy, s_cxx_construct, s_cxx_destruct;
 static void slide_ivars(Class c);
 /* A Swift class whose metadata is completed at run time (resilient layout: library evolution) carries its Swift
  * metadata initializer after its class_ro_t (RO_HAS_SWIFT_INITIALIZER). Swift runs it through the class's metadata
@@ -432,6 +432,7 @@ static void realize(Class c) {
     intern_method_list(ro_of(c)->base_methods);
     intern_method_list(ro_of(c->isa)->base_methods);
     if (c->isa->superclass && !c->isa->superclass->rt) rt_attach(c->isa->superclass, c->isa->superclass); /* root meta -> root class */
+    c->rt->cxx_construct = find_in_list(ro_of(c)->base_methods, s_cxx_construct);
     c->rt->cxx_destruct = find_in_list(ro_of(c)->base_methods, s_cxx_destruct);
     c->rt->realized = c->isa->rt->realized = 1;
     const char *name = class_name_of(c);
@@ -551,7 +552,8 @@ static void rt_init_once(void) {
     s_release = sel_intern("release"); s_autorelease = sel_intern("autorelease"); s_dealloc = sel_intern("dealloc");
     s_class = sel_intern("class"); s_isKindOfClass = sel_intern("isKindOfClass:");
     s_respondsToSelector = sel_intern("respondsToSelector:"); s_copy = sel_intern("copy");
-    s_mutableCopy = sel_intern("mutableCopy"); s_cxx_destruct = sel_intern(".cxx_destruct");
+    s_mutableCopy = sel_intern("mutableCopy");
+    s_cxx_construct = sel_intern(".cxx_construct"); s_cxx_destruct = sel_intern(".cxx_destruct");
     protocol_class_init();
 }
 
@@ -1069,7 +1071,6 @@ struct rt_method **class_copyMethodList(Class c, unsigned int *outCount) {
 ptrdiff_t ivar_getOffset(struct ivar_t *v) { return v && v->offset ? *v->offset : 0; }
 const char *ivar_getName(struct ivar_t *v) { return v ? v->name : NULL; }
 const char *ivar_getTypeEncoding(struct ivar_t *v) { return v ? v->type : NULL; }
-id objc_constructInstance(Class c, void *bytes) { if (!c || !bytes) return NULL; id o = bytes; o->isa = c; return o; }
 int object_isClass(id o) { return o && o->isa && is_meta(o->isa); }
 
 /* Swift registers runtime-instantiated classes (generic/resilient class metadata) through this. */
@@ -1237,11 +1238,28 @@ id objc_loadWeak(id *loc) { return objc_autorelease(objc_loadWeakRetained(loc));
 void objc_copyWeak(id *dst, id *src) { id o = objc_loadWeakRetained(src); objc_initWeak(dst, o); objc_release(o); }
 void objc_moveWeak(id *dst, id *src) { objc_copyWeak(dst, src); objc_destroyWeak(src); }
 
+static void destruct_ivars(id o, Class c) {
+    for (; c; c = c->superclass)
+        if (c->rt && c->rt->cxx_destruct) ((void (ISIM_GUEST_CALLBACK *)(id, SEL))c->rt->cxx_destruct)(o, s_cxx_destruct);
+}
+static id construct_ivars(id o, Class c) {
+    while (c && (!c->rt || !c->rt->cxx_construct)) c = c->superclass;
+    if (!c) return o;
+    if (!construct_ivars(o, c->superclass)) return NULL;
+    if (((id (ISIM_GUEST_CALLBACK *)(id, SEL))c->rt->cxx_construct)(o, s_cxx_construct)) return o;
+    destruct_ivars(o, c->superclass);
+    return NULL;
+}
+ISIM_GUEST_ABI id objc_constructInstance(Class c, void *bytes) {
+    if (!c || !bytes) return NULL;
+    id o = bytes;
+    o->isa = c;
+    return construct_ivars(o, c);
+}
 void *objc_destructInstance(id o) {
     if (!o) return o;
     objc_removeAssociatedObjects(o);
-    for (Class c = o->isa; c; c = c->superclass)
-        if (c->rt && c->rt->cxx_destruct) ((void (*)(id, SEL))c->rt->cxx_destruct)(o, s_cxx_destruct);
+    destruct_ivars(o, o->isa);
     pthread_mutex_lock(&rr_lock);
     struct rcent *e = rc_find(o, 0);
     if (e) { for (int i = 0; i < e->nweak; i++) *e->weak[i] = NULL; rc_erase(e); }
@@ -1249,10 +1267,10 @@ void *objc_destructInstance(id o) {
     return o;
 }
 id object_dispose(id o) { if (o) { objc_destructInstance(o); free(o); } return NULL; }
-id class_createInstance(Class c, size_t extra) {
+ISIM_GUEST_ABI id class_createInstance(Class c, size_t extra) {
     if (!c) return NULL;
     id o = calloc(1, ro_of(c)->instance_size + extra);
-    o->isa = c;
+    if (!objc_constructInstance(c, o)) { free(o); return NULL; }
     return o;
 }
 
