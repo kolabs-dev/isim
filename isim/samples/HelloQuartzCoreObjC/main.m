@@ -13,7 +13,27 @@
 static int failures, checks;
 #define CHECK(cond) do { checks++; if (cond) printf("qc PASS  %s\n", #cond); else { failures++; printf("qc FAIL  %s  (line %d)\n", #cond, __LINE__); } fflush(stdout); } while (0)
 
+@interface QCLayoutView : UIView
+@property (nonatomic) int layerLayouts, viewLayouts;
+@end
+@implementation QCLayoutView
+- (void)layoutSublayersOfLayer:(CALayer *)layer {
+    if (layer == self.layer) _layerLayouts++;
+    [super layoutSublayersOfLayer:layer];
+}
+- (void)layoutSubviews { _viewLayouts++; }
+@end
+
 static void test_layers(void) {
+    QCLayoutView *view = [QCLayoutView new];
+    [view layoutIfNeeded];
+    CHECK(view.layerLayouts == 1 && view.viewLayouts == 1);
+    view.frame = CGRectMake(0, 0, 200, 100);
+    [view.layer setNeedsLayout];
+    [view layoutIfNeeded];
+    [view.layer layoutIfNeeded];
+    CHECK(view.layerLayouts == 2 && view.viewLayouts == 2);
+
     CALayer *root = [CALayer layer];
     root.frame = CGRectMake(0, 0, 200, 100);
     CAShapeLayer *shape = [CAShapeLayer layer];

@@ -1,11 +1,12 @@
 #pragma once
 #import <UIKit/UIKitDefines.h>
 #import <UIKit/UIResponder.h>
+#import <UIKit/CALayer.h>
 #import <UIKit/UIGeometry.h>
 #import <UIKit/UITraitCollection.h>
 #include <CoreGraphics/CGAffineTransform.h>
 NS_ASSUME_NONNULL_BEGIN
-@class NSCoder, UIColor, CALayer, UIWindow, UILayoutGuide, NSLayoutConstraint, NSLayoutXAxisAnchor, NSLayoutYAxisAnchor, NSLayoutDimension, UIGestureRecognizer;
+@class NSCoder, UIColor, UIWindow, UILayoutGuide, NSLayoutConstraint, NSLayoutXAxisAnchor, NSLayoutYAxisAnchor, NSLayoutDimension, UIGestureRecognizer;
 
 typedef NS_OPTIONS(NSUInteger, UIViewAutoresizing) {
     UIViewAutoresizingNone = 0, UIViewAutoresizingFlexibleLeftMargin = 1 << 0, UIViewAutoresizingFlexibleWidth = 1 << 1,
@@ -60,7 +61,7 @@ NS_SWIFT_UI_ACTOR
 /* isim: a rect converted through its corners (UICoordinateSpace implementations) */
 CGRect isim_ui_space_convert_rect(id<UICoordinateSpace> space, CGRect rect, id<UICoordinateSpace> other, BOOL to);
 
-@interface UIView : UIResponder <NSCoding, UITraitEnvironment, UICoordinateSpace>
+@interface UIView : UIResponder <NSCoding, UITraitEnvironment, UICoordinateSpace, CALayerDelegate>
 @property (class, nonatomic, readonly) Class layerClass;
 - (instancetype)initWithFrame:(CGRect)frame NS_DESIGNATED_INITIALIZER;
 - (nullable instancetype)initWithCoder:(NSCoder *)coder NS_DESIGNATED_INITIALIZER;

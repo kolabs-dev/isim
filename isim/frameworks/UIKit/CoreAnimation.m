@@ -748,8 +748,9 @@ static CATransform3D to_root(CALayer *l) {
 - (BOOL)needsLayout { return _needsLayoutFlag; }
 - (void)layoutIfNeeded { if (_needsLayoutFlag) { _needsLayoutFlag = NO; [self layoutSublayers]; } }
 - (void)layoutSublayers {
+    _needsLayoutFlag = NO;
     id d = _delegate;
-    if (d && !_ownerView && [d respondsToSelector:@selector(layoutSublayersOfLayer:)]) [d layoutSublayersOfLayer:self];
+    if (d && [d respondsToSelector:@selector(layoutSublayersOfLayer:)]) [d layoutSublayersOfLayer:self];
 }
 - (void)_isim_markRendered { _rendered = YES; }
 /* renders the layer's content and sublayers (not its own position/transform) into ctx's current state */

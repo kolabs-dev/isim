@@ -744,12 +744,13 @@ ANCHORS(UIView)
         __weak UIView *weakSelf = self;
         /* automatic observation tracking (iOS 26): @Observable reads here invalidate the layout (UIUpdates.m) */
         if (vc) isim_ui_tracked(vc, @selector(viewWillLayoutSubviews), ^{ [vc viewWillLayoutSubviews]; }, ^{ [weakSelf setNeedsLayout]; isim_ui_set_needs_layout(); });
-        isim_ui_tracked(self, @selector(layoutSubviews), ^{ [self layoutSubviews]; }, ^{ [weakSelf setNeedsLayout]; isim_ui_set_needs_layout(); });
+        isim_ui_tracked(self, @selector(layoutSubviews), ^{ [_layer layoutSublayers]; }, ^{ [weakSelf setNeedsLayout]; isim_ui_set_needs_layout(); });
         if (vc) isim_ui_tracked(vc, @selector(viewDidLayoutSubviews), ^{ [vc viewDidLayoutSubviews]; }, ^{ [weakSelf setNeedsLayout]; isim_ui_set_needs_layout(); });
         isim_ui_pop_traits();
     }
     for (UIView *s in [_subs copy]) [s _isim_layoutPass];
 }
+- (void)layoutSublayersOfLayer:(CALayer *)layer { if (layer == _layer) [self layoutSubviews]; }
 - (void)layoutSubviews {}
 
 /* ================= Auto Layout engine =================
