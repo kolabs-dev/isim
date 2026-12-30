@@ -9,7 +9,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Security/Security.h>
-#import <SystemConfiguration/SystemConfiguration.h>
+#import <SystemConfiguration/SCNetworkReachability.h>
 #import <CFNetwork/CFNetwork.h>
 #import <Network/Network.h>
 #import <CoreTelephony/CoreTelephony.h>
