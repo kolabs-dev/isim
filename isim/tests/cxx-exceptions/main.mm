@@ -194,6 +194,13 @@ static void testThreads() {
 }
 
 // ---------------------------------------------------------------- with Objective-C
+static int constructed;
+struct Member { int order = ++constructed; };
+@interface Parent : NSObject { @public Member first; } @end
+@implementation Parent @end
+@interface Child : Parent { @public Member second; } @end
+@implementation Child @end
+
 @interface Thrower : NSObject
 - (void)throwCxx:(int)kind;
 - (void)throwObjC;
@@ -204,6 +211,10 @@ static void testThreads() {
 @end
 
 static void testMixed() {
+    // C++ ivars are constructed once per class, superclass first.
+    Child *child = [Child new];
+    CHECK(child->first.order == 1 && child->second.order == 2);
+
     Thrower *t = [Thrower new];
 
     // a C++ exception through an Objective-C method (objc_msgSend frame) to a C++ handler
