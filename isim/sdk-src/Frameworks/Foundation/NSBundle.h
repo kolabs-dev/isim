@@ -1,9 +1,9 @@
 #pragma once
-#import <Foundation/NSObject.h>
+#import <Foundation/NSString.h>
 #import <Foundation/NSNotification.h>
 FOUNDATION_EXPORT NSNotificationName const NSBundleDidLoadNotification;
 NS_ASSUME_NONNULL_BEGIN
-@class NSString, NSArray<ObjectType>, NSDictionary<KeyType, ObjectType>, NSError;
+@class NSURL, NSArray<ObjectType>, NSDictionary<KeyType, ObjectType>, NSError;
 @interface NSBundle : NSObject
 @property (class, readonly, strong) NSBundle *mainBundle;
 + (nullable instancetype)bundleWithPath:(NSString *)path;

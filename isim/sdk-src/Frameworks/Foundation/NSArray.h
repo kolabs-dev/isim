@@ -1,7 +1,7 @@
 #pragma once
 #import <Foundation/NSObject.h>
 NS_ASSUME_NONNULL_BEGIN
-@class NSString, NSIndexSet;
+@class NSString, NSIndexSet, NSArray<ObjectType>;
 @interface NSEnumerator<ObjectType> : NSObject <NSFastEnumeration>
 - (nullable ObjectType)nextObject;
 @property (readonly, copy) NSArray<ObjectType> *allObjects;

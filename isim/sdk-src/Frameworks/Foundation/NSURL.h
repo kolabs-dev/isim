@@ -1,7 +1,7 @@
 #pragma once
 #import <Foundation/NSObject.h>
 NS_ASSUME_NONNULL_BEGIN
-@class NSString, NSNumber, NSError, NSArray<ObjectType>, NSDictionary<KeyType, ObjectType>;
+@class NSString, NSNumber, NSError, NSData, NSArray<ObjectType>, NSDictionary<KeyType, ObjectType>;
 /* resource values (resourceValuesForKeys:error:): what lstat / stat tells about a file URL (adapted) */
 typedef NSString *NSURLResourceKey NS_TYPED_EXTENSIBLE_ENUM NS_SWIFT_NAME(URLResourceKey);
 typedef NSString *NSURLFileResourceType NS_TYPED_ENUM NS_SWIFT_NAME(URLFileResourceType);
@@ -195,6 +195,7 @@ typedef NSUInteger NSURLBookmarkFileCreationOptions NS_SWIFT_NAME(NSURL.Bookmark
 @end
 #if !defined(__swift__)   /* Objective-C only: Swift has its own Foundation API for these */
 @interface NSURL (IsimURLAdditions)
+@property (nullable, readonly) const char *fileSystemRepresentation NS_RETURNS_INNER_POINTER;
 + (nullable instancetype)URLWithString:(NSString *)URLString encodingInvalidCharacters:(BOOL)encodingInvalidCharacters;
 - (NSURL *)URLByAppendingPathComponent:(NSString *)pathComponent isDirectory:(BOOL)isDirectory;
 - (nullable NSURL *)URLByAppendingPathExtension:(NSString *)pathExtension;
