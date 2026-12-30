@@ -18,7 +18,11 @@ const struct isim_device *isim_ui_device(void) {
     if (!ui_dev_init) { isim_device_metrics(&ui_dev); ui_dev_init = YES; }
     return &ui_dev;
 }
-void isim_ui_device_refresh(void) { isim_device_metrics(&ui_dev); ui_dev_init = YES; }   /* after a rotation */
+void isim_ui_device_refresh(void) {
+    isim_device_metrics(&ui_dev); ui_dev_init = YES;
+    /* Rotation can move the safe edges even for a fixed-size window. */
+    for (UIWindow *w in UIApplication.sharedApplication.windows) [w _isim_invalidateSafeArea];
+}
 
 static UIUserInterfaceStyle cached_style;
 /* the app's Info.plist UIUserInterfaceStyle (Light or Dark: the app keeps that style whatever the device's; Automatic
@@ -301,6 +305,12 @@ FIXED(lightTextColor, [UIColor colorWithWhite:1 alpha:0.6]) FIXED(darkTextColor,
 }
 - (UIColor *)_resolved { return _provider ? [self resolvedColorWithTraitCollection:isim_ui_current_traits()] : self; }
 - (BOOL)_isim_isDynamic { return _provider != nil; }
+/* Reapplying an app-provided colour can change its resolved value even
+   when the UIColor itself is unchanged. Do not call providers from setters. */
+BOOL isim_ui_same_color(UIColor *old, UIColor *color) {
+    return old == color && (!color || (object_getClass(color) == UIColor.class &&
+                                      (!color->_provider || color->_backingPalette)));
+}
 /* Opaque literals can contribute to the blur without display resolution.
    Never evaluate an app's dynamic provider in this extra pass. */
 int isim_ui_palette_sample(UIColor *c, double *out) {
@@ -479,7 +489,7 @@ void isim_ui_register_app_fonts(void) {
     });
 }
 
-@implementation UIFont { CGFloat _size, _weight, _width; BOOL _mono, _italic, _tabular; CGFloat _extraLeading, _leadingChange; NSString *_name, *_family, *_design; }
+@implementation UIFont { CGFloat _size, _weight, _width; BOOL _mono, _italic, _tabular, _weightOverride; CGFloat _extraLeading, _leadingChange; NSString *_name, *_family, *_design; }
 + (UIFont *)_size:(CGFloat)s weight:(CGFloat)w mono:(BOOL)m name:(NSString *)n {
     UIFont *f = [UIFont new]; f->_size = s; f->_weight = w; f->_mono = m; f->_name = n; return f;
 }
@@ -620,9 +630,21 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
     UIFont *f = [self _isim_copy];
     extern NSString *isim_ui_font_text_style(UIFont *f); extern void isim_ui_font_set_text_style(UIFont *f, NSString *style);
     NSString *ts = isim_ui_font_text_style(self); if (ts) isim_ui_font_set_text_style(f, ts);    /* keeps following Dynamic Type */
+    f->_weightOverride = ts && w != _weight;
     f->_weight = w; f->_italic = it; f->_mono = mono; f->_tabular = tab; f->_design = design;
     if (!_family) f->_name = mono ? @".SFMono-Regular" : w >= UIFontWeightBold ? @".SFUI-Bold" : w >= UIFontWeightSemibold ? @".SFUI-Semibold" : w >= UIFontWeightMedium ? @".SFUI-Medium" : @".SFUI-Regular";
     if (!_family && it) f->_name = [f->_name stringByAppendingString:@"Italic"];
+    return f;
+}
+/* Keep descriptor traits across category changes. Only the inherited weight follows Bold Text. */
+- (UIFont *)_isim_refreshedWithPreferredFont:(UIFont *)preferred {
+    CGFloat w = _weightOverride ? _weight : preferred->_weight;
+    if (_size == preferred->_size && _weight == w) return nil;
+    if (!_weightOverride && !_design && !_mono && !_italic && !_tabular && !_width && !_leadingChange && !_extraLeading)
+        return preferred;
+    UIFont *f = [self _isim_variantWeight:w italic:_italic mono:_mono tabular:_tabular design:_design];
+    f->_size = preferred->_size;
+    f->_weightOverride = _weightOverride;
     return f;
 }
 - (NSString *)familyName {
@@ -651,6 +673,7 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
     extern NSString *isim_ui_font_text_style(UIFont *f); extern void isim_ui_font_set_text_style(UIFont *f, NSString *style);
     UIFont *f = [self _isim_copy];
     NSString *style = isim_ui_font_text_style(self); if (style) isim_ui_font_set_text_style(f, style);
+    f->_weightOverride = _weightOverride;
     f->_extraLeading = leading;
     return f;
 }
@@ -699,7 +722,14 @@ static BOOL ios_builtin_family(NSString *name, BOOL *mono) {
 - (BOOL)_isim_tabular { return _tabular; }
 - (NSString *)_isim_design { return _design; }
 - (id)copyWithZone:(NSZone *)z { return self; }
-- (BOOL)isEqual:(UIFont *)o { return [o isKindOfClass:[UIFont class]] && o->_size == _size && o->_weight == _weight && o->_width == _width && o->_mono == _mono && o->_italic == _italic && o->_tabular == _tabular && o->_extraLeading == _extraLeading && o->_leadingChange == _leadingChange && (o->_design == _design || [o->_design isEqualToString:_design]) && (o->_family == _family || [o->_family isEqualToString:_family]); }
+- (BOOL)isEqual:(UIFont *)o {
+    extern BOOL isim_ui_font_same_scaling(UIFont *a, UIFont *b);
+    if (o == self) return YES;
+    return [o isKindOfClass:[UIFont class]] && o->_size == _size && o->_weight == _weight && o->_weightOverride == _weightOverride && o->_width == _width &&
+           o->_mono == _mono && o->_italic == _italic && o->_tabular == _tabular && o->_extraLeading == _extraLeading &&
+           o->_leadingChange == _leadingChange && (o->_design == _design || [o->_design isEqualToString:_design]) &&
+           (o->_family == _family || [o->_family isEqualToString:_family]) && isim_ui_font_same_scaling(self, o);
+}
 - (NSUInteger)hash { return (NSUInteger)(_size * 100) ^ (NSUInteger)(_weight * 1000); }
 - (NSString *)description { return [NSString stringWithFormat:@"<UICTFont: %p> font-family: \"%@\"; font-weight: %g; font-size: %.2fpt", self, self.familyName, _weight, _size]; }
 @end

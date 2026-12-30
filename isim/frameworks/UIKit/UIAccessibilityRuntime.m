@@ -160,6 +160,16 @@ void isim_ui_font_set_text_style(UIFont *f, NSString *style) { if (f) objc_setAs
 static NSString *font_style(UIFont *f) { return f ? objc_getAssociatedObject(f, &k_style) : nil; }
 NSString *isim_ui_font_text_style(UIFont *f) { return font_style(f); }
 
+/* Attributed strings coalesce equal fonts. Runs can match today yet have
+   different text styles, base fonts or point-size caps on the next change. */
+BOOL isim_ui_font_same_scaling(UIFont *a, UIFont *b) {
+    NSString *sa = font_style(a), *sb = font_style(b);
+    if (sa != sb && ![sa isEqualToString:sb]) return NO;
+    if (!sa) return YES;
+    NSArray *ba = objc_getAssociatedObject(a, &k_base), *bb = objc_getAssociatedObject(b, &k_base);
+    return ba == bb || [ba isEqualToArray:bb];
+}
+
 /* UITraitCollection's preferredContentSizeCategory, accessibilityContrast, legibilityWeight: UITraits.m */
 @implementation UIApplication (UIContentSizeCategory)
 - (UIContentSizeCategory)preferredContentSizeCategory { return settings_category(); }
@@ -190,15 +200,18 @@ static char k_adjusts;
 }
 - (UIFont *)scaledFontForFont:(UIFont *)f { return [self scaledFontForFont:f maximumPointSize:0]; }
 - (UIFont *)scaledFontForFont:(UIFont *)f maximumPointSize:(CGFloat)max {
-    CGFloat s = round(f.pointSize * [self _factorFor:nil]);
+    return [self scaledFontForFont:f maximumPointSize:max compatibleWithTraitCollection:nil];
+}
+- (UIFont *)scaledFontForFont:(UIFont *)f compatibleWithTraitCollection:(UITraitCollection *)t {
+    return [self scaledFontForFont:f maximumPointSize:0 compatibleWithTraitCollection:t];
+}
+- (UIFont *)scaledFontForFont:(UIFont *)f maximumPointSize:(CGFloat)max compatibleWithTraitCollection:(UITraitCollection *)t {
+    CGFloat s = round(f.pointSize * [self _factorFor:t.preferredContentSizeCategory]);
     if (max > 0) s = MIN(s, max);
     UIFont *g = [f fontWithSize:s];
     isim_ui_font_set_text_style(g, _style);
     objc_setAssociatedObject(g, &k_base, @[f, @(max)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return g;
-}
-- (UIFont *)scaledFontForFont:(UIFont *)f compatibleWithTraitCollection:(UITraitCollection *)t {
-    return [f fontWithSize:round(f.pointSize * [self _factorFor:t.preferredContentSizeCategory])];
 }
 - (CGFloat)scaledValueForValue:(CGFloat)v { return v * [self _factorFor:nil]; }
 - (CGFloat)scaledValueForValue:(CGFloat)v compatibleWithTraitCollection:(UITraitCollection *)t { return v * [self _factorFor:t.preferredContentSizeCategory]; }
@@ -209,8 +222,7 @@ static UIFont *refreshed_font(UIFont *f) {
     if (!style) return nil;
     NSArray *base = objc_getAssociatedObject(f, &k_base);
     if (base) return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:base[0] maximumPointSize:[base[1] doubleValue]];
-    UIFont *g = [UIFont preferredFontForTextStyle:style];
-    return f.pointSize == g.pointSize && f._isim_weight == g._isim_weight ? nil : g;
+    return [f _isim_refreshedWithPreferredFont:[UIFont preferredFontForTextStyle:style]];
 }
 static void adjust_fonts(UIView *v) {
     BOOL adjusts = [v respondsToSelector:@selector(adjustsFontForContentSizeCategory)] && [(id)v adjustsFontForContentSizeCategory];

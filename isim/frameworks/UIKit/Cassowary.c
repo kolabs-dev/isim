@@ -18,10 +18,13 @@ static int near_zero(double v) { return v < EPS && v > -EPS; }
 
 typedef struct { int sym; double c; } term;
 typedef struct { double constant; term *t; int n, cap; } row;
+typedef struct { int *b; int n, cap; } col_list;
 
 struct cw_solver {
     unsigned char *type; int nsyms, capsyms;
     row **basic;            /* basic[sym] = row in which sym is basic, or NULL */
+    col_list *col;          /* col[sym] = basic row symbols whose row contains sym */
+    int *sub_buf, sub_cap;
     row objective;
     row *artificial;
 };
@@ -68,11 +71,54 @@ static void row_substitute(row *r, int sym, const row *o) {
 }
 
 /* ---------------- solver ---------------- */
+static void col_add(cw_solver *s, int sym, int b) {
+    col_list *cl = &s->col[sym];
+    if (cl->n == cl->cap) { cl->cap = cl->cap ? cl->cap * 2 : 8; cl->b = realloc(cl->b, (size_t)cl->cap * sizeof *cl->b); }
+    cl->b[cl->n++] = b;
+}
+static void col_remove(cw_solver *s, int sym, int b) {
+    col_list *cl = &s->col[sym];
+    for (int i = 0; i < cl->n; i++) if (cl->b[i] == b) { cl->b[i] = cl->b[--cl->n]; return; }
+}
+static void basic_set(cw_solver *s, int b, row *r) {
+    s->basic[b] = r;
+    for (int i = 0; i < r->n; i++) col_add(s, r->t[i].sym, b);
+}
+static row *basic_take(cw_solver *s, int b) {
+    row *r = s->basic[b];
+    s->basic[b] = NULL;
+    for (int i = 0; i < r->n; i++) col_remove(s, r->t[i].sym, b);
+    return r;
+}
+static void basic_row_substitute(cw_solver *s, int b, int sym, const row *o) {
+    row *r = s->basic[b];
+    int i = row_find(r, sym);
+    if (i < 0) return;
+    double c = r->t[i].c;
+    row_remove_at(r, i);
+    r->constant += o->constant * c;
+    for (int k = 0; k < o->n; k++) {
+        int osym = o->t[k].sym;
+        double oc = o->t[k].c * c;
+        int j = row_find(r, osym);
+        if (j >= 0) {
+            r->t[j].c += oc;
+            if (near_zero(r->t[j].c)) { row_remove_at(r, j); col_remove(s, osym, b); }
+        } else if (!near_zero(oc)) {
+            if (r->n == r->cap) { r->cap = r->cap ? r->cap * 2 : 8; r->t = realloc(r->t, (size_t)r->cap * sizeof *r->t); }
+            r->t[r->n++] = (term){ osym, oc };
+            col_add(s, osym, b);
+        }
+    }
+}
+
 static int new_sym(cw_solver *s, int type) {
     if (s->nsyms + 1 >= s->capsyms) {
         int cap = s->capsyms ? s->capsyms * 2 : 256;
         s->type = realloc(s->type, cap); s->basic = realloc(s->basic, cap * sizeof *s->basic);
+        s->col = realloc(s->col, (size_t)cap * sizeof *s->col);
         memset(s->type + s->capsyms, 0, cap - s->capsyms); memset(s->basic + s->capsyms, 0, (cap - s->capsyms) * sizeof *s->basic);
+        memset(s->col + s->capsyms, 0, (size_t)(cap - s->capsyms) * sizeof *s->col);
         s->capsyms = cap;
     }
     int sym = ++s->nsyms;
@@ -82,14 +128,21 @@ static int new_sym(cw_solver *s, int type) {
 cw_solver *cw_new(void) { cw_solver *s = calloc(1, sizeof *s); new_sym(s, SYM_DUMMY); s->nsyms = 0; return s; }
 void cw_free(cw_solver *s) {
     if (!s) return;
-    for (int i = 1; i <= s->nsyms; i++) row_free(s->basic[i]);
-    free(s->objective.t); row_free(s->artificial); free(s->type); free(s->basic); free(s);
+    for (int i = 1; i <= s->nsyms; i++) { row_free(s->basic[i]); free(s->col[i].b); }
+    free(s->objective.t); row_free(s->artificial); free(s->type); free(s->basic); free(s->col); free(s->sub_buf); free(s);
 }
 int cw_var(cw_solver *s) { return new_sym(s, SYM_EXTERNAL); }
 double cw_value(cw_solver *s, int var) { return var > 0 && var <= s->nsyms && s->basic[var] ? s->basic[var]->constant : 0; }
 
 static void substitute(cw_solver *s, int sym, const row *r) {
-    for (int i = 1; i <= s->nsyms; i++) if (s->basic[i]) row_substitute(s->basic[i], sym, r);
+    col_list *cl = &s->col[sym];
+    int n = cl->n;
+    if (n) {
+        if (n > s->sub_cap) { s->sub_cap = n * 2; s->sub_buf = realloc(s->sub_buf, (size_t)s->sub_cap * sizeof *s->sub_buf); }
+        memcpy(s->sub_buf, cl->b, (size_t)n * sizeof *s->sub_buf);
+        cl->n = 0;
+        for (int i = 0; i < n; i++) basic_row_substitute(s, s->sub_buf[i], sym, r);
+    }
     row_substitute(&s->objective, sym, r);
     if (s->artificial) row_substitute(s->artificial, sym, r);
 }
@@ -101,15 +154,53 @@ static int entering_symbol(cw_solver *s, const row *obj) {
         if (s->type[obj->t[i].sym] != SYM_DUMMY && obj->t[i].c < 0 && (!best || obj->t[i].sym < best)) best = obj->t[i].sym;
     return best;
 }
+static int sym_cmp(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
 static int leaving_symbol(cw_solver *s, int entering) {
-    double ratio = DBL_MAX; int found = 0;
-    for (int i = 1; i <= s->nsyms; i++) {
+    double min_q = DBL_MAX, second_q = DBL_MAX; int found = 0;
+    col_list *cl = &s->col[entering];
+    for (int k = 0; k < cl->n; k++) {
+        int i = cl->b[k];
+        if (s->type[i] == SYM_EXTERNAL) continue;
         row *r = s->basic[i];
-        if (!r || s->type[i] == SYM_EXTERNAL) continue;
         double c = row_coeff(r, entering);
         if (c < 0) {
             double q = -r->constant / c;
-            if (q < ratio - EPS || (q < ratio + EPS && found && i < found)) { ratio = q; found = i; }
+            if (!(q < DBL_MAX)) continue;
+            if (!found || q < min_q) {
+                if (found) second_q = min_q;
+                min_q = q; found = i;
+            } else if (q == min_q) {
+                if (i < found) found = i;
+            } else if (q < second_q) {
+                second_q = q;
+            }
+        }
+    }
+    /* Near-tie within 2*EPS: replay ascending symbol order so pivot order matches dense scan. */
+    if (found && second_q <= min_q + 2.0 * EPS) {
+        int n = cl->n;
+        if (n > s->sub_cap) { s->sub_cap = n * 2; s->sub_buf = realloc(s->sub_buf, (size_t)s->sub_cap * sizeof *s->sub_buf); }
+        int *buf = s->sub_buf;
+        memcpy(buf, cl->b, (size_t)n * sizeof *buf);
+        if (n <= 32) {
+            for (int a = 1; a < n; a++) {
+                int v = buf[a], j = a - 1;
+                while (j >= 0 && buf[j] > v) { buf[j + 1] = buf[j]; j--; }
+                buf[j + 1] = v;
+            }
+        } else {
+            qsort(buf, (size_t)n, sizeof *buf, sym_cmp);
+        }
+        double ratio = DBL_MAX; found = 0;
+        for (int k = 0; k < n; k++) {
+            int i = buf[k];
+            if (s->type[i] == SYM_EXTERNAL) continue;
+            row *r = s->basic[i];
+            double c = row_coeff(r, entering);
+            if (c < 0) {
+                double q = -r->constant / c;
+                if (q < ratio - EPS) { ratio = q; found = i; }
+            }
         }
     }
     return found;
@@ -120,10 +211,10 @@ static int optimize(cw_solver *s, row *obj) {
         if (!entering) return 0;
         int leaving = leaving_symbol(s, entering);
         if (!leaving) return -1;                              /* unbounded objective */
-        row *r = s->basic[leaving]; s->basic[leaving] = NULL;
+        row *r = basic_take(s, leaving);
         row_solve_for_ex(r, leaving, entering);
         substitute(s, entering, r);
-        s->basic[entering] = r;
+        basic_set(s, entering, r);
     }
     return -1;
 }
@@ -140,23 +231,24 @@ static int all_dummies(cw_solver *s, const row *r) {
 }
 static int add_with_artificial(cw_solver *s, row *r) {
     int art = new_sym(s, SYM_SLACK);
-    s->basic[art] = row_copy(r);
+    basic_set(s, art, row_copy(r));
     s->artificial = row_copy(r);
     optimize(s, s->artificial);
     int ok = near_zero(s->artificial->constant);
     row_free(s->artificial); s->artificial = NULL;
-    row *ar = s->basic[art];
-    if (ar) {
-        s->basic[art] = NULL;
+    if (s->basic[art]) {
+        row *ar = basic_take(s, art);
         if (ar->n == 0) { row_free(ar); return ok; }
         int entering = 0;
         for (int i = 0; i < ar->n; i++) { int t = s->type[ar->t[i].sym]; if (t == SYM_SLACK || t == SYM_ERROR) { entering = ar->t[i].sym; break; } }
         if (!entering) { row_free(ar); return 0; }
         row_solve_for_ex(ar, art, entering);
         substitute(s, entering, ar);
-        s->basic[entering] = ar;
+        basic_set(s, entering, ar);
     }
-    for (int i = 1; i <= s->nsyms; i++) if (s->basic[i]) row_remove(s->basic[i], art);
+    col_list *cl = &s->col[art];
+    for (int i = 0; i < cl->n; i++) row_remove(s->basic[cl->b[i]], art);
+    cl->n = 0;
     row_remove(&s->objective, art);
     return ok;
 }
@@ -198,7 +290,7 @@ int cw_add(cw_solver *s, const int *vars, const double *coeffs, int n, double co
     } else {
         row_solve_for(r, subject);
         substitute(s, subject, r);
-        s->basic[subject] = r;
+        basic_set(s, subject, r);
     }
     optimize(s, &s->objective);
     return 0;

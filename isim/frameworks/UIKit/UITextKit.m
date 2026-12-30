@@ -284,6 +284,7 @@ NSNotificationName const NSTextStorageDidProcessEditingNotification = @"NSTextSt
 @implementation NSLayoutManager {
     NSMutableArray<NSTextContainer *> *_containers;
     __IsimTextEngine *_engine;
+    unsigned _fontGeneration;
     BOOL _notifiedDone;
 }
 @synthesize textStorage = _textStorage;
@@ -320,6 +321,11 @@ NSNotificationName const NSTextStorageDidProcessEditingNotification = @"NSTextSt
 }
 /* the layout of the storage in the first container (built on demand) */
 - (__IsimTextEngine *)_isimEngine {
+    unsigned generation = isim_font_generation();
+    if (_fontGeneration != generation) {
+        _fontGeneration = generation;
+        if (_engine) [self _isimInvalidate];
+    }
     if (_engine) return _engine;
     NSTextContainer *c = _containers.firstObject;
     CGFloat w = c ? c.size.width : 0;

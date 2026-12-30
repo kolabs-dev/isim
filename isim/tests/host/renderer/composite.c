@@ -2106,6 +2106,31 @@ static void perceptual_texture(void) {
               (full[0] >> 8 & 255) > 210 && (full[60] & 255) > 245, "hard stop or padding, %d differences", errors);
         end();
     }
+    /* In-gamut perceptual gradients use the intermediate sRGB scale.
+       A constant channel can cross a byte boundary while the others
+       vary. A mask, flat fill or untagged gradient keeps the ordinary
+       rounding, even when a damage clip hides the curved edges. */
+    for (int shape = 0; shape < 3; shape++) for (int tagged = 0; tagged <= 1; tagged++) {
+        int flat = shape == 1, masked = shape == 2;
+        const double r = 190.625 / 255, axis[] = {8, 0, N - 8, 0};
+        double c[20];
+        for (int i = 0; i < 5; i++) {
+            c[4*i] = r;
+            c[4*i+1] = .2 + (flat ? 0 : .6 * stops[i]);
+            c[4*i+2] = .35;
+            c[4*i+3] = 1;
+        }
+        begin(0);
+        cairo_rectangle(cr, N/2 - 4, N/2 - 4, 8, 8);
+        cairo_clip(cr);
+        if (masked) cairo_arc(cr, N/2, N/2, N/3, 0, 2*M_PI);
+        else cairo_rectangle(cr, 8, 8, N - 16, N - 16);
+        isim_path_gradient(0, 0, axis, tagged ? 5 : 3, stops, c, tagged ? 5 | (2 << 3) : 1, 0, NULL);
+        int channel = at(N/2, N/2) >> 16 & 255;
+        CHECK(channel == (tagged && !flat && !masked ? 190 : 191), "vector gradient %d/%d: %d", shape, tagged, channel);
+        end();
+    }
+
     /* A degenerate axis, unsupported stops or a short span must fall
        back without interpreting the appended stops as part of the paint. */
     for (int mode = 0; mode < 4; mode++) for (int tagged = 0; tagged < 2; tagged++) {
@@ -2533,6 +2558,46 @@ static void stop_opacity(void) {
     CHECK(peak <= 3, "opacity step in a partial turn changed the join by %d", peak);
 }
 
+/* A clipped or mirrored angular stroke must put the seam on the same
+   side of each pixel as the full sweep. Use integer edges so coverage
+   is exact, including the outer half of the stroke. */
+static void sweep_stroke(void) {
+    const double loc[] = {0, 1}, rgba[] = {1, 0, 0, 1, 0, 0, 1, 1};
+    for (int angle = 0; angle < 2; angle++) {
+        double start = angle ? M_PI / 6 : -M_PI / 2;
+        double g[] = {0, 0, start, start + 2 * M_PI};
+        uint32_t full[N][N];
+        begin(0xff00ff00);
+        cairo_translate(cr, 60, 60);
+        isim_path_gradient(2, 2, g, 2, loc, rgba, 1, 0, NULL);
+        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) full[y][x] = at(x, y);
+        CHECK(full[10][60] != full[110][60], "empty reference sweep");
+        end();
+        for (int pass = 0; pass < 4; pass++) {
+            int part = pass & 1, mirror = pass & 2, errors = 0, peak = 0;
+            begin(0xff00ff00);
+            if (part) { cairo_rectangle(cr, 22, 14, 91, 97); cairo_clip(cr); }
+            cairo_push_group(cr);
+            cairo_translate(cr, 60, 60);
+            if (mirror) cairo_scale(cr, -1, 1);
+            cairo_rectangle(cr, -45, -45, 90, 90);
+            isim_path_gradient(1, 2, g, 2, loc, rgba, 1, 14, NULL);
+            cairo_pop_group_to_source(cr);
+            cairo_paint(cr);
+            for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+                double r = fmax(fabs(x + .5 - 60), fabs(y + .5 - 60));
+                int visible = !part || (x >= 22 && x < 113 && y >= 14 && y < 111);
+                uint32_t expected = visible && r >= 38 && r < 52 ? full[y][mirror ? N-1-x : x] : 0xff00ff00;
+                int d = max_rgb_delta(at(x, y), expected);
+                if (d) errors++;
+                if (d > peak) peak = d;
+            }
+            CHECK(!errors, "angular stroke %d/%d: %d mismatches, peak %d", angle, pass, errors, peak);
+            end();
+        }
+    }
+}
+
 /* A mesh can put the ray on the wrong side of the centre or join.
    A one-part-per-million opacity change must not move either. */
 static void sweep_opacity(void) {
@@ -2805,6 +2870,7 @@ int main(void) {
     saturated_excess();
     stop_opacity();
     sweep_opacity();
+    sweep_stroke();
     masked_opacity();
     unrelated_gradient();
     sustained_highlight();

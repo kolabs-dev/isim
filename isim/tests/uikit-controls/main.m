@@ -1,6 +1,7 @@
 // UIKit controls and a navigation bar drawn into bitmaps and driven without an app's run loop (UIKitControlsTest.app).
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <UIKit/UIRefreshControl.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,12 +40,15 @@ static span columns(UIView *v, int channel) {
     CGContextRelease(c);
     return s;
 }
-static UIImage *red_square(CGFloat side) {
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(side, side), NO, 1);
-    [UIColor.redColor setFill]; UIRectFill(CGRectMake(0, 0, side, side));
-    UIImage *i = [UIGraphicsGetImageFromCurrentImageContext() imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+static UIImage *solid_square(CGFloat side, CGFloat scale, UIColor *color) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(side, side), NO, scale);
+    [color setFill]; UIRectFill(CGRectMake(0, 0, side, side));
+    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
-    return i;
+    return image;
+}
+static UIImage *red_square(CGFloat side) {
+    return [solid_square(side, 1, UIColor.redColor) imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
 @interface Tap : UITouch @property (nonatomic) CGPoint at; @end
@@ -60,6 +64,53 @@ static BOOL has_rgba(UIColor *c, double r, double g, double b, double a) {
     CGFloat x, y, z, alpha;
     return [c getRed:&x green:&y blue:&z alpha:&alpha] &&
         fabs(r - x) < 1e-6 && fabs(g - y) < 1e-6 && fabs(b - z) < 1e-6 && fabs(a - alpha) < 1e-6;
+}
+
+static BOOL trait_pixel(CGContextRef c, int x, int r, int g, int b) {
+    const unsigned char *p = CGBitmapContextGetData(c);
+    p += 4 * CGBitmapContextGetBytesPerRow(c) + 4 * x;
+    return p[0] == r && p[1] == g && p[2] == b && p[3] == 255;
+}
+
+/* Render a subtree alone, so its ancestor supplies traits but never draws. */
+static void snapshot_traits(void) {
+    UIView *host = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 32, 8)];
+    UIView *row = [[UIView alloc] initWithFrame:host.bounds];
+    [host addSubview:row];
+    row.backgroundColor = UIColor.systemBackgroundColor;
+    host.tintColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+        return t.userInterfaceStyle == UIUserInterfaceStyleDark ? UIColor.blueColor : UIColor.redColor;
+    }];
+    UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(8, 0, 8, 8)];
+    icon.image = [solid_square(8, 1, UIColor.whiteColor) imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    [row addSubview:icon];
+
+    UITraitCollection *light = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight];
+    UITraitCollection *dark = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark];
+    UIImageAsset *asset = [UIImageAsset new];
+    [asset registerImage:solid_square(8, 1, UIColor.blueColor) withTraitCollection:light];
+    [asset registerImage:solid_square(8, 1, UIColor.redColor) withTraitCollection:dark];
+    UIImageView *variant = [[UIImageView alloc] initWithFrame:CGRectMake(16, 0, 8, 8)];
+    variant.image = [asset imageWithTraitCollection:light];
+    [row addSubview:variant];
+    UIView *fixed = [[UIView alloc] initWithFrame:CGRectMake(24, 0, 8, 8)];
+    fixed.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+    fixed.backgroundColor = UIColor.systemBackgroundColor;
+    [row addSubview:fixed];
+
+    for (int i = 0; i < 3; i++) {
+        BOOL night = i == 1;
+        host.overrideUserInterfaceStyle = night ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        UIUserInterfaceStyle before = UITraitCollection.currentTraitCollection.userInterfaceStyle;
+        CGContextRef c = bitmap(row, 1);
+        int bg = night ? 0 : 255;
+        CHECK(trait_pixel(c, 4, bg, bg, bg), "snapshot %d background", i);
+        CHECK(trait_pixel(c, 12, night ? 0 : 255, 0, night ? 255 : 0), "snapshot %d inherited tint", i);
+        CHECK(trait_pixel(c, 20, night ? 255 : 0, 0, night ? 0 : 255), "snapshot %d asset variant", i);
+        CHECK(trait_pixel(c, 28, 255, 255, 255), "snapshot %d nested light override", i);
+        CHECK(UITraitCollection.currentTraitCollection.userInterfaceStyle == before, "snapshot %d restores caller traits", i);
+        CGContextRelease(c);
+    }
 }
 
 static void color_spaces(void) {
@@ -384,7 +435,70 @@ static void font_widths(void) {
     }
 }
 
+/* Consume the same pending frame as UIApplication, without timers or status bar updates. */
+extern BOOL isim_ui_take_display(void);
+#define CHECK_REDRAW(change) do { isim_ui_take_display(); change; CHECK(isim_ui_take_display(), "%s requests a frame", #change); } while (0)
+static void control_redraws(void) {
+    UILabel *l = [UILabel new];
+    NSMutableString *s = [@"One" mutableCopy]; l.text = s;
+    UIFont *font = l.font; UIColor *ink = l.textColor;
+    UISlider *slider = [UISlider new]; slider.value = 1;
+    UIProgressView *bar = [UIProgressView new]; bar.progress = 1;
+    UISwitch *toggle = [UISwitch new]; toggle.on = YES;
+    isim_ui_take_display();
+
+    l.font = font; l.textColor = ink; l.textAlignment = NSTextAlignmentNatural;
+    l.numberOfLines = 1; l.preferredMaxLayoutWidth = 0; l.enabled = YES; l.highlighted = NO;
+    l.shadowColor = nil; l.shadowOffset = CGSizeMake(0, -1); l.baselineAdjustment = UIBaselineAdjustmentAlignBaselines;
+    if (@available(iOS 17, *)) l.sizingRule = UILetterformAwareSizingRuleTypographic;
+    CHECK(!isim_ui_take_display(), "repeated plain label properties stay idle");
+    [s appendString:@"!"];
+    CHECK([l.text isEqual:@"One"], "label copied its mutable input");
+    l.text = s;
+    CHECK(isim_ui_take_display() && [l.text isEqual:@"One!"], "assigning the edited string redraws");
+    CHECK_REDRAW(l.highlighted = YES);
+    CHECK_REDRAW(l.highlightedTextColor = UIColor.redColor);
+
+    slider.minimumValue = 0; slider.maximumValue = 1; [slider setValue:2 animated:YES];
+    CHECK(!isim_ui_take_display() && slider.value == 1, "repeated range and clamped value stay idle");
+    slider.maximumValue = 2;
+    CHECK(isim_ui_take_display() && slider.value == 1, "range moves the thumb at the same value");
+    slider.minimumValue = 3;
+    CHECK(isim_ui_take_display() && slider.value == 3 && slider.maximumValue == 3, "new minimum clamps both values");
+
+    [bar setProgress:2 animated:YES]; [toggle setOn:YES animated:YES];
+    CHECK(!isim_ui_take_display() && bar.progress == 1, "clamped progress and repeated switch state stay idle");
+    CHECK_REDRAW(bar.progress = .5);
+    CHECK_REDRAW(bar.progressTintColor = ink);
+    CHECK_REDRAW(bar.trackTintColor = ink);
+    CHECK_REDRAW(bar.progressViewStyle = UIProgressViewStyleBar);
+    CHECK_REDRAW(toggle.onTintColor = ink);
+    CHECK_REDRAW(toggle.thumbTintColor = ink);
+    bar.progressTintColor = ink; bar.trackTintColor = ink; bar.progressViewStyle = UIProgressViewStyleBar;
+    toggle.onTintColor = ink; toggle.thumbTintColor = ink;
+    CHECK(!isim_ui_take_display(), "repeated tints and style stay idle");
+    CHECK_REDRAW(toggle.on = NO);
+
+    /* Reusing a dynamic provider after its input changes requests a new frame. */
+    __block BOOL alternate = NO;
+    UIColor *changing = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        return alternate ? UIColor.redColor : UIColor.blueColor;
+    }];
+    l.textColor = l.shadowColor = l.highlightedTextColor = changing;
+    bar.progressTintColor = toggle.onTintColor = toggle.thumbTintColor = changing;
+    l.highlighted = toggle.on = YES;
+    alternate = YES;
+    CHECK_REDRAW(l.textColor = changing);
+    CHECK_REDRAW(l.shadowColor = changing);
+    CHECK_REDRAW(l.highlightedTextColor = changing);
+    CHECK_REDRAW(bar.progressTintColor = changing);
+    CHECK_REDRAW(toggle.onTintColor = changing);
+    CHECK_REDRAW(toggle.thumbTintColor = changing);
+}
+#undef CHECK_REDRAW
+
 static void labels(void) {
+    control_redraws();
     label_colors();
     NSString *phrase = @"Morning on the mountain";
     UIColor *p3 = [UIColor colorWithDisplayP3Red:1 green:0 blue:0 alpha:1];
@@ -420,6 +534,10 @@ static void labels(void) {
     CHECK([text attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] == UIColor.redColor, "the app's string is not changed");
     l.attributedText = text;
     CHECK([[l.attributedText attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] pointSize] == 12, "a text set last has its own font");
+    l.font = small; l.textColor = UIColor.blueColor;
+    CHECK([l.attributedText attribute:NSFontAttributeName atIndex:5 effectiveRange:NULL] == small &&
+          [l.attributedText attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] == UIColor.blueColor,
+          "reapplying the base font and colour still overrides attributed runs");
 }
 
 /* texts in a list: an attributed one keeps its own style */
@@ -447,6 +565,231 @@ static void lists(void) {
     for (UILabel *l in @[cell.textLabel, cell.detailTextLabel])
         CHECK([l.attributedText attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] == UIColor.redColor
               && [[l.attributedText attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] pointSize] == 12, "a cell's own label keeps its attributed text");
+
+    for (int subtitle = 0; subtitle <= 1; subtitle++) {
+        UITableViewCellStyle style = subtitle ? UITableViewCellStyleSubtitle : UITableViewCellStyleDefault;
+        const char *name = subtitle ? "subtitle" : "default";
+        cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:nil];
+        UILabel *legacy = cell.detailTextLabel;
+        c = [UIListContentConfiguration subtitleCellConfiguration];
+        c.secondaryAttributedText = [[NSAttributedString alloc] initWithString:@"Old" attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:60]}];
+        cell.contentConfiguration = c; [cell layoutIfNeeded];
+        UILabel *old = label_in(cell, @"Old");
+        cell.contentConfiguration = nil; cell.textLabel.text = @"Plain";
+        CGFloat height = [cell sizeThatFits:cell.bounds.size].height;
+        CHECK(old && height == 44, "%s cell drops the tall detail before layout (height %g)", name, height);
+        [cell layoutIfNeeded];
+        CHECK(old.hidden || !old.text.length, "cleared %s cell leaves no visible detail", name);
+        if (subtitle) {
+            legacy.text = @"Manual"; [cell setNeedsLayout]; [cell layoutIfNeeded];
+            CHECK(legacy && !legacy.hidden && label_in(cell, @"Manual") == legacy, "a subtitle cell can show a manual detail again");
+        }
+    }
+}
+
+@interface TableRows : NSObject <UITableViewDataSource, UITableViewDelegate>
+@property(nonatomic) BOOL subtitle;
+@end
+@implementation TableRows
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 2; }
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return s ? 1 : 2; }
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return @"Title"; }
+- (CGFloat)tableView:(UITableView *)t heightForHeaderInSection:(NSInteger)s { return s ? 40 : UITableViewAutomaticDimension; }
+- (CGFloat)tableView:(UITableView *)t heightForFooterInSection:(NSInteger)s { return s ? 30 : UITableViewAutomaticDimension; }
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)p { return p.row ? 500 : UITableViewAutomaticDimension; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)p {
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"row" forIndexPath:p];
+    UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
+    c.text = @"This fits on a wide row";
+    if (_subtitle) c.secondaryAttributedText = [[NSAttributedString alloc] initWithString:@"Old detail"];
+    cell.contentConfiguration = c;
+    return cell;
+}
+@end
+
+@interface RemovingHeader : TableRows
+@property(nonatomic) BOOL removed;
+@end
+@implementation RemovingHeader
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return _removed ? 0 : 1; }
+- (UIView *)tableView:(UITableView *)t viewForHeaderInSection:(NSInteger)s {
+    _removed = YES;
+    [t reloadData];
+    return nil;
+}
+- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+    CHECK(!_removed, "no title fallback for a section removed by its header provider");
+    return nil;
+}
+@end
+
+@interface ConfiguringRows : NSObject <UITableViewDataSource>
+@property(nonatomic) NSInteger stage;
+@end
+@implementation ConfiguringRows
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t {
+    if (_stage == 0) t.rowHeight = 50;
+    return 1;
+}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
+    if (_stage == 1) t.rowHeight = 50;
+    if (_stage == 4) t.dataSource = self;
+    return 20;
+}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if (_stage == 2) t.rowHeight = 50;
+    if (_stage == 3) t.rowHeight = UITableViewAutomaticDimension;
+    return [t dequeueReusableCellWithIdentifier:@"row" forIndexPath:ip];
+}
+@end
+
+static void table_rows(void) {
+    for (int stage = 0; stage < 5; stage++) {
+        __attribute__((objc_precise_lifetime)) ConfiguringRows *provider = [ConfiguringRows new];
+        provider.stage = stage;
+        UITableView *table = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, 320, 160)];
+        [table registerClass:UITableViewCell.class forCellReuseIdentifier:@"row"];
+        table.dataSource = provider;
+        /* A changed height can restart layout once. Reassigning it must let layout finish. */
+        [table layoutIfNeeded];
+        [table layoutIfNeeded];
+        CHECK(table.visibleCells.count > 0 && (stage >= 3 || table.contentSize.height == 1000),
+              "repeated table configuration during a data source callback (stage %d)", stage);
+    }
+
+    /* Automatic height asks for the header during measurement, fixed height during layout. */
+    for (int fixed = 0; fixed <= 1; fixed++) {
+        RemovingHeader *provider = [RemovingHeader new];
+        UITableView *table = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, 320, 160)];
+        [table registerClass:UITableViewCell.class forCellReuseIdentifier:@"row"];
+        if (fixed) table.sectionHeaderHeight = 32;
+        table.dataSource = provider; table.delegate = provider;
+        [table layoutIfNeeded];
+        CHECK(provider.removed && table.numberOfSections == 0, "header reload removes the section (fixed %d)", fixed);
+    }
+
+    __attribute__((objc_precise_lifetime)) TableRows *source = [TableRows new]; source.subtitle = YES;
+    UITableView *t = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, 320, 160) style:UITableViewStylePlain];
+    [t registerClass:UITableViewCell.class forCellReuseIdentifier:@"row"];
+    t.dataSource = source; t.delegate = source; t.estimatedRowHeight = 12;
+    t.sectionHeaderHeight = 32; t.sectionFooterHeight = 24; [t layoutIfNeeded];
+    NSIndexPath *first = [NSIndexPath indexPathForRow:0 inSection:0], *last = [NSIndexPath indexPathForRow:0 inSection:1];
+    UITableViewCell *cell = [t cellForRowAtIndexPath:first];
+    UILabel *detail = label_in(cell, @"Old detail");
+    CHECK(detail && !detail.hidden && !cell.detailTextLabel, "a configured default cell shows a subtitle without a legacy label");
+    source.subtitle = NO;
+    [t reloadRowsAtIndexPaths:@[first] withRowAnimation:UITableViewRowAnimationNone]; [t layoutIfNeeded];
+    UITableViewCell *reloaded = [t cellForRowAtIndexPath:first];
+    CHECK(reloaded && reloaded == cell, "reload exercises reuse of the configured cell");
+    CHECK(detail.hidden || !detail.text.length, "reusing the cell drops its subtitle");
+    cell = reloaded;
+    CGFloat measured = cell.frame.size.height;
+    t.contentOffset = CGPointMake(0, 500); [t layoutIfNeeded];  /* the tall fixed row puts the first row offscreen */
+    cell = [t cellForRowAtIndexPath:last];
+    CGFloat y = cell.frame.origin.y, total = t.contentSize.height;
+    t.sectionHeaderHeight = 52; [t layoutIfNeeded];
+    CGRect header = [t headerViewForSection:0].frame;
+    CHECK(header.size.height == 52 && header.origin.y == t.contentOffset.y + t.adjustedContentInset.top, "a resized header stays pinned");
+    CHECK(cell && cell.frame.origin.y == y + 20 && t.contentSize.height == total + 20, "only the automatic header moves rows");
+    t.sectionFooterHeight = 36; [t layoutIfNeeded];
+    CHECK([t rectForRowAtIndexPath:last].origin.y == y + 32 && t.contentSize.height == total + 32, "only the automatic footer moves rows");
+    CHECK(measured > 12 && [t rectForRowAtIndexPath:first].size.height == measured, "the offscreen row keeps its fitted height");
+    CGFloat h = cell.frame.size.height;
+    t.frame = CGRectMake(0, 0, 140, 160); t.sectionHeaderHeight = 0; [t layoutIfNeeded];
+    CHECK(![t headerViewForSection:0] && cell.frame.size.height > h, "removing the header preserves a pending width change");
+    t.sectionHeaderHeight = UITableViewAutomaticDimension; [t layoutIfNeeded];
+    CHECK([t headerViewForSection:0].frame.size.height > 0, "the automatic header returns");
+    t.frame = CGRectMake(0, 0, 320, 160);
+    t.tableFooterView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 8)];
+    [t layoutIfNeeded];
+    CHECK([t rectForRowAtIndexPath:last].size.height == h, "installing a table footer before layout still refits the widened row");
+}
+
+@interface FloatingSections : TableRows
+@property(nonatomic) NSInteger rows;
+@property(nonatomic) BOOL emptyFooter;
+@property(nonatomic) NSInteger replacementRows;
+@end
+@implementation FloatingSections
+- (CGFloat)tableView:(UITableView *)t heightForHeaderInSection:(NSInteger)s {
+    return t.editing && !s ? 52 : [super tableView:t heightForHeaderInSection:s];
+}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
+    if (s) return 20;
+    NSInteger rows = _rows;
+    if (_replacementRows) {
+        _rows = _replacementRows;
+        _replacementRows = 0;
+        [t reloadData];
+    }
+    return rows;
+}
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip { return 40; }
+- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s { return _emptyFooter && s ? nil : @"Summary"; }
+@end
+
+static void floating_sections(void) {
+    __attribute__((objc_precise_lifetime)) FloatingSections *source = [FloatingSections new];
+    for (NSInteger style = UITableViewStylePlain; style <= UITableViewStyleInsetGrouped; style++) {
+        source.rows = 20;
+        UITableView *t = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, 320, 240) style:style];
+        [t registerClass:UITableViewCell.class forCellReuseIdentifier:@"row"];
+        t.dataSource = source; t.delegate = source; t.sectionHeaderHeight = 32; t.sectionFooterHeight = 28;
+        [t layoutIfNeeded];
+        t.contentOffset = CGPointMake(0, 120); [t layoutIfNeeded];
+        UIView *f = [t footerViewForSection:0];
+        if (style != UITableViewStylePlain) {
+            CHECK(f && f.frame.origin.y == 832, "grouped footer stays after its rows, style %ld", (long)style);
+            continue;
+        }
+        CHECK(f && f.frame.origin.y == 332, "plain footer floats at the viewport bottom");
+        t.contentInset = UIEdgeInsetsMake(16, 0, 20, 0); [t layoutIfNeeded];
+        CHECK(f.frame.origin.y == 312 && [t headerViewForSection:0].frame.origin.y == 136, "both floating views follow insets");
+        t.frame = CGRectMake(0, 0, 280, 200); t.sectionFooterHeight = 36; [t layoutIfNeeded];
+        CHECK(CGRectEqualToRect(f.frame, CGRectMake(0, 264, 280, 36)), "footer follows a simultaneous resize and height change");
+        NSIndexPath *ip = [NSIndexPath indexPathForRow:10 inSection:0];
+        CGRect row = [t rectForRowAtIndexPath:ip];
+        [t scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionTop animated:NO]; [t layoutIfNeeded];
+        CHECK(CGRectGetMaxY([t headerViewForSection:0].frame) == CGRectGetMinY(row), "top scroll clears floating header");
+        [t scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionBottom animated:NO]; [t layoutIfNeeded];
+        CHECK(CGRectGetMinY(f.frame) == CGRectGetMaxY(row), "bottom scroll clears floating footer");
+        NSIndexPath *first = [NSIndexPath indexPathForRow:0 inSection:0];
+        source.rows++;
+        [t insertRowsAtIndexPaths:@[first] withRowAnimation:UITableViewRowAnimationNone];
+        [t scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionBottom animated:NO]; [t layoutIfNeeded];
+        CHECK(CGRectGetMinY([t footerViewForSection:0].frame) == CGRectGetMaxY(row), "immediate scroll after insertion clears footer");
+        source.rows--;
+        [t deleteRowsAtIndexPaths:@[first] withRowAnimation:UITableViewRowAnimationNone];
+        [t scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionTop animated:NO]; [t layoutIfNeeded];
+        CHECK(CGRectGetMaxY([t headerViewForSection:0].frame) == CGRectGetMinY(row), "immediate scroll after deletion clears header");
+        t.frame = CGRectMake(0, 0, 280, 80); [t layoutIfNeeded];
+        CHECK([t footerViewForSection:0].frame.origin.y == 832, "a footer that would obscure every row stays at the section end");
+        t.frame = CGRectMake(0, 0, 280, 200);
+        source.emptyFooter = YES; [t reloadData];
+        NSIndexPath *other = [NSIndexPath indexPathForRow:10 inSection:1];
+        [t scrollToRowAtIndexPath:other atScrollPosition:UITableViewScrollPositionBottom animated:NO]; [t layoutIfNeeded];
+        CHECK(CGRectGetMaxY([t rectForRowAtIndexPath:other]) == CGRectGetMaxY(t.bounds) - t.adjustedContentInset.bottom,
+              "offscreen section with nil title reserves no floating footer");
+        source.emptyFooter = NO;
+        t.contentOffset = CGPointMake(0, 120);
+        source.rows = 5; [t reloadData]; [t layoutIfNeeded];
+        CHECK(!f.superview && [t footerViewForSection:0].frame.origin.y == 232, "shortened section releases its old floating footer");
+        CHECK([t footerViewForSection:1].frame.origin.y == 308, "next footer waits below the incoming section header");
+
+        CGFloat y = [t rectForRowAtIndexPath:other].origin.y;
+        source.replacementRows = 65;
+        [t reloadData];
+        CHECK([t numberOfRowsInSection:0] == 65 && [t rectForRowAtIndexPath:other].origin.y == y + 60 * 40,
+              "a nested reload during row counting keeps the new rows and moves the next section");
+
+        CGFloat next = [t rectForSection:1].origin.y;
+        [t setEditing:YES animated:NO]; [t layoutIfNeeded];
+        NSIndexPath *tail = [NSIndexPath indexPathForRow:64 inSection:0];
+        CGFloat top = 52 + 64 * 40;
+        CHECK([t rectForSection:1].origin.y == next + 20 && [t rectForRowAtIndexPath:tail].origin.y == top &&
+              [[t indexPathForRowAtPoint:CGPointMake(10, top)] isEqual:tail],
+              "a taller editing header moves the last fixed row, its hit target and the next section");
+    }
 }
 
 /* counts how often it is laid out anew */
@@ -494,6 +837,21 @@ static void buttons(void) {
     c.imagePlacement = NSDirectionalRectEdgeTrailing; b.configuration = c; sides(b, YES, "trailing image, right to left");
     b.semanticContentAttribute = ltr; sides(b, NO, "trailing image, left to right");
 
+    /* The symbol's line height must not shrink an explicit vertical reservation and clip the title. */
+    c.image = [UIImage systemImageNamed:@"star.fill"];
+    c.imageColorTransformer = ^UIColor *(UIColor *color) { return UIColor.redColor; };
+    c.imageReservation = 68; c.titleLineBreakMode = NSLineBreakByWordWrapping;
+    for (int top = 0; top < 2; top++) {
+        b.semanticContentAttribute = top ? rtl : ltr;
+        c.imagePlacement = top ? NSDirectionalRectEdgeTop : NSDirectionalRectEdgeBottom;
+        c.title = top ? @"Save" : @"Save for the next trip"; b.configuration = c;
+        CGSize fit = top ? b.intrinsicContentSize : [b sizeThatFits:CGSizeMake(158, CGFLOAT_MAX)];
+        b.frame = CGRectMake(0, 0, top ? ceil(fit.width) : 158, ceil(fit.height)); [b layoutIfNeeded];
+        CGRect slot = b.imageView.frame;
+        CHECK(slot.size.height == 68 && slot.origin.y >= 3 && CGRectGetMaxY(slot) <= b.bounds.size.height - 3 &&
+              columns(b, 2).to >= 0, "the reserved symbol fits %s the visible title", top ? "above" : "below");
+    }
+
     /* Tab buttons take their enabled state and accessibility properties from the item. */
     UITabBar *bar = [[UITabBar alloc] initWithFrame:CGRectMake(0, 0, 390, 62)];
     UITabBarItem *home = [[UITabBarItem alloc] initWithTitle:@"Home" image:nil tag:0];
@@ -533,6 +891,80 @@ static void buttons(void) {
     [button touchesBegan:touches withEvent:nil];
     [button touchesEnded:touches withEvent:nil];
     CHECK(releases == 1, "a fresh press on the replacement fires once");
+}
+
+static UIView *bar_control(UIView *bar, NSString *identifier) {
+    for (UIView *v in bar.subviews)
+        if ([v.accessibilityIdentifier isEqual:identifier]) return v;
+    return nil;
+}
+
+static void date_popover(void) {
+    UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    UIDatePicker *picker = [[UIDatePicker alloc] initWithFrame:CGRectMake(0, 80, 300, 44)];
+    picker.preferredDatePickerStyle = UIDatePickerStyleCompact;
+    [window addSubview:picker]; [window layoutIfNeeded];
+    UIControl *pill = (UIControl *)bar_control(picker, @"isim-datepicker-date");
+    [pill sendActionsForControlEvents:UIControlEventTouchUpInside];
+    UIView *popover = bar_control(window, @"isim-datepicker-popover");
+    CHECK(popover.userInteractionEnabled, "the compact date opens an interactive calendar");
+    picker.datePickerMode = UIDatePickerModeTime;
+    CHECK(!popover.superview || !popover.userInteractionEnabled, "switching to time dismisses the old calendar immediately");
+}
+
+static void tab_item_replacement(void) {
+    UITabBarController *tabs = [UITabBarController new];
+    UIViewController *home = [UIViewController new], *mail = [UIViewController new];
+    home.title = @"Home"; mail.title = @"Mail";
+    tabs.viewControllers = @[home, mail]; tabs.selectedIndex = 1;
+    UITabBar *bar = tabs.tabBar;
+    bar.frame = CGRectMake(0, 0, 390, 62);
+    [bar layoutIfNeeded];
+
+    UITabBarItem *inbox = [[UITabBarItem alloc] initWithTitle:@"Inbox" image:nil tag:1];
+    inbox.badgeValue = @"7";
+    mail.tabBarItem = inbox;
+    [bar layoutIfNeeded];
+    CHECK(bar.items.lastObject == inbox && bar.selectedItem == inbox && tabs.selectedViewController == mail,
+          "replacing the selected item preserves selection on the second tab");
+    UIView *button = bar_control(bar, @"tab-Inbox");
+    CHECK([button.accessibilityValue isEqual:@"7"] && (button.accessibilityTraits & UIAccessibilityTraitSelected),
+          "the replacement button exposes its new badge and selected state");
+
+    home.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Start" image:nil tag:0];
+    CHECK(bar.items.firstObject == home.tabBarItem && bar.selectedItem == inbox,
+          "replacing an unselected item leaves the current selection alone");
+    bar.selectedItem = bar.items.firstObject;
+    [bar.delegate tabBar:bar didSelectItem:bar.selectedItem];
+    CHECK(tabs.selectedViewController == home, "the new item still selects its owning controller");
+    home.tabBarItem = nil;
+    CHECK(bar.items.firstObject == home.tabBarItem && bar.selectedItem == home.tabBarItem && [home.tabBarItem.title isEqual:@"Home"],
+          "resetting the selected item restores the controller's default title");
+
+    UIViewController *fifth = [UIViewController new], *last = [UIViewController new];
+    fifth.title = @"Fifth"; last.title = @"Last";
+    tabs.viewControllers = @[home, mail, [UIViewController new], [UIViewController new], fifth, last];
+    UINavigationController *more = tabs.moreNavigationController;
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+        tabs.selectedViewController = more;
+        UITableView *list = (UITableView *)more.viewControllers.firstObject.view;
+        NSIndexPath *first = [NSIndexPath indexPathForRow:0 inSection:0];
+        [list layoutIfNeeded];
+        CHECK([[list cellForRowAtIndexPath:first].textLabel.text isEqual:@"Fifth"], "the fifth controller is the first row under More");
+        fifth.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Five" image:nil tag:5];
+        [list layoutIfNeeded];
+        CHECK(bar.items.lastObject == more.tabBarItem && bar.selectedItem == more.tabBarItem,
+              "replacing an overflow item preserves More and its selection");
+        CHECK([[list cellForRowAtIndexPath:first].textLabel.text isEqual:@"Five"], "the visible More row uses the replacement title");
+        more.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Others" image:nil tag:0];
+        CHECK(bar.items.lastObject == more.tabBarItem && bar.selectedItem == more.tabBarItem,
+              "replacing the More button preserves its selection");
+        tabs.selectedIndex = 4;
+        fifth.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Selected" image:nil tag:5];
+        [more popToRootViewControllerAnimated:NO];
+        [list layoutIfNeeded];
+        CHECK([[list cellForRowAtIndexPath:first].textLabel.text isEqual:@"Selected"], "the More row updates during an overflow selection");
+    }
 }
 
 static void display_ink(void) {
@@ -683,6 +1115,130 @@ static void symbol_colors(void) {
     }
 }
 
+/* A clipped repaint through a stationary magnified image must reproduce
+   the same samples as the original full pass. */
+static void image_repaint(void) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(80, 8), NO, 1);
+    for (int i = 0; i < 20; i++) {
+        [(i & 1 ? UIColor.redColor : UIColor.blueColor) setFill];
+        UIRectFill(CGRectMake(i * 4, 0, 4, 8));
+    }
+    UIImageView *image = [[UIImageView alloc] initWithImage:UIGraphicsGetImageFromCurrentImageContext()];
+    UIGraphicsEndImageContext();
+    UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 32)];
+    image.frame = CGRectMake(11, 0, 296, 32);
+    [v addSubview:image];
+    for (int k = 1; k <= 3; k++) {
+        CGContextRef full = bitmap(v, k), clipped = bitmap(v, k);
+        CGContextClipToRect(clipped, CGRectMake(68, 5, 117, 20));
+        [v.layer renderInContext:clipped];
+        size_t bytes = CGBitmapContextGetHeight(full) * CGBitmapContextGetBytesPerRow(full);
+        CHECK(!memcmp(CGBitmapContextGetData(full), CGBitmapContextGetData(clipped), bytes),
+              "scaled image survives a partial repaint at %dx", k);
+        CGContextRelease(clipped);
+        CGContextRelease(full);
+    }
+    /* A fractional origin and translucent layer shift the group clip.
+       Replace an animation and repaint its first frame over opaque white. */
+    v.backgroundColor = UIColor.whiteColor;
+    image.frame = CGRectMake(11.125, 0, 203, 32);
+    image.layer.opacity = .57;
+    UIImage *stripes = image.image, *other = solid_square(8, 1, UIColor.greenColor);
+    CGContextRef reference = bitmap(v, 2);
+    image.image = [UIImage animatedImageWithImages:@[other, stripes] duration:600];
+    image.image = [UIImage animatedImageWithImages:@[stripes, other] duration:600];
+    CGContextRef partial = bitmap(v, 2);
+    size_t size = CGBitmapContextGetHeight(reference) * CGBitmapContextGetBytesPerRow(reference);
+    CHECK(image.isAnimating && !memcmp(CGBitmapContextGetData(reference), CGBitmapContextGetData(partial), size),
+          "replacement animation starts with the new first frame");
+    CGContextClipToRect(partial, CGRectMake(68, 5, 117, 20));
+    [v.layer renderInContext:partial];
+    CHECK(!memcmp(CGBitmapContextGetData(reference), CGBitmapContextGetData(partial), size),
+          "fractional image under layer opacity survives partial repaint");
+    image.image = stripes;
+    CHECK(!image.isAnimating, "replacing an animated image with a still stops playback");
+    CGContextRelease(partial);
+    CGContextRelease(reference);
+}
+
+static void image_slices(void) {
+    /* A constant translucent source exposes both seams and overdraw. Keep a clear
+       margin around the requested rect so escaping caps are visible too. */
+    UIImage *base = solid_square(9, 2, [UIColor.redColor colorWithAlphaComponent:.5]);
+    const struct { CGFloat cap; int side; } cases[] = {
+        { 3.5, 14 }, { 3.5, 2 }, { .25, 14 }, { 4.5, 14 }, { 3.5, 0 }
+    };
+    for (int tile = 0; tile <= 1; tile++) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            CGFloat cap = cases[i].cap;
+            int side = cases[i].side;
+            UIImage *image = [base resizableImageWithCapInsets:UIEdgeInsetsMake(cap, cap, cap, cap)
+                resizingMode:tile ? UIImageResizingModeTile : UIImageResizingModeStretch];
+            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+            CGContextRef c = CGBitmapContextCreate(NULL, 72, 72, 8, 288, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+            CGColorSpaceRelease(rgb);
+            CGContextTranslateCTM(c, 0, 72);
+            CGContextScaleCTM(c, 3, -3);
+            UIGraphicsPushContext(c);
+            [image drawInRect:CGRectMake(5, 5, side, side)];
+            UIGraphicsPopContext();
+            const unsigned char *px = CGBitmapContextGetData(c);
+            int errors = 0;
+            for (int y = 0; y < 72; y++) for (int x = 0; x < 72; x++) {
+                BOOL inside = x >= 15 && x < 15 + side * 3 && y >= 15 && y < 15 + side * 3;
+                int alpha = px[4 * (72 * y + x) + 3];
+                errors += inside ? abs(alpha - 128) > 1 : alpha != 0;
+            }
+            CHECK(!errors, "%s 2x image at 3x with %.2fpt caps in %dpt square (%d alpha errors)",
+                  tile ? "tiled" : "stretched", cap, side, errors);
+            CGContextRelease(c);
+        }
+    }
+
+    /* Crop a stripe with distinct ends and a two-pixel repeating middle.
+       A quarter turn plus reflection maps the stored x axis to increasing y. */
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(7, 4), NO, 1);
+    [UIColor.redColor setFill];
+    UIRectFill(CGRectMake(1, 1, 1, 2));
+    UIRectFill(CGRectMake(3, 1, 1, 2));
+    [[UIColor.redColor colorWithAlphaComponent:.5] setFill];
+    UIRectFill(CGRectMake(2, 1, 1, 2));
+    UIRectFill(CGRectMake(4, 1, 2, 2));
+    UIImage *stripe = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    CGImageRef crop = CGImageCreateWithImageInRect(stripe.CGImage, CGRectMake(1, 1, 5, 2));
+    UIImage *turned = [UIImage imageWithCGImage:crop scale:1 orientation:UIImageOrientationRightMirrored];
+    UIImage *reversed = [UIImage imageWithCGImage:crop scale:1 orientation:UIImageOrientationLeft];
+    CGImageRelease(crop);
+    for (int tiled = 0; tiled <= 1; tiled++) {
+        UIEdgeInsets caps = UIEdgeInsetsMake(0, tiled ? 1 : .5, 0, tiled ? 2 : 1.5);
+        UIImage *image = [(tiled ? turned : reversed) resizableImageWithCapInsets:caps resizingMode:UIImageResizingModeTile];
+        if (tiled) image = [image imageWithTintColor:UIColor.blueColor];
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGContextRef c = CGBitmapContextCreate(NULL, 4, 10, 8, 16, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(rgb);
+        CGContextTranslateCTM(c, 0, 10); CGContextScaleCTM(c, 1, -1);
+        UIGraphicsPushContext(c);
+        [UIColor.whiteColor setFill]; UIRectFill(CGRectMake(0, 0, 4, 10));
+        int height = tiled ? 8 : 5;
+        [image drawInRect:CGRectMake(1, 1, 2, height) blendMode:kCGBlendModeCopy alpha:1];
+        UIGraphicsPopContext();
+        const unsigned char *px = CGBitmapContextGetData(c);
+        int errors = 0;
+        for (int y = 0; y < 10; y++) for (int x = 0; x < 4; x++) {
+            const unsigned char *p = px + 4 * (y * 4 + x);
+            if (!y || y > height || !x || x == 3) errors += p[3] != 255 || p[1] != 255;
+            else {
+                int row = tiled ? y : height + 1 - y;
+                int a = row >= height - 1 || !(row % 2) ? 128 : 255;
+                errors += abs(p[3] - a) > 1 || abs(p[tiled ? 2 : 0] - a) > 1 || p[tiled ? 0 : 2] != 0;
+            }
+        }
+        CHECK(!errors, "rotated crop %s (%d errors)", tiled ? "tinted partial tiles" : "natural size", errors);
+        CGContextRelease(c);
+    }
+}
+
 static void directions(void) {
     UIImageView *v = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 40, 40)];
     v.tintColor = UIColor.redColor;
@@ -718,21 +1274,61 @@ static void directions(void) {
     right = columns(v, 0);
     CHECK(right.from > 20 && right.to == 39, "the dark variant keeps the image's RTL setting");
 
-    if (@available(iOS 26.0, *)) return;  /* the glass bar draws its own chevron */
     UINavigationBar *bar = [[UINavigationBar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
     [bar.standardAppearance setBackIndicatorImage:[strip imageFlippedForRightToLeftLayoutDirection] transitionMaskImage:nil];
-    bar.items = @[[UINavigationItem new], [UINavigationItem new]];
+    UINavigationItem *root = [UINavigationItem new], *detail = [UINavigationItem new];
+    root.title = @"Root";
+    root.backButtonTitle = @"Home";
+    detail.backButtonTitle = @"Next";
+    UIBarButtonItem *custom = [[UIBarButtonItem alloc] initWithTitle:@"List" style:UIBarButtonItemStylePlain target:nil action:NULL];
+    bar.items = @[root, detail];
+    bar.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
     [bar layoutIfNeeded];
-    UIView *back = nil;
-    for (UIView *child in bar.subviews) if ([child.accessibilityIdentifier isEqual:@"nav-back"]) back = child;
+    UIView *back = bar_control(bar, @"nav-back");
     CHECK(back != nil, "the bar has a back button");
     if (!back) return;
-    back.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
+    CHECK([back.accessibilityLabel isEqual:@"Home"], "the back title comes from the previous item");
+    CGFloat inset = CGRectGetMinX(back.frame);
     left = columns(back, 0);
-    back.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
-    right = columns(back, 0);
-    CHECK(left.to >= 0 && right.to >= 0 && fabs(left.from + right.to + 1 - back.bounds.size.width) <= 1,
-          "the directional back indicator flips only once");
+    bar.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+    [bar layoutIfNeeded];
+    CHECK(fabs(CGRectGetMaxX(back.frame) + inset - bar.bounds.size.width) < .01,
+          "the bar moves its back button to the right");
+    if (@available(iOS 26.0, *)) {  /* the glass bar draws its own chevron */
+        CHECK(back.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft,
+              "the glass chevron follows the direction of the bar");
+    } else {
+        right = columns(back, 0);
+        CHECK(left.to >= 0 && right.to >= 0 && fabs(left.from + right.to + 1 - back.bounds.size.width) <= 1,
+              "the directional back indicator flips only once");
+    }
+    detail.backAction = [UIAction actionWithTitle:@"Close" image:nil identifier:nil handler:^(UIAction *action) {}];
+    [bar layoutIfNeeded];
+    CHECK([back.accessibilityLabel isEqual:@"Home"], "replacing the tap action leaves the back title alone");
+    detail.backAction = nil;
+    detail.backButtonTitle = nil;
+    detail.backButtonDisplayMode = UINavigationItemBackButtonDisplayModeMinimal;
+    root.backButtonTitle = nil;
+    [bar layoutIfNeeded];
+    CHECK([back.accessibilityLabel isEqual:@"Root"], "the previous title is the fallback even if the top item requests minimal");
+    detail.backButtonDisplayMode = UINavigationItemBackButtonDisplayModeDefault;
+    root.backButtonTitle = @"Home";
+    [bar layoutIfNeeded];
+    root.backBarButtonItem = custom;
+    [bar layoutIfNeeded];
+    CHECK([back.accessibilityLabel isEqual:@"List"], "replacing the back item overrides its fallback title");
+    root.backButtonDisplayMode = UINavigationItemBackButtonDisplayModeGeneric;
+    [bar layoutIfNeeded];
+    CHECK([back.accessibilityLabel isEqual:@"List"], "generic mode keeps an explicit back item title");
+    root.backBarButtonItem = nil;
+    [bar layoutIfNeeded];
+    CHECK([back.accessibilityLabel isEqual:@"Back"], "removing the custom item restores the generic title");
+    detail.leftBarButtonItem = custom;
+    [bar layoutIfNeeded];
+    CHECK(back.hidden, "a leading item replaces the back button");
+    detail.leftItemsSupplementBackButton = YES;
+    [bar layoutIfNeeded];
+    CHECK(!back.hidden, "a change to supplement mode restores the back button");
 }
 
 static void text_field_updates(void) {
@@ -799,9 +1395,25 @@ static void search_icons(void) {
     bar.showsBookmarkButton = YES;
     [bar layoutIfNeeded];
     CGFloat reserved = [field textRectForBounds:field.bounds].size.width;
-    UIView *bookmark = nil;
-    for (UIView *v in bar.subviews) if ([v.accessibilityIdentifier isEqual:@"search-bookmark"]) bookmark = v;
+    UIView *bookmark = bar_control(bar, @"search-bookmark");
     CHECK(bookmark != nil, "an empty bar has its bookmark");
+    BOOL appRTL = bar.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    bar.semanticContentAttribute = appRTL ? UISemanticContentAttributeForceLeftToRight : UISemanticContentAttributeForceRightToLeft;
+    bar.showsCancelButton = YES;
+    [bar layoutIfNeeded];
+    UIView *cancel = bar_control(bar, @"search-cancel");
+    CHECK(cancel && !cancel.hidden && cancel.effectiveUserInterfaceLayoutDirection == bar.effectiveUserInterfaceLayoutDirection,
+          "the cancel button resolves its directional insets with the bar");
+    bar.semanticContentAttribute = UISemanticContentAttributeUnspecified;
+    bar.showsCancelButton = NO;
+    [bar setImage:red_square(10) forSearchBarIcon:UISearchBarIconSearch state:UIControlStateNormal];
+    [bar layoutIfNeeded];
+    span lens = columns(field, 0);
+    CGFloat mid = CGRectGetMidX(field.bounds);
+    CGFloat bookmarkX = CGRectGetMidX(bookmark.frame) - CGRectGetMinX(field.frame);
+    CHECK(lens.to >= lens.from && (appRTL ? lens.from > mid && bookmarkX < mid : lens.to < mid && bookmarkX > mid),
+          "resetting the bar direction returns the magnifier to the leading side, away from the bookmark");
+    [bar setImage:nil forSearchBarIcon:UISearchBarIconSearch state:UIControlStateNormal];
     field.text = @"Ink";
     [bar layoutIfNeeded];
     CHECK(!bookmark.superview, "setting the field text programmatically withdraws the bookmark");
@@ -835,6 +1447,12 @@ static void search_icons(void) {
     [bar layoutIfNeeded];
     CHECK(!bookmark.superview && [field textRectForBounds:field.bounds].size.width > reserved,
           "hiding the bookmark also gives its width back to the text");
+    bar.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+    field.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
+    [bar setNeedsLayout];
+    [bar layoutIfNeeded];
+    CHECK(field.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight,
+          "layout preserves the field's own direction inside a right-to-left bar");
 }
 
 /* A token is foreground content before any text is typed. Its translucent
@@ -1098,6 +1716,13 @@ static void segments(void) {
     CHECK(m.selectedSegmentIndex == UISegmentedControlNoSegment, "a momentary tap leaves no selection");
     [m setEnabled:NO forSegmentAtIndex:0]; tap(m, 75);
     CHECK(count == 2 && ran == 2, "but not for a disabled segment");
+    m.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+    tap(m, 150);
+    CHECK(count == 2 && ran == 2, "the RTL divider belongs to the disabled segment starting there");
+    [m setEnabled:YES forSegmentAtIndex:0]; tap(m, 150);
+    CHECK(count == 3 && seen == 0 && ran == 1, "the same point runs the right segment's action after enabling it");
+    tap(m, 149.5);
+    CHECK(count == 4 && seen == 1 && ran == 2, "just left of the divider still runs the left segment's action");
 }
 
 API_AVAILABLE(ios(26.0))
@@ -1128,6 +1753,161 @@ static void slider_return(void) {
         float expected = mode == 0 ? 0 : mode == 1 ? .25f : .1f;
         CHECK(s.value == expected && changes == (mode != 2), "return to the grab point with ticks, bounds or neither (mode %d, value %g, events %d)", mode, s.value, changes);
     }
+}
+
+/* A fixed-size descendant lays out its content from the inherited safe area.
+   A sibling observes changes without ever reading the insets itself. */
+@interface InsetLayoutView : UIView
+@property(nonatomic) int layouts;
+@end
+@implementation InsetLayoutView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _layouts++;
+    self.subviews.firstObject.frame = UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
+}
+@end
+
+@interface InsetObserverView : UIView
+@property(nonatomic) int changes, reads;
+@end
+@implementation InsetObserverView
+- (UIEdgeInsets)safeAreaInsets { _reads++; return [super safeAreaInsets]; }
+- (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; _changes++; }
+@end
+
+static void nested_safe_area(void) {
+    UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    UIViewController *page = [UIViewController new];
+    window.rootViewController = page;
+    UIEdgeInsets safe = window.safeAreaInsets;
+    UIView *parent = [[UIView alloc] initWithFrame:CGRectMake(safe.left, safe.top, 120, 120)];
+    InsetLayoutView *child = [[InsetLayoutView alloc] initWithFrame:parent.bounds];
+    InsetObserverView *observer = [[InsetObserverView alloc] initWithFrame:parent.bounds];
+    UIView *content = [UIView new];
+    [child addSubview:content];
+    [parent addSubview:child];
+    [parent addSubview:observer];
+    [page.view addSubview:parent];
+    [window layoutIfNeeded];
+    CHECK(CGRectEqualToRect(content.frame, child.bounds), "content starts inside the window safe area");
+    int changes = observer.changes;
+    page.additionalSafeAreaInsets = UIEdgeInsetsMake(24, 12, 0, 0);
+    CHECK(child.safeAreaInsets.top == 24, "an early read sees the new inset without consuming the layout change");
+    [window layoutIfNeeded];
+    CHECK(CGRectEqualToRect(content.frame, CGRectMake(12, 24, 108, 96)) && observer.changes == changes + 1,
+          "controller insets update both nested views");
+    parent.frame = CGRectOffset(parent.frame, 4, 7);
+    [window layoutIfNeeded];
+    CHECK(CGRectEqualToRect(content.frame, CGRectMake(8, 17, 112, 103)) && observer.changes == changes + 2,
+          "moving only the parent updates local safe area geometry");
+    int layouts = child.layouts;
+    parent.frame = CGRectOffset(parent.frame, 0, 1e-11);
+    [window layoutIfNeeded];
+    CHECK(child.layouts == layouts && observer.changes == changes + 2, "ignore solver rounding noise");
+
+    observer.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin;
+    parent.frame = CGRectMake(safe.left + 4, safe.top + 7, 123, 126);
+    [window layoutIfNeeded];
+    CHECK(observer.changes == changes + 3 && observer.safeAreaInsets.top == 11 && observer.safeAreaInsets.left == 5 &&
+          child.layouts == layouts, "autoresizing moves only the flexible sibling");
+    page.additionalSafeAreaInsets = UIEdgeInsetsZero;
+    [window layoutIfNeeded];
+    CHECK(CGRectEqualToRect(content.frame, child.bounds) && observer.changes == changes + 4,
+          "removing the extra insets restores the whole content area");
+    layouts = child.layouts;
+    parent.frame = CGRectOffset(parent.frame, 1, 1);
+    [window layoutIfNeeded];
+    CHECK(child.layouts == layouts && observer.changes == changes + 4,
+          "moving inside the safe area triggers no extra layout or callback");
+}
+
+@interface PullingScrollView : UIScrollView @end
+@implementation PullingScrollView
+- (BOOL)isDragging { return YES; }
+@end
+
+static void refresh_transfer(void) {
+    UIScrollView *old = [UIScrollView new], *pull = [PullingScrollView new];
+    old.contentInset = UIEdgeInsetsMake(12, 0, 0, 0);
+    UIRefreshControl *refresh = [UIRefreshControl new];
+    old.refreshControl = refresh;
+    [refresh beginRefreshing];
+    CHECK(old.contentInset.top > 12, "refreshing reserves space on the original scroll view");
+    pull.refreshControl = refresh;
+    CHECK(!old.refreshControl && old.contentInset.top == 12 && refresh.superview == pull && refresh.refreshing,
+          "transferring a refresh restores the old inset and preserves the active refresh");
+    [refresh endRefreshing];
+
+    __block int calls = 0;
+    [refresh addAction:[UIAction actionWithHandler:^(UIAction *action) {
+        if (++calls == 1) [action.sender endRefreshing];
+    }] forControlEvents:UIControlEventValueChanged];
+    pull.contentOffset = CGPointMake(0, -100);
+    pull.contentOffset = CGPointMake(0, -120);
+    CHECK(calls == 1 && !refresh.refreshing, "synchronous completion fires only once during the same pull");
+}
+
+@interface InsetScrollView : UIScrollView
+@property(nonatomic) int notifications, layouts;
+@end
+@implementation InsetScrollView
+- (void)adjustedContentInsetDidChange { [super adjustedContentInsetDidChange]; _notifications++; }
+- (void)layoutSubviews { _layouts++; [super layoutSubviews]; }
+@end
+
+static void nested_scroll(void) {
+    UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    UIViewController *page = [UIViewController new];
+    window.rootViewController = page;
+    UIEdgeInsets safe = window.safeAreaInsets;
+    UIView *parent = [[UIView alloc] initWithFrame:CGRectMake(safe.left, safe.top, 180, 150)];
+    InsetScrollView *scroll = [[InsetScrollView alloc] initWithFrame:parent.bounds];
+    scroll.contentSize = CGSizeMake(180, 1000);
+    InsetObserverView *child = [[InsetObserverView alloc] initWithFrame:parent.bounds];
+    UIView *wrapper = [[UIView alloc] initWithFrame:parent.bounds];
+    InsetObserverView *row = [[InsetObserverView alloc] initWithFrame:CGRectMake(0, 200, 100, 30)];
+    InsetObserverView *sibling = [[InsetObserverView alloc] initWithFrame:parent.bounds];
+    [wrapper addSubview:child];
+    [wrapper addSubview:row];
+    [scroll addSubview:wrapper];
+    [parent addSubview:scroll];
+    [parent addSubview:sibling];
+    [page.view addSubview:parent];
+    [window layoutIfNeeded];
+    int count = scroll.notifications;
+    page.additionalSafeAreaInsets = UIEdgeInsetsMake(24, 0, 0, 0);
+    [window layoutIfNeeded];
+    CHECK(scroll.contentOffset.y == -24 && scroll.notifications == count + 1,
+          "resting scroll view adjusts once to new controller insets");
+    int layouts = scroll.layouts, changes = child.changes;
+    row.reads = sibling.reads = 0;
+    for (int i = 0; i < 50; i++) {
+        scroll.contentOffset = CGPointMake(0, i);
+        [window layoutIfNeeded];
+    }
+    CHECK(scroll.contentOffset.y == 49 && scroll.layouts == layouts && child.changes == changes + 50,
+          "scrolling changes only descendant insets");
+    CHECK(!row.reads && !sibling.reads, "scroll skips unchanged rows and stationary siblings");
+    page.additionalSafeAreaInsets = UIEdgeInsetsMake(48, 0, 0, 0);
+    [window layoutIfNeeded];
+    CHECK(scroll.contentOffset.y == 49 && scroll.notifications == count + 2,
+          "changing insets after scrolling preserves the user position");
+    layouts = scroll.layouts; changes = child.changes;
+    child.reads = 0;
+    for (int i = 0; i < 50; i++) [window layoutIfNeeded];
+    CHECK(scroll.layouts == layouts && child.changes == changes && !child.reads, "idle scroll stays settled");
+    changes = row.changes;
+    scroll.contentOffset = CGPointMake(0, 155);
+    CHECK(row.safeAreaInsets.top == 3, "a jump reaches a clipped nested row before layout");
+    [row layoutIfNeeded];
+    CHECK(row.changes == changes + 1, "direct descendant layout sees the pending change");
+    [window layoutIfNeeded];
+    CHECK(row.changes == changes + 1, "window layout does not redeliver the change");
+    [parent addSubview:wrapper];
+    [window layoutIfNeeded];
+    CHECK(row.changes == changes + 2 && !row.safeAreaInsets.top, "reparenting updates the row's safe area");
+    refresh_transfer();
 }
 
 /* The custom resolver sees local usable points. Public frames include the presentation transform,
@@ -1600,6 +2380,82 @@ static void alert_changes(void) {
     [field resignFirstResponder];
 }
 
+/* A custom title can be the current editor. Moving the side buttons or collapsing
+   the large title must neither cover those buttons nor detach the editor. */
+static void custom_title_view(void) {
+    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 852, 393)];
+    UIViewController *home = [UIViewController new];
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.contentSize = CGSizeMake(852, 3000);
+    home.view = scroll; home.title = @"Library";
+    UINavigationItem *item = home.navigationItem;
+    UITextField *field = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 440, 30)];
+    item.titleView = field;
+    UIBarButtonItem *left = [[UIBarButtonItem alloc] initWithTitle:@"Folders" style:UIBarButtonItemStylePlain target:nil action:nil];
+    UIBarButtonItem *right = [[UIBarButtonItem alloc] initWithTitle:@"Done" style:UIBarButtonItemStylePlain target:nil action:nil];
+    left.width = right.width = 52;
+    item.leftBarButtonItem = left; item.rightBarButtonItem = right;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:home];
+    UINavigationBar *bar = nav.navigationBar;
+    bar.prefersLargeTitles = YES;
+    window.rootViewController = nav; window.hidden = NO;
+    [window layoutIfNeeded];
+    CGFloat top = scroll.adjustedContentInset.top;
+    scroll.contentOffset = CGPointMake(0, -top);
+    [nav.view setNeedsLayout]; [window layoutIfNeeded]; [bar layoutIfNeeded];
+    CGFloat full = bar.bounds.size.height;
+    CHECK(CGRectGetMidX(field.frame) == 426 && [field becomeFirstResponder], "editable custom title centred in landscape");
+    [bar layoutIfNeeded]; [bar layoutIfNeeded];
+    CHECK(field.isFirstResponder, "idle layout leaves the custom title editing");
+    left.width = 300; [bar layoutIfNeeded];
+    CHECK(CGRectGetMinX(field.frame) >= 320 && field.bounds.size.width == 440, "wide leading item shifts the title without shrinking it");
+    right.width = 240; [bar layoutIfNeeded];
+    CHECK(CGRectGetMinX(field.frame) >= 320 && CGRectGetMaxX(field.frame) <= 592 && field.bounds.size.width >= 250,
+          "title fits between both buttons (%g to %g)", CGRectGetMinX(field.frame), CGRectGetMaxX(field.frame));
+    UIView *hit = [bar hitTest:CGPointMake(240, 22) withEvent:nil];
+    CHECK([hit isKindOfClass:[UIControl class]] && ![hit isDescendantOfView:field], "the leading button receives taps up to its inner edge");
+    scroll.contentOffset = CGPointMake(0, 100 - top);
+    [bar layoutIfNeeded];
+    CHECK(bar.bounds.size.height < full && field.isFirstResponder, "collapsing the large title preserves focus");
+    left.width = 52; [bar layoutIfNeeded];
+    CHECK(CGRectGetMaxX(field.frame) <= 592 && field.bounds.size.width == 440, "title regains its width beside the trailing item");
+    right.width = 52; [bar layoutIfNeeded];
+    CHECK(CGRectGetMidX(field.frame) == 426 && field.isFirstResponder, "title recentres without ending editing");
+    left.width = right.width = 405; [bar layoutIfNeeded];
+    CHECK(field.bounds.size.width == 0, "no space remains between the buttons");
+    item.titleView = nil; [bar layoutIfNeeded];
+    CHECK(!field.superview && !field.isFirstResponder, "clearing the title removes the editor");
+
+    UIViewController *detail = [UIViewController new];
+    detail.navigationItem.titleView = field;
+    [nav pushViewController:detail animated:NO]; [window layoutIfNeeded]; [bar layoutIfNeeded];
+    CHECK(field.superview == bar && field.bounds.size.width == 440, "reusing a squeezed title restores its requested width");
+    [nav popViewControllerAnimated:NO]; [window layoutIfNeeded];
+    left.width = right.width = 52; item.titleView = field; [bar layoutIfNeeded];
+    CHECK(field.bounds.size.width == 440, "reattaching a title restores its requested width");
+    if (@available(iOS 26.0, *)) {
+        if (bar.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular) {
+            item.leftBarButtonItem = item.rightBarButtonItem = nil;
+            field = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 440, 30)]; item.titleView = field;
+            UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
+            item.searchController = search;
+            item.preferredSearchBarPlacement = UINavigationItemSearchBarPlacementIntegrated;
+            [nav.view setNeedsLayout]; [window layoutIfNeeded]; [bar layoutIfNeeded];
+            search.active = YES; [bar setNeedsLayout]; [bar layoutIfNeeded];
+            CHECK(field.bounds.size.width == 440 && search.searchBar.superview == bar && CGRectGetMaxX(field.frame) < CGRectGetMinX(search.searchBar.frame),
+                  "active integrated search keeps its space beside the title");
+            search.active = NO;
+            bar.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+            [bar setNeedsLayout]; [bar layoutIfNeeded];
+            CHECK(CGRectGetMaxX(search.searchBar.frame) < CGRectGetMinX(field.frame), "trailing search mirrors with the title");
+            item.preferredSearchBarPlacement = UINavigationItemSearchBarPlacementIntegratedButton;
+            [bar layoutIfNeeded];
+            CHECK(search.searchBar.superview != bar, "switching to the search button removes the old field");
+        }
+    }
+    window.hidden = YES;
+}
+
 /* A large title and the view under it are whole at rest and go under the bar's row as the content scrolls. */
 API_AVAILABLE(ios(26.0))
 static void large_titles(void) {
@@ -1644,6 +2500,26 @@ static void large_titles(void) {
         } else {
             shown = rows(bar, title.frame.origin.x + 2, 130, YES);
             CHECK(shown.length == 60, "and so is the view under them (%lu of 60 px)", (unsigned long)shown.length);
+
+            UIView *shared = home.navigationItem.largeSubtitleView;
+            home.navigationItem.largeSubtitleView = nil;
+            home.navigationItem.subtitleView = shared;
+            CGFloat inset = 0;
+            for (int pass = 0; pass < 3; pass++) {
+                BOOL rtl = pass == 1;
+                bar.semanticContentAttribute = rtl ? UISemanticContentAttributeForceRightToLeft : UISemanticContentAttributeForceLeftToRight;
+                [bar layoutIfNeeded];
+                CGRect heading = [title convertRect:title.bounds toView:bar];
+                CGRect subtitle = [shared convertRect:shared.bounds toView:bar];
+                if (!pass) inset = CGRectGetMinX(heading);
+                CGFloat edge = rtl ? CGRectGetMaxX(bar.bounds) - CGRectGetMaxX(subtitle) : CGRectGetMinX(subtitle);
+                CHECK([shared isDescendantOfView:bar] && [title isDescendantOfView:bar] &&
+                      CGRectGetMinY(subtitle) > CGRectGetMinY(heading) && fabs(edge - inset) < .01,
+                      "shared subtitle below large title, %s pass %d (inset %g, expected %g)",
+                      rtl ? "RTL" : "LTR", pass + 1, edge, inset);
+            }
+            home.navigationItem.subtitleView = nil;
+            home.navigationItem.largeSubtitleView = shared;
         }
         for (int left = 12; left >= 0; left -= 2) {
             scroll.contentOffset = CGPointMake(0, full - row - left - top);
@@ -1676,13 +2552,261 @@ static void fitted_line_taps(void) {
     }
 }
 
+static void check_gap(UIView *above, UIView *below, CGFloat expected, const char *what) {
+    CGFloat gap = CGRectGetMinY(below.frame) - CGRectGetMaxY(above.frame);
+    CHECK(fabs(gap - expected) < .01, "%s (gap %g, expected %g)", what, gap, expected);
+}
+
+static void stack_spacing(void) {
+    UIView *first = [UIView new], *middle = [UIView new], *last = [UIView new];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[first, middle, last]];
+    stack.frame = CGRectMake(0, 0, 80, 150);
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.distribution = UIStackViewDistributionFillEqually;
+    stack.spacing = 6;
+    [stack setCustomSpacing:12 afterView:first];
+    [stack setCustomSpacing:18 afterView:middle];
+    [stack layoutIfNeeded];
+    check_gap(middle, last, 18, "the middle view has its custom gap");
+
+    middle.hidden = YES;
+    [stack layoutIfNeeded];
+    check_gap(first, last, 12, "hiding the middle view leaves the first view's gap");
+    middle.hidden = NO;
+    [stack layoutIfNeeded];
+    check_gap(middle, last, 18, "showing the middle view restores its custom gap");
+
+    [stack removeArrangedSubview:middle];
+    CHECK(middle.superview == stack && stack.arrangedSubviews.count == 2,
+          "removing an arrangement leaves its view in the hierarchy");
+    [stack insertArrangedSubview:middle atIndex:0];
+    [stack layoutIfNeeded];
+    CHECK([stack customSpacingAfterView:middle] == UIStackViewSpacingUseDefault,
+          "removing an arrangement clears its custom spacing");
+    check_gap(middle, first, 6, "reinserting a removed arrangement uses the default gap at the new position");
+    check_gap(first, last, 12, "the other custom gap survives removal and insertion");
+
+    [first removeFromSuperview];
+    CHECK(stack.arrangedSubviews.count == 2, "removing a subview also removes its arrangement");
+    [stack insertArrangedSubview:first atIndex:1];
+    [stack layoutIfNeeded];
+    CHECK([stack customSpacingAfterView:first] == UIStackViewSpacingUseDefault,
+          "detaching a subview clears its custom spacing");
+    check_gap(first, last, 6, "reinserting a detached subview uses the stack's default gap");
+}
+
+/* The final character's logical trailing edge can be on the left. */
+static CGRect text_view_last_letter(UITextView *v, int tk, BOOL rtl) {
+    NSRange last = [v.text rangeOfComposedCharacterSequenceAtIndex:v.text.length - 1];
+    UITextPosition *end = v.endOfDocument, *start = [v positionFromPosition:end offset:-(NSInteger)last.length];
+    UITextRange *range = [v textRangeFromPosition:start toPosition:end];
+    CGRect a = [v caretRectForPosition:start], b = [v caretRectForPosition:end];
+    CGFloat x = CGRectGetMidX(a), dx = CGRectGetMidX(b) - x;
+    CGRect box = [v firstRectForRange:range];
+    NSArray<UITextSelectionRect *> *pieces = [v selectionRectsForRange:range];
+    NSString *sample = [v.text stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+    CHECK((rtl ? dx < -1 : dx > 1) && fabs(box.size.width - fabs(dx)) < .01 &&
+          fabs(CGRectGetMidX(box) - (x + dx / 2)) < .01 && fabs(CGRectGetMidY(box) - CGRectGetMidY(b)) < .01,
+          "TextKit %d '%s' last letter spans the carets (%g to %g, width %g)", tk, sample.UTF8String, x, x + dx, box.size.width);
+    CHECK(pieces.count == 1 && CGRectEqualToRect(pieces.firstObject.rect, box),
+          "TextKit %d '%s' selection matches the last letter (%lu pieces)", tk, sample.UTF8String, (unsigned long)pieces.count);
+    for (int side = 0; side < 2; side++) {
+        CGPoint q = CGPointMake(x + dx * (side ? .75 : .25), CGRectGetMidY(a));
+        UITextPosition *hit = [v closestPositionToPoint:q];
+        NSInteger offset = hit ? [v offsetFromPosition:start toPosition:hit] : -1;
+        CHECK(offset == (side ? (NSInteger)last.length : 0),
+              "TextKit %d '%s' tap near %s returns offset %ld", tk, sample.UTF8String, side ? "end" : "start", (long)offset);
+    }
+    return box;
+}
+static UITextRange *text_view_range(UITextView *v, NSInteger i, NSInteger j) {
+    UITextPosition *start = v.beginningOfDocument;
+    return [v textRangeFromPosition:[v positionFromPosition:start offset:i]
+                        toPosition:[v positionFromPosition:start offset:j]];
+}
+
+static void text_view_runs(UITextView *v, int tk) {
+    for (NSString *s in @[@"fi", @"e\u0301", @"A😀", @"A👩‍💻", @"אב A"]) {
+        v.text = s;
+        text_view_last_letter(v, tk, NO);
+    }
+    for (NSString *s in @[@"لا", @"سلام", @"A אב"]) {
+        v.text = s;
+        text_view_last_letter(v, tk, YES);
+    }
+    /* Adjacent selections must meet even when a ZWJ sequence has no single glyph. */
+    for (NSString *s in @[@"a👩‍🐢b", @"א👩‍🐢ב"]) {
+        v.text = s;
+        NSInteger split = (NSInteger)s.length - 1;
+        CGRect prefix = [v firstRectForRange:text_view_range(v, 0, split)];
+        CGRect suffix = [v firstRectForRange:text_view_range(v, split, split + 1)];
+        CGFloat gap = fmax(CGRectGetMinX(prefix), CGRectGetMinX(suffix)) - fmin(CGRectGetMaxX(prefix), CGRectGetMaxX(suffix));
+        CHECK(fabs(gap) < .01, "TextKit %d adjacent selections meet after unligated emoji (gap %g)", tk, gap);
+    }
+    v.text = @"A אב";
+    CGRect a = [v firstRectForRange:text_view_range(v, 0, 2)];
+    CGRect b = [v firstRectForRange:text_view_range(v, 2, 4)];
+    CGRect both = [v firstRectForRange:text_view_range(v, 0, 4)];
+    CHECK(a.size.width > 1 && b.size.width > 1 && fabs(CGRectGetMaxX(a) - CGRectGetMinX(b)) < .01 &&
+          CGRectEqualToRect(CGRectUnion(a, b), both), "TextKit %d mixed text selection spans both runs", tk);
+    NSArray<UITextSelectionRect *> *parts = [v selectionRectsForRange:text_view_range(v, 0, 3)];
+    CHECK(parts.count == 2 && CGRectEqualToRect(parts.firstObject.rect, a) &&
+          CGRectGetMinX(parts.lastObject.rect) > CGRectGetMaxX(a), "TextKit %d partial mixed selection leaves a gap", tk);
+    v.text = @"A אב 12";
+    parts = [v selectionRectsForRange:text_view_range(v, 0, 6)];
+    CGRect digit = [v firstRectForRange:text_view_range(v, 5, 6)];
+    CHECK(parts.count == 2 && CGRectGetMaxX(parts.firstObject.rect) == CGRectGetMaxX(digit) &&
+          CGRectGetMinX(parts.lastObject.rect) > CGRectGetMaxX(digit), "adjacent visual spans merge across logical runs");
+    CHECK(parts.firstObject.containsStart && parts.firstObject.containsEnd &&
+          !parts.lastObject.containsStart && !parts.lastObject.containsEnd, "one visual span contains both logical endpoints");
+    v.text = @"אב AB";
+    UITextRange *prefix = text_view_range(v, 0, 4);
+    parts = [v selectionRectsForRange:prefix];
+    CHECK(parts.count == 2 && parts.lastObject.containsStart && parts.firstObject.containsEnd &&
+          CGRectEqualToRect([v firstRectForRange:prefix], parts.lastObject.rect), "RTL prefix starts in the right span");
+    v.textAlignment = NSTextAlignmentRight;
+    v.text = @"1 אב\nX";
+    CGRect row = [v firstRectForRange:text_view_range(v, 0, 4)];
+    parts = [v selectionRectsForRange:text_view_range(v, 0, 6)];
+    CHECK(parts.count == 2 && CGRectGetMinX(parts.firstObject.rect) < CGRectGetMinX(row) - 10 &&
+          CGRectGetMaxX(parts.firstObject.rect) == CGRectGetMaxX(row), "RTL continuation extends left after a leading digit");
+    v.textAlignment = NSTextAlignmentLeft;
+    v.text = @"אב\nגד";
+    parts = [v selectionRectsForRange:text_view_range(v, 0, 5)];
+    CGRect first = [v firstRectForRange:text_view_range(v, 0, 2)];
+    CHECK(parts.count == 2 && CGRectContainsRect(parts.firstObject.rect, first) &&
+          CGRectGetMinY(parts.lastObject.rect) > CGRectGetMinY(first), "TextKit %d RTL selection covers the first paragraph", tk);
+    v.text = @"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀";
+    CGFloat firstY = CGRectGetMidY([v caretRectForPosition:v.beginningOfDocument]);
+    CGFloat y = firstY;
+    for (NSInteger i = 0; i < (NSInteger)v.text.length; i += 2) {
+        UITextRange *range = text_view_range(v, i, i + 2);
+        CGRect box = [v firstRectForRange:range];
+        y = CGRectGetMidY(box);
+        UITextPosition *hit = [v closestPositionToPoint:CGPointMake(box.origin.x + .25 * box.size.width, y)];
+        CHECK(box.size.width > 1 && hit && [v offsetFromPosition:range.start toPosition:hit] == 0,
+              "TextKit %d wrapped emoji at UTF-16 offset %ld stays on its line", tk, (long)i);
+    }
+    CHECK(y > firstY, "TextKit %d emoji selection wraps", tk);
+}
+static void text_view_carets(void) {
+    for (int tk = 1; tk <= 2; tk++) {
+        CGRect frame = CGRectMake(0, 0, 210, 64);
+        UITextView *v = tk == 1 ? [[UITextView alloc] initWithFrame:frame textContainer:nil] : [[UITextView alloc] initWithFrame:frame];
+        v.font = [UIFont systemFontOfSize:18];
+        v.textAlignment = NSTextAlignmentLeft;
+        text_view_runs(v, tk);
+        v.text = @"AB";
+        text_view_last_letter(v, tk, NO);
+        v.text = @"אב";
+        CGRect before = text_view_last_letter(v, tk, YES);
+        v.textContainerInset = UIEdgeInsetsMake(15, 11, 8, 9);
+        CGRect after = text_view_last_letter(v, tk, YES);
+        CHECK(fabs(after.origin.x - before.origin.x - 11) < .01 && fabs(after.origin.y - before.origin.y - 7) < .01,
+              "TextKit %d selection follows text container insets", tk);
+        v.contentInset = UIEdgeInsetsMake(4, 0, 5, 0);
+        v.text = @"A\nB\nC\nD\nא";
+        [v insertText:@"ב"];
+        CHECK(v.contentOffset.y > 0 && [v.text hasSuffix:@"אב"], "TextKit %d scrolls to the inserted letter", tk);
+        CGRect scrolled = text_view_last_letter(v, tk, YES);
+        v.contentOffset = CGPointZero;
+        CGRect unscrolled = text_view_last_letter(v, tk, YES);
+        CHECK(CGRectEqualToRect(scrolled, unscrolled), "TextKit %d scrolling preserves content coordinates", tk);
+        [v deleteBackward];
+        text_view_last_letter(v, tk, YES);
+        /* A negative advance on the i must not cut off the preceding W. */
+        v.attributedText = [[NSAttributedString alloc] initWithString:@"WiWW"
+            attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:18], NSKernAttributeName: @-10}];
+        CGRect wide = [v firstRectForRange:text_view_range(v, 0, 1)];
+        CGRect tight = [v firstRectForRange:text_view_range(v, 0, 2)];
+        CHECK(wide.size.width > 0 && CGRectContainsRect(tight, wide), "TextKit %d selection keeps wide glyph before negative advance", tk);
+    }
+}
+
+
+/* iSim's settings reload walks the application's windows, even in this offscreen test. */
+static void dynamic_design(void) {
+    extern void isim_ui_accessibility_reload_settings(void);
+    if (!UIApplication.sharedApplication) (void)[UIApplication new];
+    UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    UILabel *label = [UILabel new];
+    label.adjustsFontForContentSizeCategory = YES;
+    [window addSubview:label];
+    NSString *original = UIApplication.sharedApplication.preferredContentSizeCategory;
+    isim_ui_accessibility_reload_settings();
+    UIFontDescriptor *body = [UIFontDescriptor preferredFontDescriptorWithTextStyle:UIFontTextStyleBody];
+    UIFontDescriptor *serif = [body fontDescriptorWithDesign:UIFontDescriptorSystemDesignSerif];
+    UIFontDescriptor *styled = [serif fontDescriptorWithSymbolicTraits:serif.symbolicTraits | UIFontDescriptorTraitItalic |
+                                                                      UIFontDescriptorTraitBold | UIFontDescriptorTraitLooseLeading];
+    label.font = [UIFont fontWithDescriptor:styled size:0];
+    /* Both runs start at 17 pt but follow different caps as the category changes. */
+    setenv("ISIM_CONTENT_SIZE", UIContentSizeCategoryLarge.UTF8String, 1);
+    isim_ui_accessibility_reload_settings();
+    UIFont *base = [UIFont systemFontOfSize:17];
+    UIFont *low = [UIFontMetrics.defaultMetrics scaledFontForFont:base maximumPointSize:20];
+    UIFont *high = [UIFontMetrics.defaultMetrics scaledFontForFont:base maximumPointSize:28];
+    NSMutableAttributedString *pair = [[NSMutableAttributedString alloc] initWithString:@"AB" attributes:@{NSFontAttributeName: low}];
+    [pair addAttribute:NSFontAttributeName value:high range:NSMakeRange(1, 1)];
+    UILabel *runs = [UILabel new]; runs.adjustsFontForContentSizeCategory = YES;
+    runs.attributedText = pair; [window addSubview:runs];
+    for (NSString *category in @[UIContentSizeCategoryAccessibilityLarge, UIContentSizeCategoryExtraSmall, original]) {
+        setenv("ISIM_CONTENT_SIZE", category.UTF8String, 1);
+        isim_ui_accessibility_reload_settings();
+        CGFloat size = [UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize;
+        CHECK([label.font.fontDescriptor isEqual:[UIFont fontWithDescriptor:styled size:size].fontDescriptor],
+              "Dynamic Type retains the serif design, weight, italic and leading at %g pt", size);
+        UIFont *a = [runs.attributedText attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL];
+        UIFont *b = [runs.attributedText attribute:NSFontAttributeName atIndex:1 effectiveRange:NULL];
+        CHECK(a.pointSize == fmin(size, 20) && b.pointSize == fmin(size, 28),
+              "adjacent fonts retain distinct Dynamic Type caps at %g pt", size);
+    }
+}
+
+@interface CALayer (ReplicaClockTest)
+- (BOOL)_isim_tickAnimations:(double)now;
+@end
+@interface ReplicaObserver : NSObject <CAAnimationDelegate>
+@property(nonatomic) int stops, lateStarts;
+@end
+@implementation ReplicaObserver
+- (void)animationDidStart:(CAAnimation *)animation { if (_stops) ++_lateStarts; }
+- (void)animationDidStop:(CAAnimation *)animation finished:(BOOL)finished { if (finished) ++_stops; }
+@end
+
+static void replica_completion(void) {
+    CAReplicatorLayer *group = [CAReplicatorLayer layer];
+    group.instanceCount = 2;
+    group.instanceDelay = 2;
+    CALayer *child = [CALayer layer];
+    [group addSublayer:child];
+    ReplicaObserver *observer = [ReplicaObserver new];
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.beginTime = 10;
+    fade.duration = 1;
+    fade.repeatCount = 1;  /* keep the same duration under ISIM_ANIMATIONS=0 */
+    fade.timeOffset = 1.5;
+    fade.removedOnCompletion = NO;
+    fade.delegate = observer;
+    [child addAnimation:fade forKey:@"fade"];
+    /* Original plays at 8.5–9.5, before beginTime. The copy plays at 10.5–11.5. */
+    [child _isim_tickAnimations:9.75];
+    BOOL replay = [child _isim_tickAnimations:10.75];
+    CHECK(replay && observer.stops == 1 && !observer.lateStarts,
+          "delayed copy plays without reopening callbacks (%d stops, %d late starts)", observer.stops, observer.lateStarts);
+    [child removeAllAnimations];
+}
+
 int main(void) {
     @autoreleasepool {
-        fitted_line_taps(); alert_changes();
+        replica_completion();
+        snapshot_traits(); stack_spacing();
+        nested_safe_area(); nested_scroll(); custom_title_view();
+        text_view_carets(); fitted_line_taps(); alert_changes();
         text_field_updates(); search_icons(); search_tokens();
         if (@available(iOS 26.0, *)) { placeholder_alignment(); segment_title_ink(); }
-        color_spaces(); font_widths(); labels(); lists(); buttons(); symbol_colors(); directions(); progress(); steppers(); segments(); sheet_tint();
+        color_spaces(); font_widths(); labels(); lists(); table_rows(); floating_sections(); buttons(); tab_item_replacement(); symbol_colors(); image_repaint(); image_slices(); directions(); progress(); steppers(); segments(); sheet_tint();
         if (@available(iOS 26.0, *)) { semantic_colors(); window_colors(); progress_ink(); switch_layers(); slider_edges(); slider_return(); menu_titles(); menu_light(); menu_changes(); large_titles(); sheet_detents(); sheet_refraction(); }
+        dynamic_design(); date_popover();
         printf("uikit controls: %d/%d passed\n", checks - failures, checks);
     }
     return failures ? 1 : 0;

@@ -13,6 +13,7 @@
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <pango/pangofc-font.h>
+#include <pango/pangofc-fontmap.h>
 #include <hb.h>
 #include <hb-ot.h>
 #include <fontconfig/fontconfig.h>
@@ -28,6 +29,7 @@ cairo_t *isim_host_cairo(void);
 cairo_t *isim_host_swap_cairo(cairo_t *n);
 cairo_surface_t *isim_image_get_surface(int hd, int *owned);
 int isim_image_adopt_surface(cairo_surface_t *s);
+ISIM_GUEST_ABI unsigned isim_font_generation(void);
 ISIM_GUEST_ABI int isim_image_load_data(const void *data, unsigned long len, double *w, double *h);
 ISIM_GUEST_ABI void isim_image_pixel_size(int hd, double *w, double *h);
 
@@ -563,23 +565,38 @@ void isim_cg_draw_image_tiled(int hd, double sx, double sy, double sw, double sh
 
 /* ---------------- Core Text: Pango layouts ---------------- */
 #define CT_SYSTEM_FAMILY "Adwaita Sans,Inter,Noto Sans,sans-serif"      /* the system font, as UIKit text */
-/* one context per base direction: natural (from the text), left-to-right, right-to-left */
+/* Each Pango font map can cache an earlier fallback. Refresh the map
+   that will shape the text, including layouts created before a different
+   thread registered the font. The default app has no extra fonts. */
+static void ct_refresh_fonts(PangoContext *ctx) {
+    unsigned generation = isim_font_generation();
+    if (!generation) return;
+    PangoFontMap *map = pango_context_get_font_map(ctx);
+    if (GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(map), "isim-font-generation")) == generation) return;
+    if (PANGO_IS_FC_FONT_MAP(map)) pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(map));
+    g_object_set_data(G_OBJECT(map), "isim-font-generation", GUINT_TO_POINTER(generation));
+}
+/* Drawing changes the context matrix. Like Pango's default font map,
+   keep a thread's contexts (natural, LTR, RTL) local to that thread. */
 static PangoContext *ct_context_dir(int dir) {
-    static PangoContext *ctx[3];
+    static GPrivate slots[] = { G_PRIVATE_INIT(g_object_unref), G_PRIVATE_INIT(g_object_unref), G_PRIVATE_INIT(g_object_unref) };
     int k = dir < 0 ? 0 : dir == 0 ? 1 : 2;
-    if (!ctx[k]) {
-        ctx[k] = pango_font_map_create_context(pango_cairo_font_map_get_default());
-        pango_cairo_context_set_resolution(ctx[k], 72);
+    PangoContext *ctx = g_private_get(&slots[k]);
+    if (!ctx) {
+        ctx = pango_font_map_create_context(pango_cairo_font_map_get_default());
+        pango_cairo_context_set_resolution(ctx, 72);
         cairo_font_options_t *fo = cairo_font_options_create();
         cairo_font_options_set_antialias(fo, CAIRO_ANTIALIAS_GRAY);
         cairo_font_options_set_hint_style(fo, CAIRO_HINT_STYLE_SLIGHT);
         cairo_font_options_set_hint_metrics(fo, CAIRO_HINT_METRICS_OFF);
-        pango_cairo_context_set_font_options(ctx[k], fo);
+        pango_cairo_context_set_font_options(ctx, fo);
         cairo_font_options_destroy(fo);
-        pango_context_set_round_glyph_positions(ctx[k], FALSE);      /* Core Text positions glyphs at fractional advances */
-        if (k) pango_context_set_base_dir(ctx[k], k == 1 ? PANGO_DIRECTION_LTR : PANGO_DIRECTION_RTL);
+        pango_context_set_round_glyph_positions(ctx, FALSE);      /* Core Text positions glyphs at fractional advances */
+        if (k) pango_context_set_base_dir(ctx, k == 1 ? PANGO_DIRECTION_LTR : PANGO_DIRECTION_RTL);
+        g_private_set(&slots[k], ctx);
     }
-    return ctx[k];
+    ct_refresh_fonts(ctx);
+    return ctx;
 }
 static PangoContext *ct_context(void) { return ct_context_dir(-1); }
 void *isim_ct_layout_create(const char *markup, double width, int align, double spacing, int single) {
@@ -590,6 +607,52 @@ void *isim_ct_layout_create(const char *markup, double width, int align, double 
     pango_layout_set_alignment(l, align == 1 ? PANGO_ALIGN_CENTER : align == 2 ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT);
     if (spacing > 0) pango_layout_set_spacing(l, (int)(spacing * PANGO_SCALE));
     return l;
+}
+/* The paragraph font comes from its first character. A single span
+   must agree with it and have no independent shaping or spacing. */
+struct ct_pens { double size; int weight, italic; guint serial, ctx_serial; };
+static void ct_system_pens(PangoLayout *l, const struct isim_ct_para *p) {
+    if (!p->single || p->width || p->family[0] || p->nshapes || !(p->size > 0) || !isfinite(p->size) || !p->weight) return;
+    PangoAttrList *attrs = pango_layout_get_attributes(l);
+    if (!attrs) return;
+    PangoAttrIterator *it = pango_attr_list_get_iterator(attrs);
+    int start, end;
+    pango_attr_iterator_range(it, &start, &end);
+    int plain = (size_t)end >= strlen(pango_layout_get_text(l));
+    GSList *all = pango_attr_iterator_get_attrs(it);
+    for (GSList *a = all; a; a = a->next) {
+        PangoAttribute *attr = a->data;
+        switch (attr->klass->type) {
+        case PANGO_ATTR_SIZE: plain &= ((PangoAttrSize *)attr)->size == round(p->size * PANGO_SCALE); break;
+        case PANGO_ATTR_WEIGHT: plain &= ((PangoAttrInt *)attr)->value == p->weight; break;
+        case PANGO_ATTR_STYLE: plain &= ((PangoAttrInt *)attr)->value == (p->italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL); break;
+        case PANGO_ATTR_FOREGROUND: case PANGO_ATTR_FOREGROUND_ALPHA: break;
+        default: plain = 0;
+        }
+        pango_attribute_destroy(attr);
+    }
+    g_slist_free(all);
+    pango_attr_iterator_destroy(it);
+    if (plain) {
+        struct ct_pens *pens = g_new(struct ct_pens, 1);
+        *pens = (struct ct_pens){ p->size, p->weight, p->italic, 0, 0 };
+        g_object_set_data_full(G_OBJECT(l), "isim-ct-pens", pens, g_free);
+    }
+}
+void isim_ct_system_line(PangoLayout *l, double size, int weight, int italic);
+/* Context changes during drawing can replace a line. Adjust each
+   shaped line once, keeping runs, hit tests and drawing in agreement. */
+static PangoLayoutLine *line_at(PangoLayout *l, int line) {
+    PangoContext *ctx = pango_layout_get_context(l);
+    ct_refresh_fonts(ctx);
+    PangoLayoutLine *ln = pango_layout_get_line_readonly(l, line);
+    struct ct_pens *pens = line || !ln ? NULL : g_object_get_data(G_OBJECT(l), "isim-ct-pens");
+    if (pens && (pens->serial != pango_layout_get_serial(l) || pens->ctx_serial != pango_context_get_serial(ctx))) {
+        isim_ct_system_line(l, pens->size, pens->weight, pens->italic);
+        pens->serial = pango_layout_get_serial(l);
+        pens->ctx_serial = pango_context_get_serial(ctx);
+    }
+    return ln;
 }
 void *isim_ct_layout_create_para(const char *markup, const struct isim_ct_para *p) {
     PangoLayout *l = pango_layout_new(ct_context_dir(p->dir));
@@ -639,10 +702,14 @@ void *isim_ct_layout_create_para(const char *markup, const struct isim_ct_para *
         pango_layout_set_tabs(l, ta);
         pango_tab_array_free(ta);
     }
+    ct_system_pens(l, p);
     return l;
 }
 void isim_ct_layout_free(void *l) { if (l) g_object_unref(l); }
-int isim_ct_layout_lines(void *l) { return pango_layout_get_line_count(l); }
+int isim_ct_layout_lines(void *l) {
+    ct_refresh_fonts(pango_layout_get_context(l));
+    return pango_layout_get_line_count(l);
+}
 /* trailing whitespace width of a line */
 static double line_trailing(PangoLayout *l, PangoLayoutLine *ln) {
     const char *text = pango_layout_get_text(l);
@@ -654,6 +721,7 @@ static double line_trailing(PangoLayout *l, PangoLayoutLine *ln) {
 }
 void isim_ct_line_info(void *lp, int line, double *asc, double *desc, double *width, double *x, double *baseline, int *start, int *len, double *trailing) {
     PangoLayout *l = lp;
+    if (!line_at(l, line)) return;
     PangoLayoutIter *it = pango_layout_get_iter(l);
     for (int i = 0; i < line && pango_layout_iter_next_line(it); i++) {}
     PangoLayoutLine *ln = pango_layout_iter_get_line_readonly(it);
@@ -666,7 +734,6 @@ void isim_ct_line_info(void *lp, int line, double *asc, double *desc, double *wi
     *trailing = line_trailing(l, ln);
     pango_layout_iter_free(it);
 }
-static PangoLayoutLine *line_at(void *l, int line) { return pango_layout_get_line_readonly(l, line); }
 
 /* HarfBuzz font of a Pango font at 1 unit per font unit (variation coordinates kept); free with hb_font_destroy */
 static hb_font_t *unit_font(PangoFont *f, double *scale, double size) {
@@ -721,11 +788,12 @@ static unsigned short ct_glyph(PangoGlyph g) {
 }
 int isim_ct_line_runs(void *l, int line, struct isim_ct_run *out, int max) {
     PangoLayoutLine *ln = line_at(l, line); if (!ln) return 0;
+    if (!out || max <= 0) return (int)g_slist_length(ln->runs);
     int n = 0; double x = 0;
     for (GSList *r = ln->runs; r; r = r->next) {
         PangoGlyphItem *gi = r->data;
         double w = (double)pango_glyph_string_get_width(gi->glyphs) / PANGO_SCALE;
-        if (out && n < max) {
+        if (n < max) {
             struct isim_ct_run *o = &out[n]; memset(o, 0, sizeof *o);
             o->start = gi->item->offset; o->len = gi->item->length; o->glyphs = gi->glyphs->num_glyphs; o->x = x; o->width = w;
             PangoFontDescription *fd = pango_font_describe(gi->item->analysis.font);
@@ -776,8 +844,10 @@ int isim_ct_run_glyphs(void *l, int line, int run, unsigned short *glyphs, doubl
 void isim_ct_run_ink(void *l, int line, int run, int start, int len, double *rect) {
     double x; PangoGlyphItem *gi = run_at(l, line, run, &x);
     rect[0] = rect[1] = rect[2] = rect[3] = 0;
-    if (!gi || len <= 0) return;
-    for (int i = 0; i < start && i < gi->glyphs->num_glyphs; i++) x += (double)gi->glyphs->glyphs[i].geometry.width / PANGO_SCALE;
+    /* A cached CTRun range can outlive a font refresh that formed ligatures. */
+    if (!gi || len <= 0 || start < 0 || start >= gi->glyphs->num_glyphs) return;
+    len = MIN(len, gi->glyphs->num_glyphs - start);
+    for (int i = 0; i < start; i++) x += (double)gi->glyphs->glyphs[i].geometry.width / PANGO_SCALE;
     PangoRectangle ink;
     pango_glyph_string_extents_range(gi->glyphs, start, start + len, gi->item->analysis.font, &ink, NULL);
     if (ink.width <= 0 || ink.height <= 0) { rect[0] = x; return; }
@@ -798,18 +868,20 @@ double isim_ct_line_x_at(void *l, int line, int byte_index) {
     return (double)x / PANGO_SCALE;
 }
 void isim_ct_line_draw(void *l, int line, double x, double y, const double *tm, const double *rgba) {
-    PangoLayoutLine *ln = line_at(l, line); if (!ln) return;
+    /* Line zero always exists. Avoid shaping it before the drawing
+       context invalidates it again. */
+    if (line && !line_at(l, line)) return;
     cairo_t *cr = isim_host_cairo();
     pango_cairo_update_context(cr, pango_layout_get_context(l));
     pango_layout_context_changed(l);
-    ln = line_at(l, line);
+    PangoLayoutLine *ln = line_at(l, line);
     cairo_save(cr);
     cairo_translate(cr, x, y);
     if (tm) { cairo_matrix_t m; cairo_matrix_init(&m, tm[0], tm[1], tm[2], tm[3], tm[4], tm[5]); cairo_transform(cr, &m); }
     cairo_scale(cr, 1, -1);                         /* Core Graphics text space is y-up */
     cairo_new_path(cr); cairo_move_to(cr, 0, 0);
     cairo_set_source_rgba(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
-    pango_cairo_show_layout_line(cr, ln);
+    if (ln) pango_cairo_show_layout_line(cr, ln);
     cairo_restore(cr);
     /* back to user space: fonts, metrics and runs do not depend on the device transform of the last draw */
     pango_context_set_matrix(pango_layout_get_context(l), NULL);

@@ -30,6 +30,7 @@ void isim_ui_device_orientation_changed(int deviceOrientation);   /* the device 
 UIUserInterfaceStyle isim_ui_style(void);              /* style currently used to resolve dynamic colors */
 void isim_ui_push_style(UIUserInterfaceStyle s);
 void isim_ui_pop_style(void);
+BOOL isim_ui_same_color(UIColor *old, UIColor *color);
 void isim_ui_rgba(UIColor *c, double out[4]);          /* resolve against the current style */
 void isim_ui_paint_rgba(UIColor *c, double out[4]);    /* flat system ink on the current drawing target */
 /* Always resolves base. Returns YES for an opaque shaded ramp in rgba (4n entries). */
@@ -127,6 +128,7 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UICo
 @property (nonatomic, readonly) BOOL _isim_rounded;
 @property (nonatomic, readonly, nullable) NSString *_isim_design;
 - (UIFont *)_isim_variantWeight:(CGFloat)w italic:(BOOL)italic mono:(BOOL)mono tabular:(BOOL)tabular design:(nullable NSString *)design;
+- (nullable UIFont *)_isim_refreshedWithPreferredFont:(UIFont *)preferred;
 - (UIFont *)_isim_fontWithLeadingChange:(CGFloat)change;
 @property (nonatomic, readonly, nullable) NSString *_isim_family;   /* nil = system font */
 @end
@@ -137,6 +139,8 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UICo
 - (void)_isim_renderAsSublayer;
 @end
 @interface UIView (IsimPrivate)
+- (UIEdgeInsets)_isim_currentSafeAreaInsets;
+- (void)_isim_invalidateSafeArea;
 - (void)_isim_dimForSheet:(BOOL)on;
 - (CGRect)_isim_layoutFrame;                         /* the frame without the transform (isim layout) */
 - (UIViewController *)_isim_viewController;
@@ -149,6 +153,7 @@ void isim_ui_draw_attributed(NSAttributedString *s, UIFont *_Nullable font, UICo
 - (CGFloat)_isim_uniformRadius;             /* the corner radius for single-radius shapes (glass) */
 
 - (void)_isim_layoutPass;
+- (void)_isim_layoutForSubviewChange:(UIView *)child;
 - (CGSize)_isim_fittingSize;                /* intrinsic size adjusted by fixed width/height constraints */
 - (CGPoint)_isim_toWindow:(CGPoint)p;
 - (CGPoint)_isim_fromWindow:(CGPoint)p;

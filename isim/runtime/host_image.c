@@ -457,14 +457,14 @@ static void draw_proc(cairo_t *c, struct img *im, double w, double h) {
         cairo_fill(c);
         break;
     case PROC_ELLIPSIS: {                       /* fill: 0 dots, 2 circle outline, 3 filled circle with cut-out dots */
-        double r = w * 0.075, cy = h / 2;
+        double dot = im->fill >= 2 ? s * 0.075 : w * 0.09;
+        double gap = im->fill >= 2 ? s * 0.22 : w * 0.34;
         if (im->fill >= 2) {
-            cairo_arc(c, w / 2, cy, w * 0.44, 0, 2 * M_PI);
+            cairo_arc(c, cx, cy, r, 0, 2 * M_PI);
             if (im->fill == 3) { cairo_fill(c); cairo_set_operator(c, CAIRO_OPERATOR_CLEAR); }
             else { cairo_set_line_width(c, lw); cairo_stroke(c); }
-        } else r = w * 0.09;
-        double gap = im->fill >= 2 ? w * 0.22 : w * 0.34;
-        for (int k = -1; k <= 1; k++) { cairo_new_sub_path(c); cairo_arc(c, w / 2 + k * gap, cy, r, 0, 2 * M_PI); }
+        }
+        for (int k = -1; k <= 1; k++) { cairo_new_sub_path(c); cairo_arc(c, cx + k * gap, cy, dot, 0, 2 * M_PI); }
         cairo_fill(c);
         cairo_set_operator(c, CAIRO_OPERATOR_OVER);
         break; }
@@ -514,12 +514,24 @@ static void draw_proc(cairo_t *c, struct img *im, double w, double h) {
 /* The image backend truncates the bilinear fractions to seven bits.
  * Bias each magnified axis by half a step for nearest rounding.
  * Keep the image rectangle and the parent clip in device coordinates. */
-static void image_bilinear_round(cairo_t *c, cairo_pattern_t *bitmap) {
+static void image_bilinear_round(cairo_t *c, cairo_pattern_t *bitmap, double w, double h) {
     cairo_matrix_t m;
     cairo_get_matrix(c, &m);
     if (m.xy || m.yx || m.xx < 1 || m.yy < 1 || (m.xx == 1 && m.yy == 1) ||
         cairo_surface_get_type(cairo_get_group_target(c)) != CAIRO_SURFACE_TYPE_IMAGE) return;
-    cairo_matrix_init_translate(&m, m.xx > 1 ? 1. / 256 : 0, m.yy > 1 ? 1. / 256 : 0);
+    /* Cairo centres the 16.16 sampling error on the clip. Anchor it to
+       the image centre instead so narrow repaints sample the same texels. */
+    double ix = nearbyint(65536 / m.xx), iy = nearbyint(65536 / m.yy);
+    if (!(ix > 0 && iy > 0)) return;
+    double sx = m.xx * ix / 65536, sy = m.yy * iy / 65536;
+    double tx = (m.xx > 1 ? 1. / 256 : 0) + (1 - sx) * w / 2;
+    double ty = (m.yy > 1 ? 1. / 256 : 0) + (1 - sy) * h / 2;
+    /* A clip centre can fall on a pixel or halfway between pixels. Put
+       the inverse translation a quarter of a 16.16 unit above the nearest
+       grid point so neither case hits a rounding tie in Cairo. */
+    if (m.xx > 1) tx = (nearbyint(tx * 65536 - m.x0 * ix) + .25 + m.x0 * ix) / 65536;
+    if (m.yy > 1) ty = (nearbyint(ty * 65536 - m.y0 * iy) + .25 + m.y0 * iy) / 65536;
+    cairo_matrix_init(&m, sx, 0, 0, sy, tx, ty);
     cairo_pattern_set_matrix(bitmap, &m);
 }
 
@@ -540,7 +552,7 @@ ISIM_GUEST_ABI void isim_image_draw(int hd, double x, double y, double w, double
         cairo_pattern_t *bitmap = cairo_pattern_create_for_surface(im->surf);
         cairo_pattern_set_filter(bitmap, CAIRO_FILTER_GOOD);
         cairo_pattern_set_extend(bitmap, CAIRO_EXTEND_PAD);
-        if (!tint && alpha == 1) image_bilinear_round(c, bitmap);
+        if (!tint && alpha == 1) image_bilinear_round(c, bitmap, im->w, im->h);
         if (tint) {
             cairo_set_source_rgba(c, tint[0], tint[1], tint[2], tint[3] * alpha);
             cairo_mask(c, bitmap);

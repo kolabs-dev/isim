@@ -67,7 +67,7 @@ void isim_ui_hide_edit_menu(void);
     NSInteger y = fwd ? MIN(x + 1, ISIM_TI_LEN) : MAX(x - 1, 0); return isim_ti_range(NSMakeRange((NSUInteger)MIN(x, y), (NSUInteger)labs(y - x))); } \
 - (NSWritingDirection)baseWritingDirectionForPosition:(UITextPosition *)p inDirection:(UITextStorageDirection)d { return NSWritingDirectionLeftToRight; } \
 - (void)setBaseWritingDirection:(NSWritingDirection)w forRange:(UITextRange *)r {} \
-- (CGRect)firstRectForRange:(UITextRange *)r { NSArray *a = [self _isim_selectionRectsForRange:isim_ti_nsrange(r)]; return a.count ? [a[0] CGRectValue] : CGRectNull; } \
+- (CGRect)firstRectForRange:(UITextRange *)r { return isim_ti_first_rect(self, isim_ti_nsrange(r)); } \
 - (CGRect)caretRectForPosition:(UITextPosition *)p { return [self _isim_caretRectForIndex:(NSUInteger)MAX(0, MIN(isim_ti_off(p), ISIM_TI_LEN))]; } \
 - (NSArray<UITextSelectionRect *> *)selectionRectsForRange:(UITextRange *)r { return isim_ti_selection_rect_objects(self, isim_ti_nsrange(r)); } \
 - (UITextPosition *)closestPositionToPoint:(CGPoint)p { return isim_ti_pos((NSInteger)[self _isim_indexAtPoint:p]); } \
@@ -99,6 +99,7 @@ void isim_ui_hide_edit_menu(void);
 - (void)delete:(id)sender { isim_ti_delete(self); } \
 - (void)_isim_promptForReplace:(id)sender { isim_ui_show_text_menu(self); }
 
+CGRect isim_ti_first_rect(id<IsimEditableText> v, NSRange r);
 NSArray<UITextSelectionRect *> *isim_ti_selection_rect_objects(id<IsimEditableText> v, NSRange r);
 /* text attribute edits (allowsEditingTextAttributes): paragraph alignment, attribute conversion */
 BOOL isim_ti_can_style(id<IsimEditableText> v);

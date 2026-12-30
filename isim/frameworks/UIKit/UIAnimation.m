@@ -267,7 +267,12 @@ static NSMutableSet *live_animators;               /* running animators stay ali
     double v = isim_ui_timeline_time(_tl);
     isim_ui_timeline_set(_tl, v, NO, (_reversed ? -1 : 1) * _speed);
     _running = YES;
-    if (_pausesOnCompletion && !_watch) {                       /* no automatic finish: pause at the end instead */
+    [self _isim_updateWatch];
+}
+- (void)_isim_updateWatch {
+    if (!_running || !_pausesOnCompletion) {
+        [_watch invalidate]; _watch = nil;
+    } else if (!_watch) {
         __weak UIViewPropertyAnimator *ws = self;
         _watch = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { [ws _isim_watch]; }];
         [NSRunLoop.mainRunLoop addTimer:_watch forMode:NSRunLoopCommonModes];
@@ -278,6 +283,7 @@ static NSMutableSet *live_animators;               /* running animators stay ali
     double v = isim_ui_timeline_time(_tl);
     if ((!_reversed && v >= [self _isim_end]) || (_reversed && v <= 0)) {
         isim_ui_timeline_set(_tl, _reversed ? 0 : [self _isim_end], YES, 1);
+        [_watch invalidate]; _watch = nil;   /* _isim_run installs a fresh timer on resume */
         _running = NO;
     }
 }
@@ -294,6 +300,7 @@ static NSMutableSet *live_animators;               /* running animators stay ali
     if (_state == UIViewAnimatingStateStopped) return;
     [self _isim_activate];
     isim_ui_timeline_set(_tl, isim_ui_timeline_time(_tl), YES, 1);
+    [_watch invalidate]; _watch = nil;
     _running = NO;
 }
 - (CGFloat)fractionComplete {
@@ -311,7 +318,11 @@ static NSMutableSet *live_animators;               /* running animators stay ali
     _reversed = r;
     if (_running && _tl) isim_ui_timeline_set(_tl, isim_ui_timeline_time(_tl), NO, (r ? -1 : 1) * _speed);
 }
-- (void)setPausesOnCompletion:(BOOL)p { _pausesOnCompletion = p; if (_tl) isim_ui_timeline_set_autofinish(_tl, !p); }
+- (void)setPausesOnCompletion:(BOOL)p {
+    _pausesOnCompletion = p;
+    if (_tl) isim_ui_timeline_set_autofinish(_tl, !p);
+    [self _isim_updateWatch];
+}
 - (void)stopAnimation:(BOOL)withoutFinishing {
     if (_state != UIViewAnimatingStateActive) return;
     [_watch invalidate]; _watch = nil;
@@ -323,7 +334,8 @@ static NSMutableSet *live_animators;               /* running animators stay ali
 - (void)finishAnimationAtPosition:(UIViewAnimatingPosition)pos {
     if (_state == UIViewAnimatingStateActive && _pausesOnCompletion) {            /* a paused-at-completion animator */
         isim_ui_timeline_finish(_tl, pos == UIViewAnimatingPositionStart ? 1 : pos == UIViewAnimatingPositionEnd ? 0 : 2);
-        [self _isim_done:pos];
+        /* Start and End already called _isim_reached synchronously. A completion may have restarted us. */
+        if (pos == UIViewAnimatingPositionCurrent) [self _isim_done:pos];
         return;
     }
     if (_state != UIViewAnimatingStateStopped) return;

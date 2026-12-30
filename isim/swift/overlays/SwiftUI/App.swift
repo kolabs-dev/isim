@@ -208,9 +208,11 @@ final class _SUIHostView: UIView {
         if graph.rendering || graph.measuring { graph.pending = true; return }
         graph.render(bounds: bounds, safeArea: safeAreaInsets, traits: traitCollection)
         if intrinsicAsked {                                     // the content may have a new ideal size
-            let old = intrinsic
+            let old = intrinsicBeforeReplacement ?? intrinsic
+            intrinsicBeforeReplacement = nil
             intrinsic = nil
-            if autoInvalidatesIntrinsicSize, old != intrinsicContentSize { invalidateIntrinsicContentSize() }
+            // Notify Auto Layout without discarding the size we just measured.
+            if autoInvalidatesIntrinsicSize, old != intrinsicContentSize { super.invalidateIntrinsicContentSize() }
         }
         afterRender?()
     }
@@ -219,10 +221,23 @@ final class _SUIHostView: UIView {
     // sizing: the content's ideal size, like iOS's hosting view (Auto Layout, UIStackView, sizeToFit)
     private var intrinsic: CGSize?
     private var intrinsicAsked = false
+    private var intrinsicBeforeReplacement: CGSize?
+    fileprivate func rootViewDidChange() {
+        // A caller can read the new size before layout. Keep the old size for
+        // the next automatic comparison, even across multiple replacements.
+        if intrinsicBeforeReplacement == nil { intrinsicBeforeReplacement = intrinsic }
+        intrinsic = nil
+    }
     /// UIHostingController.sizingOptions contains .intrinsicContentSize: a new ideal size invalidates it
     var autoInvalidatesIntrinsicSize = false
     /// after each render (UIHostingController.sizingOptions .preferredContentSize)
     var afterRender: (() -> Void)?
+    override func invalidateIntrinsicContentSize() {
+        intrinsicAsked = false
+        intrinsicBeforeReplacement = nil
+        intrinsic = nil
+        super.invalidateIntrinsicContentSize()
+    }
     override var intrinsicContentSize: CGSize {
         intrinsicAsked = true
         if let s = intrinsic { return s }
@@ -267,7 +282,13 @@ public struct UIHostingControllerSizingOptions: OptionSet, Sendable {
 /// UIKit integration: hosts a SwiftUI view hierarchy in a view controller.
 open class UIHostingController<Content: View>: UIViewController {
     let graph: _Graph
-    public var rootView: Content { didSet { box.value = rootView; graph.invalidate() } }
+    public var rootView: Content {
+        didSet {
+            box.value = rootView
+            (graph.hostView as? _SUIHostView)?.rootViewDidChange()
+            graph.invalidate()
+        }
+    }
     let box: _RootBox<Content>
     /// What the controller keeps up to date from its content's ideal size: preferredContentSize (a popover or a
     /// child's container sizes to it) and its view's intrinsicContentSize (invalidated when the content changes).

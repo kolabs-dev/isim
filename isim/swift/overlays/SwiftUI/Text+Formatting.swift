@@ -4,10 +4,9 @@
 // `minimumScaleFactor`, `allowsTightening`, and the SF Symbol modifiers (`imageScale`, `symbolVariant`,
 // `symbolRenderingMode`).
 //
-// Adapted rendering: isim's text engine draws one font and colour per label and has no attributed strings, so text
-// with mixed styles is laid out here word by word (one UILabel per styled word) inside a container UILabel that
-// carries the whole string (`dump` and `taptext` see it). Italics are drawn as a sheared label (isim's fonts have no
-// italic faces); underline / strikethrough are hairline views; kerning places the characters one by one.
+// Mixed styles are laid out word by word inside a container UILabel for hit testing.
+// Modern labels draw adjacent runs together to preserve fractional advances.
+// Older styles can draw a word at a time and shear an upright face for italics.
 import UIKit
 
 // MARK: - Text attributes
@@ -304,7 +303,11 @@ struct _TextRun {
     var code = false
     var custom: [ObjectIdentifier: AnyHashable] = [:]
     func sameStyle(_ o: _TextRun) -> Bool {
-        font == o.font && color == o.color && italic == o.italic && underline == o.underline && strike == o.strike
+        // A future Dynamic Type cap does not change the current line. withSize
+        // copies the face without scaling metadata, so compare leading separately.
+        let sameFont = font == o.font || (font.pointSize == o.font.pointSize && font.leading == o.font.leading &&
+            font.withSize(font.pointSize) == o.font.withSize(o.font.pointSize))
+        return sameFont && color == o.color && italic == o.italic && underline == o.underline && strike == o.strike
             && kerning == o.kerning && baseline == o.baseline && link == o.link && code == o.code && image === o.image && custom == o.custom
     }
     var plain: Bool { image == nil && !italic && underline == nil && strike == nil && kerning == 0 && baseline == 0 && link == nil && !code && custom.isEmpty }
@@ -417,7 +420,7 @@ private let _listSecondary = Color("list-secondary") { UIColor { UIColor(white: 
         if a.tabularDigits || env._textStyle.tabularDigits { f.tabularDigits = true }
         let italic = a.italic || f.isItalic || env._textStyle.italic || md.italic
         // from iOS 26 the italic face draws the text; the older look slants the upright one
-        let italicFace = italic && _isimGlassLook && f.platform == nil && f.customName == nil && f.design != .monospaced && f.design != .serif
+        let italicFace = italic && _isimGlassLook && f.platform == nil && f.customName == nil && f.design != .monospaced
         if italicFace { f.isItalic = true }
         let link = md.link ?? t._x.link
         let color = link != nil ? tint : _rowColor(a.color ?? env._ink, env)
@@ -773,7 +776,7 @@ final class _SUIRichLabel: UILabel {
             if _isimGlassLook, !r.code, !r.italic {
                 // drawn along with the words before it (see below)
                 if !apart, let last = strings.indices.last, joins(strings[last].last, p, runs) {
-                    strings[last].text.append(NSAttributedString(string: String(repeating: " ", count: max(0, p.start - strings[last].end)), attributes: attributes(runs[strings[last].last.run])))
+                    appendGap(p.start - strings[last].end, between: strings[last].last.run...p.run, runs, to: strings[last].text)
                     strings[last].text.append(NSAttributedString(string: p.text, attributes: attributes(r)))
                     strings[last].last = p; strings[last].end = p.start + p.text.count
                 } else {
@@ -818,12 +821,12 @@ final class _SUIRichLabel: UILabel {
             l.font = runs[s.first.run].font; l.textColor = runs[s.first.run].color
             l.lineBreakMode = .byClipping
             if i == strings.count - 1, !apart, let node, node.truncated {       // the rest of the text, for the ellipsis
-                var end = s.end
+                var end = s.end, previous = s.last.run
                 for p in node.hidden where !p.text.isEmpty && runs[p.run].image == nil {
-                    // A split word continues without a space. Preserve actual gaps between words.
-                    let gap = String(repeating: " ", count: max(0, p.start - end))
-                    s.text.append(NSAttributedString(string: gap + p.text, attributes: attributes(runs[p.run])))
+                    appendGap(p.start - end, between: previous...p.run, runs, to: s.text)
+                    s.text.append(NSAttributedString(string: p.text, attributes: attributes(runs[p.run])))
                     end = p.start + p.text.count
+                    previous = p.run
                 }
                 l.frame.size.width = node.frame.width - s.first.frame.minX
                 l.lineBreakMode = _tailMode(l.frame.width, l.font)
@@ -834,6 +837,18 @@ final class _SUIRichLabel: UILabel {
     }
     private func attributes(_ r: _TextRun) -> [NSAttributedString.Key: Any] {
         r.kerning == 0 ? [.font: r.font, .foregroundColor: r.color] : [.font: r.font, .foregroundColor: r.color, .kern: r.kerning]
+    }
+    // A gap can span a trailing space, a whitespace-only run and a leading
+    // space. Use the same face and kerning for each as when measuring it.
+    private func appendGap(_ count: Int, between range: ClosedRange<Int>, _ runs: [_TextRun], to text: NSMutableAttributedString) {
+        var left = count
+        for i in range {
+            if left <= 0 { break }
+            let run = runs[i]
+            let n = i == range.upperBound ? left : min(left, run.text.reversed().prefix { $0 == " " || $0 == "\t" }.count)
+            if n > 0 { text.append(NSAttributedString(string: String(repeating: " ", count: n), attributes: attributes(run))) }
+            left -= n
+        }
     }
     /// Whether two placed words are next to each other on a line with the same baseline and height.
     private func joins(_ a: _RichTextNode.Placed, _ b: _RichTextNode.Placed, _ runs: [_TextRun]) -> Bool {

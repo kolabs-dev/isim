@@ -750,8 +750,15 @@ static double box_em(const struct symbol_box *box, double w, double h, int weigh
         points *= (own[0] / one[0] + own[1] / one[1]) / 2;
     } else scale = 2;
     symbol_box_size(box, natural, weight, scale, own);
-    double stretched = (w / own[0] + h / own[1]) / 2;
-    return fabs(stretched - 1) < .025 ? points : points * stretched;
+    /* A measured box can round to a square at just one size. Fit both
+       dimensions so extra room on one axis never enlarges the artwork. */
+    double stretched = fmin(w / own[0], h / own[1]);
+    double em = fabs(stretched - 1) < .025 ? points : points * stretched;
+    /* Without a rounded margin the ink can outgrow the box. Use the
+       reference fit as a ceiling so rounding never enlarges a tiny mark. */
+    if (3 * natural * symbol_margins[scale - 1] <= .5)
+        em = fmin(em, 32 * fmin(w / one[0], h / one[1]));
+    return em;
 }
 
 /* The point size a fitted symbol draws at, from its image's size. The margin around it does not scale with the symbol, and

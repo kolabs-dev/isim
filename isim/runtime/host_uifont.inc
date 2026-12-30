@@ -21,6 +21,7 @@ enum {
     UIItalicBetween = UIItalicFaces - 2 * UIWeights
 };
 static int have_ui_faces, have_mono_faces;
+static pthread_mutex_t ui_lock = PTHREAD_MUTEX_INITIALIZER;
 static const double UIMonoWidth = 1.07;
 /* the middle of iOS's middle dot and bullet above the baseline, in ems of the face, and the size of one to the other */
 static const double UIDotHeight = .292, UIBulletScale = 1.64;
@@ -429,6 +430,7 @@ static struct {
     unsigned char *map, *font;                      /* the collection, and the bundled font in it */
     size_t size, gpos, hmtx;                        /* the bundled font, and its own tables' places in it */
     size_t dirs, dir, metrics, step, kerning, room; /* the directories; the faces' hmtx and GPOS, and the space for each */
+    int graded;                                    /* the contour table matches this font */
     unsigned glyphs, gpos_length, raised;           /* raised: the glyph of the colon between digits */
     int units, count[2], between[2];                /* upright and italic faces in use, and those of them between the designs */
     int firsts, seconds;                            /* kerning classes */
@@ -439,7 +441,7 @@ static struct {
     unsigned char first[sizeof ui_advances / sizeof *ui_advances], second[sizeof ui_advances / sizeof *ui_advances];
     unsigned char pair[sizeof ui_kerning / sizeof *ui_kerning];                 /* the class of its first characters */
     unsigned short *kern;                           /* for each two classes, the row of ui_kerning, plus one */
-    struct { double size; int weight; UIKind kind; } faces[UIFaces];
+    struct { double size, italic_shift; int weight; UIKind kind; } faces[UIFaces];
 } ui;
 
 /* The classes of the kerning table: ui_kerning's characters are the same or have none in common between any two of its
@@ -637,6 +639,7 @@ static void ui_write_face(int k, double size, int weight, UIKind kind) {
         hb_position_t xheight;
         hb_ot_metrics_get_position_with_fallback(font, HB_OT_METRICS_TAG_X_HEIGHT, &xheight);
         shift = -UISlant * xheight / 2;
+        ui.faces[k].italic_shift = shift / em;
     }
     for (unsigned g = 0; g < ui.glyphs; g++) {
         unsigned from = ui.plain[g] && ui.plain[g] < ui.glyphs ? ui.plain[g] : g;
@@ -699,13 +702,12 @@ static void ui_write_face(int k, double size, int weight, UIKind kind) {
 /* The family list for system text. Without a free face, one that is close in weight and size has to do. The lock
    protects face allocation and publication only. It does not synchronise Pango layout or drawing. */
 static const char *ui_family(double size, int weight, UIKind kind, char *buf, size_t cap) {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     if (!have_ui_faces) return SYSTEM_SANS;
     int italic = kind == UIItalic, start = italic ? UIUpright : 0, best = -1;
     double nearest = HUGE_VAL;
     size = ui_face_size(size, kind == UIRounded);
     int between = (size != 17 && size != 28) || weight % 100 || weight < 100 || weight > 100 * UIWeights;
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&ui_lock);
     for (int k = start; k < start + ui.count[italic]; k++) {
         double away = fabs(ui.faces[k].size - size) + abs(ui.faces[k].weight - weight) / 10. + (ui.faces[k].kind != kind ? 100 : 0);
         if (away < nearest) { nearest = away; best = k; }
@@ -716,7 +718,7 @@ static const char *ui_family(double size, int weight, UIKind kind, char *buf, si
         ui.faces[best].size = size; ui.faces[best].weight = weight; ui.faces[best].kind = kind;
         ui_write_face(best, size, weight, kind);
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&ui_lock);
     snprintf(buf, cap, "isim UI %d," SYSTEM_SANS, best);
     return buf;
 }
@@ -756,6 +758,11 @@ static double ui_step(const struct ui_pens *p, gunichar before, gunichar c, guni
     int kerns = !digit && !(p->tabular && next >= '0' && next <= '9');
     return sum * p->size / 2048 + p->tracking + (!kerns ? 0 : ui_raised_colon(before, c, next) ? ui_raised_kern(p, next) : ui_pen_kern(p, c, next));
 }
+/* The contour data is specific to the bundled Adwaita Sans build. A new
+   revision or a repacked font needs a fresh check before applying it. */
+static int ui_curve_source(const unsigned char *head, unsigned length) {
+    return head && length >= 12 && get32(head + 4) == 0x00040042 && get32(head + 8) == 0x4cfd0caf;
+}
 /* Makes the collection for one bundled file and adds a family "isim UI n" for each face, copying the patterns fontconfig
    has for the file, so nothing is scanned again. */
 static int ui_faces_from(const char *path) {
@@ -793,6 +800,7 @@ static int ui_faces_from(const char *path) {
         ui.map = memory >= 0 ? isim_shm_map(memory, total, 1) : NULL;
         if (ui.map && isim_shm_path(memory, file, sizeof file)) {
             unsigned char *out = ui.map;
+            ui.graded = ui_curve_source(head, head_len);
             ui.font = out + body;
             memcpy(ui.font, font, size);
             memcpy(out + drawn, glyf->data, glyf->len); memcpy(out + drawn + glyf->len, loca->data, loca->len);

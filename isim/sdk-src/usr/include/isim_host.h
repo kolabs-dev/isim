@@ -98,6 +98,7 @@ enum { ISIM_TEXT_MONO = 1, ISIM_TEXT_ITALIC = 2, ISIM_TEXT_TABULAR = 4 };
 void isim_text_measure_f(const char *utf8, const char *family, double size, double weight, int mono, double maxw, int lines, double *w, double *h);
 void isim_text_end_point_f(const char *utf8, const char *family, double size, double weight, int mono, double maxw, double *x, double *y);
 void isim_text_draw_f(const char *utf8, const char *family, double x, double y, double w, double size, double weight, int mono, int align, int lines, const double *rgba);
+unsigned isim_font_generation(void);   /* changes after each successful registration, including unlisted fonts */
 int isim_font_register(const char *path);
 int isim_font_register_listed(const char *path, int listed);   /* listed 0: usable by name, not listed as the app's */
 int isim_font_app_face(int i, char *family, int famlen, char *ps, int pslen);   /* registered app fonts, in order */
@@ -162,6 +163,11 @@ void isim_tl_free(void *t);
 void isim_tl_size(void *t, double *w, double *h);
 int isim_tl_line_count(void *t);
 void isim_tl_line(void *t, int i, int *start, int *len, double *rect, double *baseline);
+/* Resolved direction and visual spans of first..last (inclusive byte offsets).
+   Return the total pair count and write up to cap pairs. cap 0 asks only for direction. */
+int isim_tl_ranges(void *t, int i, int first, int last, int *rtl, double *x, int cap);
+/* Negative tracking: return one connected span or -1 for the per-cell fallback. */
+int isim_tl_tight_range(void *t, int i, int first, int last, int *rtl, double *x);
 void isim_tl_index_rect(void *t, int byte, double *rect);
 int isim_tl_index_at(void *t, double x, double y, int *trailing);
 void isim_tl_draw(void *t, double x, double y, const double *rgba);

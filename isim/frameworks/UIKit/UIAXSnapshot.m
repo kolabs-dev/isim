@@ -75,10 +75,15 @@ static NSString *ax_type(UIView *v, BOOL *leaf) {
     return @"other";
 }
 
+/* Match the VoiceOver traversal, including when deriving a label from descendants. */
+static BOOL ax_visible(UIView *v) {
+    return !v.hidden && v.alpha > 0.01 && !v.accessibilityElementsHidden;
+}
+
 /* the texts a container's label is made of: its labels' text, or a subview's own accessibility label (an icon-only
    button's image keeps its title, as on iOS) */
 static void collect_text(UIView *v, NSMutableArray *out) {
-    if (v.hidden || v.alpha <= 0.01) return;
+    if (!ax_visible(v)) return;
     if ([v isKindOfClass:[UILabel class]]) { NSString *t = v.accessibilityLabel.length ? v.accessibilityLabel : ((UILabel *)v).text; if (t.length) [out addObject:t]; return; }
     if (v.accessibilityLabel.length && ![v isKindOfClass:[UIControl class]]) { [out addObject:v.accessibilityLabel]; return; }
     for (UIView *s in v.subviews) collect_text(s, out);
@@ -90,8 +95,18 @@ static BOOL focused_in(UIView *v) {
     return [fr isKindOfClass:[UIView class]] && ((UIView *)fr == v || [(UIView *)fr isDescendantOfView:v]);
 }
 
+/* A hit on an ancestor can represent a child, unless interaction was blocked
+   on the way down. Keep actual hits from custom hitTest: implementations. */
+static BOOL hit_interactive_ancestor(UIView *v, UIView *hit) {
+    for (UIView *s = v.superview; s; s = s.superview) {
+        if (!s.userInteractionEnabled) return NO;
+        if (s == hit) return YES;
+    }
+    return NO;
+}
+
 static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
-    if (v.hidden || v.alpha <= 0.01) return;
+    if (!ax_visible(v)) return;
     CGRect r = [v convertRect:v.bounds toView:nil];
     UIWindow *w = [v isKindOfClass:[UIWindow class]] ? (UIWindow *)v : v.window;
     if (w && v != w) r.origin = CGPointMake(r.origin.x + w.frame.origin.x, r.origin.y + w.frame.origin.y);
@@ -118,14 +133,21 @@ static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
     else if ([v isKindOfClass:[UIPageControl class]]) value = value ?: [NSString stringWithFormat:@"page %ld of %ld", (long)((UIPageControl *)v).currentPage + 1, (long)((UIPageControl *)v).numberOfPages];
     else if ([v isKindOfClass:[UIStepper class]]) value = value ?: [NSString stringWithFormat:@"%g", ((UIStepper *)v).value];
     else if ([type isEqualToString:@"button"] && !label) {
-        NSMutableArray *texts = [NSMutableArray array]; collect_text(v, texts);
+        NSMutableArray *texts = [NSMutableArray array];
+        for (UIView *s in v.subviews) collect_text(s, texts);
         label = texts.count ? [texts componentsJoinedByString:@", "] : nil;
     } else if ([type isEqualToString:@"alert"] || [type isEqualToString:@"sheet"]) {
         UIAlertController *ac = (UIAlertController *)v.nextResponder;
         label = label ?: ac.title; ident = ident ?: ac.title; value = value ?: ac.message;
     } else if ([type isEqualToString:@"navigationBar"]) {
         NSString *title = [v isKindOfClass:[UINavigationBar class]] ? ((UINavigationBar *)v).topItem.title : nil;
-        if (!title) { NSMutableArray *texts = [NSMutableArray array]; for (UIView *s in v.subviews) if ([s isKindOfClass:[UILabel class]] && !s.hidden && ((UILabel *)s).text.length) [texts addObject:((UILabel *)s).text]; title = texts.firstObject; }
+        if (!title) {
+            for (UIView *s in v.subviews) {
+                if (![s isKindOfClass:[UILabel class]] || !ax_visible(s)) continue;
+                title = trimmed_nonempty(((UILabel *)s).text);
+                if (title) break;
+            }
+        }
         ident = ident ?: title; label = label ?: title;              /* like iOS: the bar is identified by its title */
     }
     NSString *kt = nil, *ki = nil, *kl = nil;
@@ -138,7 +160,7 @@ static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
     BOOL hittable = NO;
     if (w && CGRectContainsPoint(screen, c) && enabled) {
         UIView *hit = [w hitTest:[w convertPoint:CGPointMake(c.x - w.frame.origin.x, c.y - w.frame.origin.y) fromView:nil] withEvent:nil];
-        hittable = hit && (hit == v || [hit isDescendantOfView:v] || [v isDescendantOfView:hit]);
+        hittable = hit && (hit == v || [hit isDescendantOfView:v] || hit_interactive_ancestor(v, hit));
     }
     [out appendFormat:@"%d\t%@\t%g\t%g\t%g\t%g\t%@\t%@\t%@\t%@\t%@%@%@%@%@\n", depth, type, r.origin.x, r.origin.y, r.size.width, r.size.height,
         esc(ident), esc(label), esc(value), esc(placeholder), enabled ? @"e" : @"", selected ? @"s" : @"", focused ? @"f" : @"", hittable ? @"h" : @"",

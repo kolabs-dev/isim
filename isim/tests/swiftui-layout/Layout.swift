@@ -8,6 +8,16 @@ import SwiftUI
             switch UserDefaults.standard.string(forKey: "page") ?? "layout" {
             case "hosted-pixels": HostedPixels()
             case "symbol-cards": SymbolCards()
+            case "mixed-spacing":
+                VStack(alignment: .leading, spacing: 16) {
+                    (Text("A").italic() + Text(" ") + Text("B").foregroundColor(.red)).accessibilityIdentifier("plain-gap")
+                    (Text("A").italic() + Text(" ").kerning(8) + Text("B").foregroundColor(.red)).accessibilityIdentifier("wide-gap")
+                }.font(.system(size: 24, design: .serif)).background(Color.white)
+            case "glass-snap":
+                if #available(iOS 26.0, *) {
+                    Color.red.accessibilityIdentifier("glass-fill").frame(width: 81.3, height: 40.7)
+                        .glassEffect().accessibilityIdentifier("glass-host")
+                }
             case "pixel-ties": PixelTies()
             case "swipe-competition": SwipeCompetition()
             case "decline-flag": DeclinedPop(byItem: false)
@@ -42,6 +52,18 @@ import SwiftUI
                     Color.red.frame(width: 96, height: 24).clipShape(Circle()).accessibilityIdentifier("clip")
                     Capsule().fill(Color.red).frame(width: 96, height: 24).accessibilityIdentifier("capsule")
                     Circle().fill(Color.red).frame(width: 24, height: 96).accessibilityIdentifier("tall")
+                    if #available(iOS 26.0, *) {
+                        Color.clear.frame(width: 96, height: 24)
+                            .glassEffect(.regular.tint(.red), in: Circle()).accessibilityIdentifier("glass")
+                        Color.clear.frame(width: 96, height: 24)
+                            .glassEffect(.regular.tint(.red), in: Capsule()).accessibilityIdentifier("glass-pill")
+                        Color.clear.frame(width: 96, height: 24)
+                            .glassEffect(.regular.tint(.red), in: AnyShape(Circle())).accessibilityIdentifier("erased")
+                        GlassEffectContainer {
+                            Color.clear.frame(width: 24, height: 96)
+                                .glassEffect(.regular.tint(.red), in: Circle()).accessibilityIdentifier("grouped")
+                        }
+                    }
                 }.background(Color.white)
             case "list-button-ink": ListButtonInk()
             case "styled-list":
@@ -164,6 +186,8 @@ import SwiftUI
                     .navigationTitle("Search").navigationBarTitleDisplayMode(.inline)
                     .searchable(text: .constant(""), placement: .navigationBarDrawer(displayMode: .always))
                 }
+            case "mixed-glass":
+                if #available(iOS 26.0, *) { MixedGlass() }
             case "glass-buttons":
                 if #available(iOS 26.0, *) {
                     VStack(spacing: 16) {
@@ -707,6 +731,31 @@ struct ChangingPins: View {
             }
         }
         .navigationTitle("Rows")
+    }
+}
+
+@available(iOS 26.0, *)
+private struct MixedGlass: View {
+    func pane(_ id: String, _ glass: Glass) -> some View {
+        Color.clear.frame(width: 56, height: 48).glassEffect(glass).accessibilityIdentifier(id)
+    }
+    var body: some View {
+        VStack(spacing: 48) {
+            HStack(spacing: 48) { pane("regular", .regular); pane("clear", .clear) }
+            GlassEffectContainer(spacing: 32) {
+                HStack(spacing: 44) {
+                    HStack(spacing: 4) { pane("left", .regular); pane("right", .regular) }
+                    pane("middle", .clear)
+                    pane("last", .regular)
+                }
+            }
+            GlassEffectContainer {
+                HStack(spacing: 48) { pane("alone", .regular); pane("invisible", .clear).opacity(0) }
+            }
+            GlassEffectContainer {
+                HStack(spacing: 48) { pane("dim", .regular).opacity(0.5); pane("faint", .clear).opacity(0.5) }
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
     }
 }
 

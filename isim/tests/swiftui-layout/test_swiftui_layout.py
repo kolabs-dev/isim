@@ -206,6 +206,26 @@ def test_hosted_pixels(launch, device, scale):
 
 
 @pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
+def test_glass_snap(launch, device, scale):
+    """Rounding the centred pane's size at zero adds a pixel of width and loses one of height at both 3x and 2x."""
+    app = launch("SwiftUILayoutTest", args=["-page", "glass-snap"], device=device, os_version="27",
+                 env={"ISIM_SHOT_SCALE": str(scale)})
+    tree = app.wait_view("id=glass-host")
+    shot = app.wait_shot_still()
+    assert app.quit() == 0
+    frames = screen_frames(tree)
+    x, y, w, h = frames["glass-host"]
+    assert (w, h) == (81, 41)
+    pane, = (v for v in parse_views(tree) if v.cls.endswith("_SUIGlassView"))
+    assert (pane.x, pane.y, pane.w, pane.h) == (0, 0, w, h)
+    assert frames["glass-fill"] == frames["glass-host"]
+    x, y, w, h = [round(v * scale) for v in (x, y, w, h)]
+    for dx, dy, inside in ((w-1, h//2, True), (w, h//2, False), (w//2, h-1, True), (w//2, h, False)):
+        r, g, b = shot.getpixel((x + dx, y + dy))[:3]
+        assert (r > 220 and max(g, b) < 100) == inside, (dx, dy, r, g, b)
+
+
+@pytest.mark.parametrize("device,scale", [("iphone15", 3), ("iphonese", 2)])
 def test_pixel_ties(launch, device, scale):
     """An edge on half a pixel goes down, one short of it goes up, and neither changes a whole-pixel size."""
     app = launch("SwiftUILayoutTest", args=["-page", "pixel-ties"], os_version="27", device=device,
@@ -820,6 +840,28 @@ def test_tracked_word_wraps_and_truncates(launch):
         for v in lines:
             assert count_px(shot, (x, y + v.y, w, v.h), lambda c: max(c) < 100) > 5, (ident, v)
         assert count_px(shot, (x + w + 2, y, 30, h), lambda c: max(c) < 100) == 0, ident
+
+
+def test_mixed_glass(launch):
+    """A clear sibling changes neither regular glass nor the bridge between two regular panes."""
+    app = launch("SwiftUILayoutTest", args=["-page", "mixed-glass"], device="iphone15", os_version="27",
+                 animations=False)
+    frames = screen_frames(app.wait_view("id=faint"))
+    shot = app.wait_shot_still()
+    assert app.quit() == 0
+
+    def centre(key):
+        x, y, w, h = frames[key]
+        return rgb(shot, x + w / 2, y + h / 2)[0]
+
+    regular, clear = centre("regular"), centre("clear")
+    assert regular > clear + 20
+    for key in ("alone", "left", "right", "last"):
+        assert centre(key) == pytest.approx(regular, abs=5), key
+    assert centre("middle") == pytest.approx(clear, abs=5)
+    x, y, w, h = frames["left"]
+    assert rgb(shot, (x + w + frames["right"][0]) / 2, y + h / 2)[0] > clear + 10
+    assert 0 < centre("faint") < centre("dim") < regular
 
 
 @pytest.mark.os_matrix
@@ -1552,13 +1594,29 @@ def test_touches(launch):
     tap("photo", 0.05, 0.05, "photo")
     assert app.quit() == 0
 
+
+def test_mixed_spacing(launch):
+    """The space between styled runs keeps its own kerning."""
+    app = launch("SwiftUILayoutTest", args=["-page", "mixed-spacing"], device="iphone15", os_version="27")
+    frames = screen_frames(app.wait_view("id=wide-gap"))
+    shot = app.wait_shot_still()
+    assert app.quit() == 0
+
+    def red_start(key):
+        x, y, w, h = frames[key]
+        return next(i for i in range(int(w)) if any(
+            (c := rgb(shot, x + i, y + j))[0] > 200 and max(c[1:3]) < 100 for j in range(int(h))))
+
+    assert red_start("wide-gap") - red_start("plain-gap") == pytest.approx(8, abs=1)
+
+
 def test_circle_frame(launch):
-    """A circle occupies the inscribed square, even as a background or clip."""
+    """A circle occupies the inscribed square, including fills, clips and standalone or grouped glass."""
     app = launch("SwiftUILayoutTest", args=["-page", "circle-frame"], device="iphone15", os_version="27")
     frames = screen_frames(app.wait_view(r"id=capsule"))
     shot = app.wait_shot_still()
     assert app.quit() == 0
-    for key in ("back", "fill", "clip", "capsule", "tall"):
+    for key in ("back", "fill", "clip", "capsule", "tall", "glass", "glass-pill", "erased", "grouped"):
         x, y, w, h = frames[key]
         assert sorted([w, h]) == [24, 96]
         def red(x, y):
@@ -1566,7 +1624,7 @@ def test_circle_frame(launch):
             return r > 200 and g < 100
 
         assert red(x + w / 2, y + h / 2)
-        assert red(x + w / 4, y + h / 2 if w > h else y + h / 4) == (key == "capsule")
+        assert red(x + w / 4, y + h / 2 if w > h else y + h / 4) == (key in ("capsule", "glass-pill"))
 
 
 @pytest.mark.parametrize("device", ["iphone15", "iphonese"])

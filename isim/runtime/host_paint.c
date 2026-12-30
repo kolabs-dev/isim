@@ -1010,7 +1010,8 @@ next_band:
         color_at(2, locs + i - 1, rgba + (size_t)4 * (i - 1), u, p->src);
         prepare_sample(p, texture, u);
     }
-    if (!diagonal && isim_host_gradient_history(list, mode == 2, vertical, low, count, ramp)) {
+    /* A fresh mask group has no retained colour of its own. */
+    if (!masked && !diagonal && isim_host_gradient_history(list, mode == 2, vertical, low, count, ramp)) {
         free(ramp);
         ok = 1;
         goto finish;
@@ -1691,15 +1692,26 @@ static void paint_bands(cairo_t *cr, int whole, cairo_pattern_t *p, const struct
     cairo_pattern_set_extend(p, CAIRO_EXTEND_PAD);
 }
 
-/* Choose the sampler for the entire visible fill, then allocate just
+/* Choose the sampler for the entire visible shape, then allocate just
    the intersection with the damage clip. */
-static int sampled_bounds(cairo_t *cr, int whole, double *x, double *y, double *w, double *h, double *inset, int *large) {
+static int sampled_bounds(cairo_t *cr, int mode, double *x, double *y, double *w, double *h, double *inset, int *large) {
     double l, t, r, b, x0, y0, x1, y1;
     if (!gradient_canvas(cr, &l, &t, &r, &b)) return 0;
+    if (mode == 1) {
+        /* The stroke can extend outside the path, or be an open line.
+           Measure with the original transform for width, caps and joins. */
+        cairo_stroke_extents(cr, &x0, &y0, &x1, &y1);
+        double xs[] = {x0, x1, x0, x1}, ys[] = {y0, y0, y1, y1};
+        for (int i = 0; i < 4; i++) cairo_user_to_device(cr, &xs[i], &ys[i]);
+        l = fmax(l, floor(fmin(fmin(xs[0], xs[1]), fmin(xs[2], xs[3]))));
+        t = fmax(t, floor(fmin(fmin(ys[0], ys[1]), fmin(ys[2], ys[3]))));
+        r = fmin(r, ceil(fmax(fmax(xs[0], xs[1]), fmax(xs[2], xs[3]))));
+        b = fmin(b, ceil(fmax(fmax(ys[0], ys[1]), fmax(ys[2], ys[3]))));
+    }
     cairo_save(cr);
     cairo_identity_matrix(cr);
     cairo_clip_extents(cr, &x0, &y0, &x1, &y1);
-    if (!whole) {
+    if (mode == 0) {
         double xl, yt, xr, yb;
         cairo_fill_extents(cr, &xl, &yt, &xr, &yb);
         if (inset) *inset = fmax(fmax(xl - l, yt - t), fmax(r - xr, b - yb));
@@ -1726,11 +1738,11 @@ static void retain_ramp_source(cairo_pattern_t *p, const struct ramp_source *sou
    Axial ramps need only a strip of device-centred samples. */
 static __attribute__((noinline)) int paint_cones(cairo_t *cr, int whole, int kind, const double *g, int count,
                        int n, const double *loc, const double *rgba, const cairo_matrix_t *matrix,
-                       int direct) {
+                       int direct, double *scale) {
     if (cairo_get_operator(cr) != CAIRO_OPERATOR_OVER || n < 2 || n > GradientSampleLimit ||
         count < 2 || count > 128 || loc[0] != 0 || loc[n - 1] != 1) return 0;
     double alpha = 1, excursion = 0, outside = 0, headroom[3] = {0};
-    int varied = 0;
+    double spread = 0;
     for (int i = 0; i < n + count; i++) {
         if (i && i < n && !(loc[i] >= loc[i-1])) return 0;
         const double *c = rgba + (size_t)4 * i;
@@ -1740,7 +1752,7 @@ static __attribute__((noinline)) int paint_cones(cairo_t *cr, int whole, int kin
             if (!isfinite(c[k])) return 0;
             double d = fmax(-c[k], c[k] - 1);
             if (i < n) {
-                varied |= c[k] != rgba[k];
+                spread = fmax(spread, fabs(c[k] - rgba[k]));
                 headroom[k] = fmax(headroom[k], fabs(1 - c[k]));
                 excursion = fmax(excursion, d);
             } else outside = fmax(outside, d);
@@ -1752,7 +1764,22 @@ static __attribute__((noinline)) int paint_cones(cairo_t *cr, int whole, int kin
        without clipping. Preserve the high channel's vector limit. */
     double face = fmin(headroom[0], fmin(headroom[1], headroom[2]));
     double grazing = smooth_unit(1 - 255 * face);
-    if (!varied || !(excursion > .5 / 65535 || grazing > 0)) return 0;
+    if (!spread) return 0;
+    if (!(excursion > .5 / 65535 || grazing > 0)) {
+        /* A standalone gradient fills a rectangle. Approximate its
+           intermediate sRGB resolve as in ramp_dithered_srgb. A shape
+           fill has a coverage mask and keeps Cairo's ordinary rounding. */
+        if (!whole && kind != 2) {
+            cairo_path_t *path = cairo_copy_path(cr);
+            int rectangle = host_rectangular_path(path);
+            cairo_path_destroy(path);
+            if (!rectangle) return 0;
+            double strength = smooth_unit(255 * spread) * smooth_unit(1 - 8 * (1 - alpha))
+                            * smooth_unit(255 * face - 1);
+            *scale = 1 - strength * (.5 / 255);
+        }
+        return 0;
+    }
     struct ramp_source source;
     if (!cone_texture(&source, kind, g, count, loc + n, rgba + (size_t)4 * n, matrix)) return 0;
     /* Match the coverage and gamut shoulders of the SwiftUI fallback. */
@@ -1788,7 +1815,7 @@ static __attribute__((noinline)) int paint_cones(cairo_t *cr, int whole, int kin
     struct ramp_transition blend = {n, 1, loc, rgba, weight * extended, weight * (1 - extended) * grazing, offset, span};
     double x0, y0, w, h, inset = 0;
     int large;
-    if (!sampled_bounds(cr, whole, &x0, &y0, &w, &h, &inset, &large)) return 0;
+    if (!sampled_bounds(cr, whole ? 2 : 0, &x0, &y0, &w, &h, &inset, &large)) return 0;
     /* A full backing fills the display directly. Resolve smaller
        in-gamut fills on their intermediate sRGB surface instead. */
     wide += (1 - wide) * smooth_unit(1 - inset * .5);
@@ -1982,7 +2009,7 @@ static uint32_t sweep_pixel(const struct sweep_sampler *s, int *cursor, double x
 /* Mesh triangles share the pole and overwrite one another there. Sample
    the inverse transform at device pixel centres instead, independent of
    the damaged area. Cairo still applies the path, clip and operator. */
-static cairo_pattern_t *sampled_conic(cairo_t *cr, int whole, const double *g, int n, const double *locs,
+static cairo_pattern_t *sampled_conic(cairo_t *cr, int mode, const double *g, int n, const double *locs,
                                        const double *rgba, const cairo_matrix_t *toUser, int excess) {
     cairo_surface_t *target = cairo_get_group_target(cr);
     double span = g[3] - g[2];
@@ -2008,7 +2035,7 @@ static cairo_pattern_t *sampled_conic(cairo_t *cr, int whole, const double *g, i
 
     double x0, y0, w, h;
     int large;
-    if (!sampled_bounds(cr, whole, &x0, &y0, &w, &h, NULL, &large)) return NULL;
+    if (!sampled_bounds(cr, mode, &x0, &y0, &w, &h, NULL, &large)) return NULL;
     struct sweep_sampler sweep = { .inv = inv, .cx = cx, .cy = cy, .start = remainder(g[2], 2 * M_PI),
         .span = span, .join = M_PI + span / 2, .locs = locs, .rgba = rgba, .n = n, .excess = excess,
         .begin = conic_pixel(rgba, excess), .end = conic_pixel(rgba + 4 * (n - 1), excess) };
@@ -2018,7 +2045,7 @@ static cairo_pattern_t *sampled_conic(cairo_t *cr, int whole, const double *g, i
         conic_lms(rgba + 4 * (n - 1), sweep.last);
     }
     if (large) {
-        if (n > GradientSampleLimit || cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return NULL;
+        if (mode == 1 || n > GradientSampleLimit || cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return NULL;
         struct gradient_band *b;
         size_t bytes = (size_t)n * sizeof *locs;
         cairo_pattern_t *p = band_pattern(cr, x0, y0, w, h, 5 * bytes, &b);
@@ -2052,10 +2079,10 @@ static cairo_pattern_t *sampled_conic(cairo_t *cr, int whole, const double *g, i
 }
 
 static cairo_pattern_t *make_gradient(cairo_t *cr, int mode, int kind, const double *geom, int n, const double *locs, const double *rgba,
-                                      int extend, const cairo_matrix_t *toUser, int split, double high_byte, const double *original) {
+                                      int extend, const cairo_matrix_t *toUser, int split, double high_byte, const double *original, double scale) {
     cairo_pattern_t *p;
-    if (kind == 2 && extend == 1 && mode != 1) {
-        p = sampled_conic(cr, mode == 2, geom, n, locs, original ? original : rgba, toUser, original != NULL);
+    if (kind == 2 && extend == 1) {
+        p = sampled_conic(cr, mode, geom, n, locs, original ? original : rgba, toUser, original != NULL);
         if (p) return p;
     }
     if (kind == 2) p = make_conic(cr, geom, n, locs, rgba, extend, toUser);
@@ -2070,7 +2097,7 @@ static cairo_pattern_t *make_gradient(cairo_t *cr, int mode, int kind, const dou
             if (high_byte > 0) cairo_pattern_add_color_stop_rgb(p, t, gradient_channel_blend(c[0], high_byte),
                                                                       gradient_channel_blend(c[1], high_byte),
                                                                       gradient_channel_blend(c[2], high_byte));
-            else cairo_pattern_add_color_stop_rgba(p, t, c[0], c[1], c[2], c[3]);
+            else cairo_pattern_add_color_stop_rgba(p, t, scale * c[0], scale * c[1], scale * c[2], c[3]);
         }
         cairo_pattern_set_extend(p, extend == 1 ? CAIRO_EXTEND_PAD : extend == 2 ? CAIRO_EXTEND_REPEAT : extend == 3 ? CAIRO_EXTEND_REFLECT : CAIRO_EXTEND_NONE);
     }
@@ -2089,7 +2116,7 @@ static void keep_wide(cairo_t *cr, cairo_pattern_t *shown, int whole, int kind, 
     }
     double *beyond = wide && cairo_get_operator(cr) == CAIRO_OPERATOR_OVER ? malloc(sizeof *beyond * 4 * (size_t)n) : NULL;
     for (int i = 0; beyond && i < 4 * n; i++) beyond[i] = i % 4 == 3 ? 1 : gradient_excess(rgba[i]);
-    cairo_pattern_t *p = beyond ? make_gradient(cr, whole ? 2 : 0, kind, geom, n, locs, beyond, extend, toUser, 1, 0, rgba) : NULL;
+    cairo_pattern_t *p = beyond ? make_gradient(cr, whole ? 2 : 0, kind, geom, n, locs, beyond, extend, toUser, 1, 0, rgba, 1) : NULL;
     isim_host_wide_gradient(shown, p, whole);
     cairo_pattern_destroy(p);
     free(beyond);
@@ -2120,8 +2147,9 @@ ISIM_GUEST_ABI void isim_path_gradient(int mode, int kind, const double *geom, i
     if (sampled) extend = 1;
     double excursion = 0;
     enum ramp_range range = kind == 2 && !sampled ? OrdinaryRamp : ramp_range(n, rgba, &excursion);
+    double scale = 1;
     if (source && mode != 1 && isim_os_version() >= 260000 &&
-        paint_cones(cr, mode == 2, kind, geom, source, n, locs, rgba, &toUser, !matrix)) return;
+        paint_cones(cr, mode == 2, kind, geom, source, n, locs, rgba, &toUser, !matrix, &scale)) return;
     if (range == OrdinaryRamp && kind == 0 && !matrix && extend == 1 &&
         translucent_linear(cr, mode, geom, n, locs, rgba, sampled, NULL)) return;
     int strip = range != OrdinaryRamp && kind == 0 && !matrix && extend == 1;
@@ -2130,6 +2158,8 @@ ISIM_GUEST_ABI void isim_path_gradient(int mode, int kind, const double *geom, i
     if (soft) padded_average(kind, geom, n, locs, rgba, excursion, !strip, soft);
     const double *shown = soft ? soft : rgba;
     if (kind == 2) range = OrdinaryRamp;
+    cairo_save(cr);
+    if (mode == 1) cairo_set_line_width(cr, lw);
     cairo_pattern_t *p = strip ? wide_linear(cr, geom, n, locs, shown, range, sampled ? rgba : NULL) : NULL;
     if (!p) {
         if (soft && strip) padded_average(kind, geom, n, locs, rgba, excursion, 1, soft);
@@ -2137,19 +2167,19 @@ ISIM_GUEST_ABI void isim_path_gradient(int mode, int kind, const double *geom, i
            stops before interpolation; keep slight overshoots (<= .01) on ordinary
            rounding and fade high-byte quantisation smoothly over (.01, .02]. */
         double hb = range == ExtendedRamp ? smooth_unit((excursion - .01) / .01) : 0;
-        p = make_gradient(cr, mode, kind, geom, n, locs, shown, extend, &toUser, range != OrdinaryRamp, hb, NULL);
+        p = make_gradient(cr, mode, kind, geom, n, locs, shown, extend, &toUser, range != OrdinaryRamp, hb, NULL, scale);
     }
     free(soft);
     const struct gradient_band *band = kind == 2 ? cairo_pattern_get_user_data(p, &band_key) : NULL;
     if (band) {
+        cairo_restore(cr);
         paint_bands(cr, mode == 2, p, band);
         keep_wide(cr, p, mode == 2, kind, geom, n, locs, rgba, extend, &toUser);
         cairo_pattern_destroy(p);
         return;
     }
-    cairo_save(cr);
     cairo_set_source(cr, p);
-    if (mode == 1) { cairo_set_line_width(cr, lw); cairo_stroke_preserve(cr); }
+    if (mode == 1) cairo_stroke_preserve(cr);
     else if (mode == 2) cairo_paint(cr);
     else cairo_fill_preserve(cr);
     cairo_restore(cr);

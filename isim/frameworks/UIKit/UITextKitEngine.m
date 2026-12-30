@@ -1,12 +1,16 @@
 /* isim's TextKit engine (UITextKitPrivate.h): a string laid out paragraph by paragraph with Pango. */
 #import "UITextKitPrivate.h"
 #include <math.h>
+#include <stdlib.h>
 
 @implementation __IsimTextLine
 @end
 @implementation __IsimTextAttachmentSlot
 @end
-@implementation __IsimTextPara
+@implementation __IsimTextPara {
+@public
+    BOOL negativeSpacing;
+}
 - (void)dealloc { isim_tl_free(tl); }
 /* the UTF-8 byte offset of a UTF-16 index of this paragraph's content */
 - (int)_byteFor:(NSUInteger)i {
@@ -17,7 +21,7 @@
 - (NSUInteger)_indexForByte:(int)b {
     const int *m = (const int *)u2b.bytes; NSUInteger n = u2b.length / sizeof(int), lo = 0, hi = n - 1;
     while (lo < hi) { NSUInteger mid = (lo + hi + 1) / 2; if (m[mid] <= b) lo = mid; else hi = mid - 1; }
-    return lo;
+    return lo && m[lo - 1] == m[lo] ? lo - 1 : lo;   /* start of a surrogate pair */
 }
 @end
 
@@ -197,7 +201,9 @@ static void set_tabs(void *tl, NSParagraphStyle *ps, CGFloat head) {
     /* attachments: inline boxes at their characters */
     NSMutableArray *slots = [NSMutableArray array];
     NSMutableData *bytes = [NSMutableData data], *boxes = [NSMutableData data];
-    if (!empty) [s enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, s.length) options:0 usingBlock:^(id a, NSRange r, BOOL *stop) {
+    if (!empty) [s enumerateAttributesInRange:NSMakeRange(0, s.length) options:0 usingBlock:^(NSDictionary *attrs, NSRange r, BOOL *stop) {
+        if ([(attrs[NSKernAttributeName] ?: attrs[NSTrackingAttributeName]) doubleValue] < 0) p->negativeSpacing = YES;
+        id a = attrs[NSAttachmentAttributeName];
         if (![a isKindOfClass:[NSTextAttachment class]]) return;
         for (NSUInteger i = r.location; i < NSMaxRange(r); i++) {
             if ([str characterAtIndex:i] != NSAttachmentCharacter) continue;
@@ -406,13 +412,13 @@ static void set_tabs(void *tl, NSParagraphStyle *ps, CGFloat head) {
         CGRect r = [self _charRectIn:p index:i];
         return CGRectMake(r.origin.x, _extra.origin.y, 0, _extra.size.height);
     }
-    /* a wrapped line's end: the insertion point after its last character stays on that line */
     __IsimTextLine *l = [self lineForIndex:i];
-    CGRect r = [self _charRectIn:p index:MIN(i, NSMaxRange(p->content))];
-    if (l && i > l->range.location && i == NSMaxRange(l->range) && i < NSMaxRange(p->content)) {
-        CGRect prev = [self _charRectIn:p index:i - 1];
-        return CGRectMake(CGRectGetMaxX(prev), prev.origin.y, 0, prev.size.height);
-    }
+    /* Pango's end position is the visual right edge. Use the signed advance
+       of the last character to reach its logical trailing edge instead. */
+    NSUInteger end = NSMaxRange(p->content);
+    BOOL trailing = p->content.length && i >= end;
+    CGRect r = [self _charRectIn:p index:trailing ? end - 1 : i];
+    if (trailing) r.origin.x += r.size.width;
     if (l) { r.origin.y = l->rect.origin.y; r.size.height = l->rect.size.height; }
     return CGRectMake(r.origin.x, r.origin.y, 0, r.size.height);
 }
@@ -449,8 +455,8 @@ static void set_tabs(void *tl, NSParagraphStyle *ps, CGFloat head) {
     if (i >= NSMaxRange(line->range)) i = NSMaxRange(line->range) ? NSMaxRange(line->range) - 1 : 0;
     if (i < line->range.location) i = line->range.location;
     if (fraction && i < _string.length) {
-        CGRect r = [self rectForCharacterAtIndex:i];
-        *fraction = r.size.width > 0 ? fmax(0, fmin(1, (pt.x - r.origin.x) / r.size.width)) : 0;
+        CGRect r = [self _charRectIn:p index:i];
+        *fraction = r.size.width != 0 ? fmax(0, fmin(1, (pt.x - r.origin.x) / r.size.width)) : 0;
     }
     return MIN(i, _string.length);
 }
@@ -470,19 +476,62 @@ static void set_tabs(void *tl, NSParagraphStyle *ps, CGFloat head) {
     if (i < len) { NSRange cs = [_string.string rangeOfComposedCharacterSequenceAtIndex:i]; i = cs.location; }
     return MIN(i, len);
 }
+/* A selection can have disjoint visual spans on the same line. */
+static void add_span(NSMutableArray<NSValue *> *out, CGRect line, CGFloat lo, CGFloat hi) {
+    if (out.count) {
+        CGRect last = out.lastObject.CGRectValue;
+        if (last.origin.y == line.origin.y && lo <= CGRectGetMaxX(last) && hi >= CGRectGetMinX(last)) {
+            lo = fmin(lo, CGRectGetMinX(last)); hi = fmax(hi, CGRectGetMaxX(last));
+            [out removeLastObject];
+        }
+    }
+    [out addObject:[NSValue valueWithCGRect:CGRectMake(lo, line.origin.y, hi - lo, line.size.height)]];
+}
 - (NSArray<NSValue *> *)rectsForRange:(NSRange)r {
     NSMutableArray *out = [NSMutableArray array];
-    for (__IsimTextLine *l in _lines) {
+    for (__IsimTextPara *p in _paras) for (int i = 0; i < (int)p.lines.count; i++) {
+        __IsimTextLine *l = p.lines[i];
         NSRange in = NSIntersectionRange(l->range, r);
         if (!in.length && !(r.length == 0 && r.location == l->range.location)) continue;
-        __IsimTextPara *p = [self paragraphForIndex:l->range.location];
+        if (!r.length) {
+            CGFloat x = [self caretRectForIndex:r.location].origin.x;
+            add_span(out, l->rect, x, x);
+            continue;
+        }
         NSUInteger textEnd = MIN(NSMaxRange(l->range), NSMaxRange(p->content));
-        CGFloat x0 = [self caretRectForIndex:MAX(r.location, l->range.location)].origin.x;
-        CGFloat x1 = NSMaxRange(r) >= NSMaxRange(l->range) && NSMaxRange(r) > textEnd ? CGRectGetMaxX(l->used)
-                   : NSMaxRange(r) >= textEnd ? CGRectGetMaxX([self rectForCharacterAtIndex:textEnd > l->range.location ? textEnd - 1 : textEnd])
-                   : [self caretRectForIndex:NSMaxRange(r)].origin.x;
-        if (NSMaxRange(r) > NSMaxRange(l->range)) x1 = fmax(x1, [self _wraps] ? CGRectGetMaxX(l->rect) - _padding : CGRectGetMaxX(l->used));   /* continues on the next line */
-        [out addObject:[NSValue valueWithCGRect:CGRectMake(fmin(x0, x1), l->rect.origin.y, fabs(x1 - x0), l->rect.size.height)]];
+        NSUInteger from = in.location, to = MIN(NSMaxRange(in), textEnd);
+        CGFloat left = CGRectGetMinX(l->used) + _padding, right = CGRectGetMaxX(l->used) - _padding;
+        BOOL full = !p->negativeSpacing && from == l->range.location && to == textEnd;
+        BOOL past = NSMaxRange(r) > textEnd, extend = [self _wraps] && NSMaxRange(r) > NSMaxRange(l->range);
+        int rtl = 0, n = 0;
+        double local[8], *spans = local;
+        if (!full && from < to) {
+            int a = [p _byteFor:from - p->content.location], b = [p _byteFor:to - 1 - p->content.location];
+            n = p->negativeSpacing ? isim_tl_tight_range(p->tl, i, a, b, &rtl, spans)
+                                   : isim_tl_ranges(p->tl, i, a, b, &rtl, spans, 4);
+            if (n > 4) {
+                int capacity = n;
+                spans = malloc(2 * (size_t)capacity * sizeof(double));
+                if (spans) {
+                    n = isim_tl_ranges(p->tl, i, a, b, &rtl, spans, capacity);
+                    if (n > capacity) n = capacity;  /* a font refresh can reflow the line */
+                } else { spans = local; n = 4; }
+            }
+        } else if (past) isim_tl_ranges(p->tl, i, 0, 0, &rtl, local, 0);
+        /* Add a separator or continuation on the resolved trailing side, in visual order. */
+        if (past && rtl) add_span(out, l->rect, extend ? fmin(left, CGRectGetMinX(l->rect) + _padding) : left - _padding, left);
+        if (full) add_span(out, l->rect, left, right);
+        if (n < 0) {
+            for (NSUInteger k = from; k < to; k++) {
+                CGRect c = [self _charRectIn:p index:k];
+                CGFloat a = c.origin.x, b = a + c.size.width;
+                add_span(out, l->rect, fmin(a, b), fmax(a, b));
+            }
+        }
+        for (int j = 0; j < n; j++)
+            add_span(out, l->rect, p->textX + spans[2*j], p->textX + spans[2*j+1]);
+        if (spans != local) free(spans);
+        if (past && !rtl) add_span(out, l->rect, right, extend ? fmax(right, CGRectGetMaxX(l->rect) - _padding) : right + _padding);
     }
     return out;
 }

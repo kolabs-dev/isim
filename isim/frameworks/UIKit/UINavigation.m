@@ -18,6 +18,7 @@
 @end
 @interface UITabBarController (IsimNav)
 - (void)_isim_updateTabBar; - (void)_isim_layoutContainer;
+- (void)_isim_refreshTabItems;
 @end
 @interface UINavigationController (IsimNav)
 - (void)_isim_layoutContainer;
@@ -148,6 +149,7 @@ static char kTitleAttrs;
 - (void)setHidden:(BOOL)h { _hidden = h; bar_item_changed(self); }
 - (void)setTintColor:(UIColor *)c { _tintColor = c; bar_item_changed(self); }
 - (void)setStyle:(UIBarButtonItemStyle)s { _style = s; bar_item_changed(self); }
+- (void)setWidth:(CGFloat)w { if (_width != w) { _width = w; bar_item_changed(self); } }
 - (void)setCustomView:(UIView *)v { _customView = v; bar_item_changed(self); }
 - (BOOL)_isim_isFlexible { return _isSystem && _system == UIBarButtonSystemItemFlexibleSpace; }
 - (BOOL)_isim_isFixed { return _isSystem && _system == UIBarButtonSystemItemFixedSpace; }
@@ -494,6 +496,13 @@ static BOOL automatic_in_toolbar(UINavigationItem *it, UINavigationController *n
     return glass_phone_bar() && nav && !nav.tabBarController && it.searchBarPlacementAllowsToolbarIntegration
         && v.traitCollection.horizontalSizeClass != UIUserInterfaceSizeClassRegular;
 }
+/* The same title view can move to another item or be put back after a search. */
+@interface __IsimTitleSize : NSObject
+@property (nonatomic) CGSize requested, placed;
+@end
+@implementation __IsimTitleSize
+@end
+static char kTitleSize;
 @implementation UINavigationItem { UIBarButtonItem *_searchPlacementItem, *_searchButtonItem; }
 @synthesize navigationBarMinimization = _navigationBarMinimization;
 - (UIBarMinimization *)navigationBarMinimization { return _navigationBarMinimization ? [_navigationBarMinimization copy] : [UIBarMinimization new]; }
@@ -538,8 +547,23 @@ static void check_bar_items(UINavigationItem *n, NSArray *a) {      /* like UIKi
 - (void)setSearchController:(UISearchController *)s { _searchController = s; bar_item_changed(self); }
 - (void)setTitle:(NSString *)t { _title = [t copy]; bar_item_changed(self); }
 - (void)setTitleView:(UIView *)v { _titleView = v; bar_item_changed(self); }
+- (CGSize)_isim_titleViewSizeForWidth:(CGFloat)width {
+    __IsimTitleSize *sizes = objc_getAssociatedObject(_titleView, &kTitleSize);
+    if (!sizes) {
+        sizes = [__IsimTitleSize new];
+        objc_setAssociatedObject(_titleView, &kTitleSize, sizes, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGSize current = _titleView.bounds.size;
+    if (!CGSizeEqualToSize(current, sizes.placed)) sizes.requested = current;
+    CGSize size = CGSizeEqualToSize(sizes.requested, CGSizeZero) ? [_titleView sizeThatFits:CGSizeMake(width, 44)] : sizes.requested;
+    size.width = fmax(0, fmin(size.width, width));
+    sizes.placed = size;
+    return size;
+}
 - (void)setPrompt:(NSString *)p { _prompt = [p copy]; bar_item_changed(self); }
+- (void)setBackBarButtonItem:(UIBarButtonItem *)i { _backBarButtonItem = i; bar_item_changed(self); }
 - (void)setBackButtonTitle:(NSString *)t { _backButtonTitle = [t copy]; bar_item_changed(self); }
+- (void)setLeftItemsSupplementBackButton:(BOOL)b { _leftItemsSupplementBackButton = b; bar_item_changed(self); }
 - (void)setHidesBackButton:(BOOL)h { _hidesBackButton = h; bar_item_changed(self); }
 - (void)setLargeTitleDisplayMode:(UINavigationItemLargeTitleDisplayMode)m { _largeTitleDisplayMode = m; bar_item_changed(self); }
 - (void)setStandardAppearance:(UINavigationBarAppearance *)a { _standardAppearance = [a copy]; bar_item_changed(self); }
@@ -1120,9 +1144,24 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     UIFont *f = [self _isim_titleAttrs:large][NSFontAttributeName];
     return [f isKindOfClass:[UIFont class]] ? f : large ? [UIFont systemFontOfSize:34 weight:UIFontWeightBold] : [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
 }
+/* Placing the bar's own buttons and setting its title fonts would otherwise
+   dirty the bar on every pass. Custom views and explicit requests still relayout. */
+static char kPlacingItems;
+- (void)_isim_layoutForSubviewChange:(UIView *)child {
+    if (objc_getAssociatedObject(self, &kPlacingItems) &&
+        (child == _title || child == _subtitle || [child isKindOfClass:[__IsimBarButton class]] ||
+         [child isKindOfClass:[__IsimBarGlass class]])) return;
+    [super _isim_layoutForSubviewChange:child];
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (!_bg) return;                 /* SwiftUI owns the content */
+    id previous = objc_getAssociatedObject(self, &kPlacingItems);
+    objc_setAssociatedObject(self, &kPlacingItems, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @try { [self _isim_placeBarItems]; }
+    @finally { objc_setAssociatedObject(self, &kPlacingItems, previous, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+}
+- (void)_isim_placeBarItems {
     CGFloat W = self.bounds.size.width, safeTop = self._isim_safeTop, extra = self._isim_largeExtra;
     BOOL large = [self _isim_topIsLarge];
     UINavigationItem *item = self.topItem, *prev = self.backItem;
@@ -1138,11 +1177,14 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     BOOL showBack = prev && !item.hidesBackButton && (!item.leftBarButtonItems.count || item.leftItemsSupplementBackButton);
     _back.hidden = !showBack;
     if (showBack) {
-        NSString *t = item.backAction.title.length ? item.backAction.title : item.backButtonTitle ?: prev.backButtonTitle ?: prev.backBarButtonItem.title ?: prev.title ?: @"Back";
-        UINavigationItemBackButtonDisplayMode mode = prev.backButtonDisplayMode ?: item.backButtonDisplayMode;
-        if (mode == UINavigationItemBackButtonDisplayModeGeneric || isim_ui_measure(t, [UIFont systemFontOfSize:17], 1000, 1).width > W / 3) t = @"Back";
+        /* The previous item supplies the back title. The top item's backAction only replaces the tap. */
+        NSString *custom = prev.backBarButtonItem.title;
+        NSString *t = custom ?: prev.backButtonTitle ?: prev.title ?: @"Back";
+        UINavigationItemBackButtonDisplayMode mode = prev.backButtonDisplayMode;
+        if ((!custom && mode == UINavigationItemBackButtonDisplayModeGeneric) || isim_ui_measure(t, [UIFont systemFontOfSize:17], 1000, 1).width > W / 3) t = @"Back";
         if (mode == UINavigationItemBackButtonDisplayModeMinimal) t = @"";
         _back.accessibilityLabel = t.length ? t : @"Back";
+        _back.semanticContentAttribute = self.semanticContentAttribute;
         _back.text = t; _back.tintColor = self.tintColor;
         _back.appearance = ap.backButtonAppearance; _back.indicator = ap.backIndicatorImage;
         CGSize bs = [_back sizeThatFits:CGSizeZero];
@@ -1168,16 +1210,19 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     for (UIView *v in rv) rightStart = fmin(rightStart, v.frame.origin.x - 8);
     [_itemViews addObjectsFromArray:lv]; [_itemViews addObjectsFromArray:rv];
     UISearchBar *field = spot == SEARCH_FIELD_TRAILING || spot == SEARCH_FIELD_CENTERED ? item.searchController.searchBar : nil;
-    if (field && !item.searchController.active) {
+    /* An active integrated field stays in this row. A field in separate search chrome belongs there. */
+    if (field && (!item.searchController.active || field.superview == self)) {
         CGFloat fw = spot == SEARCH_FIELD_CENTERED ? fmin(360, W / 3) : fmin(260, (rightStart - leftEnd) / 2);
         CGFloat fx = spot == SEARCH_FIELD_CENTERED ? round((W - fw) / 2) : rightStart - fw;
         field._isim_integrated = YES; field._isim_inNavigationBar = YES;
         if (field.superview != self) [self addSubview:field];
         [UIView performWithoutAnimation:^{ field.frame = CGRectMake(fx, y + 4, fw, 36); field.alpha = 1; }];
         if (spot == SEARCH_FIELD_TRAILING) rightStart = fx - 8;
+    } else if (spot == SEARCH_BUTTON && !item.searchController.active && item.searchController.searchBar.superview == self) {
+        [item.searchController.searchBar removeFromSuperview];
     }
     /* inline title (centered), or the large title below the bar row */
-    [_titleViewHost removeFromSuperview]; _titleViewHost = nil;
+    if (_titleViewHost != item.titleView) { [_titleViewHost removeFromSuperview]; _titleViewHost = nil; }
     if (_subtitleHost != item.subtitleView) [_subtitleHost removeFromSuperview];
     if (_largeSubHost != item.largeSubtitleView && _largeSubHost != item.subtitleView) [_largeSubHost removeFromSuperview];
     _subtitleHost = nil; _largeSubHost = nil; _subtitle.hidden = YES; _largeSub.hidden = YES;
@@ -1185,9 +1230,13 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     [self _isim_layoutTitleMenu:nil title:CGRectNull textWidth:0];
     if (item.titleView) {
         UIView *tv = item.titleView;
-        CGSize ts = CGSizeEqualToSize(tv.bounds.size, CGSizeZero) ? [tv sizeThatFits:CGSizeMake(W - 2 * side, 44)] : tv.bounds.size;
-        tv.frame = CGRectMake((W - ts.width) / 2, y + (44 - ts.height) / 2, ts.width, ts.height);
-        [self addSubview:tv]; _titleViewHost = tv;
+        CGFloat end = spot == SEARCH_FIELD_CENTERED && field.superview == self ? fmin(rightStart, CGRectGetMinX(field.frame) - 8) : rightStart;
+        CGSize ts = [item _isim_titleViewSizeForWidth:fmax(0, end - leftEnd)];
+        CGFloat x = fmax(leftEnd, fmin((W - ts.width) / 2, end - ts.width));
+        tv.frame = CGRectMake(x, y + (44 - ts.height) / 2, ts.width, ts.height);
+        /* Detaching the same view on every scroll tick resigns its first responder. */
+        if (tv.superview != self) [self addSubview:tv];
+        _titleViewHost = tv;
         _title.hidden = YES;
         [item.subtitleView removeFromSuperview];
     } else {
@@ -1281,10 +1330,12 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     if ([self _isim_isRTL]) {                          /* right to left: back and leading items on the right */
         if (showBack) _back.frame = isim_ui_mirror_rect(_back.frame, W);
         for (UIView *v in _itemViews) v.frame = isim_ui_mirror_rect(v.frame, W);
+        if (field && field.superview == self) field.frame = isim_ui_mirror_rect(field.frame, W);
         if (_titleViewHost) _titleViewHost.frame = isim_ui_mirror_rect(_titleViewHost.frame, W);
-        _title.frame = isim_ui_mirror_rect(_title.frame, W);
-        _subtitle.frame = isim_ui_mirror_rect(_subtitle.frame, W);
-        if (_subtitleHost) _subtitleHost.frame = isim_ui_mirror_rect(_subtitleHost.frame, W);
+        if (!_title.hidden) _title.frame = isim_ui_mirror_rect(_title.frame, W);
+        if (!_subtitle.hidden) _subtitle.frame = isim_ui_mirror_rect(_subtitle.frame, W);
+        /* A single subtitle view moves into the large title band while expanded. Mirror it once. */
+        if (_subtitleHost && _subtitleHost != _largeSubHost) _subtitleHost.frame = isim_ui_mirror_rect(_subtitleHost.frame, W);
         if (_largeSubHost) _largeSubHost.frame = isim_ui_mirror_rect(_largeSubHost.frame, W);
         if (large && glass_phone_bar()) {               /* as wide as its text, from a whole pixel */
             CGRect r = _large.frame; r.size.width = MIN(r.size.width, [_large sizeThatFits:CGSizeMake(CGFLOAT_MAX, r.size.height)].width);
@@ -1904,7 +1955,17 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     if (!i) { i = [[UITabBarItem alloc] initWithTitle:self.title image:nil tag:0]; objc_setAssociatedObject(self, &kTabBarItem, i, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     return i;
 }
-- (void)setTabBarItem:(UITabBarItem *)i { objc_setAssociatedObject(self, &kTabBarItem, i, OBJC_ASSOCIATION_RETAIN_NONATOMIC); bar_item_changed(i); }
+- (void)setTabBarItem:(UITabBarItem *)i {
+    UITabBarItem *old = objc_getAssociatedObject(self, &kTabBarItem);
+    objc_setAssociatedObject(self, &kTabBarItem, i, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (old && old != i) {
+        UITabBarController *tabs = self.tabBarController;
+        /* A controller pushed onto the More navigation stack still owns its tab. */
+        if (tabs && (self.parentViewController == tabs || [tabs.viewControllers indexOfObjectIdenticalTo:self] != NSNotFound))
+            [tabs _isim_refreshTabItems];
+    }
+    bar_item_changed(i);
+}
 - (BOOL)hidesBottomBarWhenPushed { return [objc_getAssociatedObject(self, &kHidesBottom) boolValue]; }
 - (void)setHidesBottomBarWhenPushed:(BOOL)h { objc_setAssociatedObject(self, &kHidesBottom, @(h), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
 - (BOOL)isEditing { return [objc_getAssociatedObject(self, &kEditing) boolValue]; }
@@ -2651,6 +2712,10 @@ static char kMoreNav, kMoreBorrowed;
     for (UIViewController *old in _vcs) if (![vcs containsObject:old]) { [old willMoveToParentViewController:nil]; [old.viewIfLoaded removeFromSuperview]; [old removeFromParentViewController]; }
     _vcs = [vcs copy] ?: @[];
     for (UIViewController *n in _vcs) if (n.parentViewController != self) { [self addChildViewController:n]; [n didMoveToParentViewController:self]; }
+    [self _isim_refreshTabItems];
+    [self _isim_showSelected];
+}
+- (void)_isim_refreshTabItems {
     NSMutableArray *items = [NSMutableArray array]; for (UIViewController *c in _vcs) [items addObject:c.tabBarItem];
     BOOL more = [self _isim_usesMore];
     if (more) { [items removeObjectsInRange:NSMakeRange(4, items.count - 4)]; [items addObject:self.moreNavigationController.tabBarItem]; }
@@ -2659,7 +2724,6 @@ static char kMoreNav, kMoreBorrowed;
     if (_sel >= _vcs.count) _sel = 0;
     _bar.selectedItem = [self _isim_moreSelected] ? self.moreNavigationController.tabBarItem : _vcs.count ? ((UIViewController *)_vcs[_sel]).tabBarItem : nil;
     [self.moreNavigationController.viewControllers.firstObject _isim_reloadMore];
-    [self _isim_showSelected];
 }
 /* in the tab bar or the sidebar (UITab.hasVisiblePlacement) */
 - (BOOL)_isim_tabIsPlaced:(UITab *)t {

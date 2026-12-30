@@ -393,6 +393,7 @@ CAMediaTimingFillMode const kCAFillModeForwards = @"forwards", kCAFillModeBackwa
 static NSMutableArray<CALayer *> *animated_layers;     /* layers with attached animations (kept alive, like CA) */
 NSMutableArray *ca_animated_layers(void) { return animated_layers; }
 static int key_counter;
+static BOOL custom_clocks;
 
 @implementation CALayer {
     CGRect _bounds; CGPoint _position;
@@ -400,7 +401,8 @@ static int key_counter;
     __weak CALayer *_isimSuper;
     __weak UIView *_ownerView;
     NSMutableArray<__IsimCAEntry *> *_entries;
-    BOOL _panelCurve; double _cornerRoom[2];
+    __weak NSTimer *_replayWake;
+    BOOL _panelCurve, _copying; double _cornerRoom[2];
     CALayer *_model;                     /* set on presentation copies */
     NSMutableDictionary *_extra;         /* KVC values for undeclared keys */
     BOOL _needsDisplayFlag, _needsLayoutFlag, _rendered, _has3D;
@@ -445,7 +447,10 @@ static int key_counter;
     _bounds = o.bounds; _position = o.position; _anchorPoint = o->_anchorPoint; _zPosition = o->_zPosition; _anchorPointZ = o->_anchorPointZ;
     _transform = o.transform; _sublayerTransform = o->_sublayerTransform;
     _cornerRadius = o->_cornerRadius; _borderWidth = o->_borderWidth; _maskedCorners = o->_maskedCorners; _cornerCurve = o->_cornerCurve; _panelCurve = o->_panelCurve; memcpy(_cornerRoom, o->_cornerRoom, sizeof _cornerRoom);
+    /* Copy through the usual retaining setters without requesting a frame. */
+    _copying = YES;
     self.borderColor = o->_borderColor; self.backgroundColor = o->_backgroundColor; self.shadowColor = o->_shadowColor; self.shadowPath = o->_shadowPath;
+    _copying = NO;
     _opacity = o->_opacity; _shadowOpacity = o->_shadowOpacity; _shadowRadius = o->_shadowRadius; _shadowOffset = o->_shadowOffset;
     _masksToBounds = o->_masksToBounds; _hidden = o->_hidden; _opaque = o->_opaque; _mask = o->_mask;
     _contents = o->_contents; _contentsRect = o->_contentsRect; _contentsCenter = o->_contentsCenter; _contentsGravity = o->_contentsGravity;
@@ -458,6 +463,10 @@ static int key_counter;
     return self;
 }
 - (void)dealloc {
+    [_replayWake invalidate];
+    /* Weak superlayer links clear without removeFromSuperlayer when the parent dies. */
+    if (animated_layers && (_speed != 1 || _beginTime != 0 || _timeOffset != 0 || [self isKindOfClass:CAReplicatorLayer.class]))
+        for (CALayer *sub in _subs) [sub _isim_clockChanged];
     if (_borderColor) CGColorRelease(_borderColor);
     if (_backgroundColor) CGColorRelease(_backgroundColor);
     if (_shadowColor) CGColorRelease(_shadowColor);
@@ -482,7 +491,7 @@ static id<CAAction> implicit_action(CALayer *l, NSString *key) {
     if (![implicit_keys containsObject:key]) return nil;
     return [l actionForKey:key];
 }
-#define CA_SET(KEY, ASSIGN) do { id<CAAction> _act = implicit_action(self, KEY); ASSIGN; isim_ui_set_needs_display(); \
+#define CA_SET(KEY, ASSIGN) do { id<CAAction> _act = implicit_action(self, KEY); ASSIGN; if (!_model && !_copying) isim_ui_set_needs_display(); \
                                  if (_act) [_act runActionForKey:KEY object:self arguments:nil]; } while (0)
 - (id<CAAction>)_isim_implicitAction:(NSString *)key { return implicit_action(self, key); }
 - (id<CAAction>)actionForKey:(NSString *)event {
@@ -669,9 +678,33 @@ static CATransform3D to_root(CALayer *l) {
     double media = k != 0 ? (t - a) / k : 0;
     return l ? [l _isim_localTimeFrom:media] : media;
 }
-- (void)setSpeed:(float)s { _speed = s; isim_ui_set_needs_display(); }
-- (void)setTimeOffset:(CFTimeInterval)t { _timeOffset = t; isim_ui_set_needs_display(); }
-- (void)setBeginTime:(CFTimeInterval)t { _beginTime = t; isim_ui_set_needs_display(); }
+- (void)_isim_driveAnimations {
+    [_replayWake invalidate]; _replayWake = nil;
+    if (!_entries.count) return;
+    if (!animated_layers) animated_layers = [NSMutableArray array];
+    if ([animated_layers indexOfObjectIdenticalTo:self] == NSNotFound) [animated_layers addObject:self];
+    ca_driver_wake();
+}
+/* A clock change can bring a retained animation back into play, including on a descendant.
+   View-backed layers inherit time through their superview, outside the explicit sublayer list. */
+- (void)_isim_clockChanged {
+    custom_clocks = YES;
+    if (_entries.count) [self _isim_driveAnimations];
+    for (CALayer *sub in _subs) [sub _isim_clockChanged];
+    for (UIView *v in _ownerView.subviews) [v.layer _isim_clockChanged];
+}
+/* Reparenting can move sleeping animations to or from a different clock. */
+void ca_parent_clock_changed(CALayer *child, CALayer *parent) {
+    if (!custom_clocks || !animated_layers) return;
+    for (CALayer *p = parent; p; p = p.superlayer)
+        if (p->_speed != 1 || p->_beginTime != 0 || p->_timeOffset != 0 || [p isKindOfClass:CAReplicatorLayer.class]) {
+            [child _isim_clockChanged];
+            return;
+        }
+}
+- (void)setSpeed:(float)s { _speed = s; [self _isim_clockChanged]; isim_ui_set_needs_display(); }
+- (void)setTimeOffset:(CFTimeInterval)t { _timeOffset = t; [self _isim_clockChanged]; isim_ui_set_needs_display(); }
+- (void)setBeginTime:(CFTimeInterval)t { _beginTime = t; [self _isim_clockChanged]; isim_ui_set_needs_display(); }
 
 /* ---- appearance ---- */
 - (void)setBorderColor:(CGColorRef)c { CGColorRetain(c); CA_SET(@"borderColor", { if (_borderColor) CGColorRelease(_borderColor); _borderColor = c; }); }
@@ -685,12 +718,12 @@ static CATransform3D to_root(CALayer *l) {
 - (void)setShadowRadius:(CGFloat)r { CA_SET(@"shadowRadius", _shadowRadius = r); }
 - (void)setShadowOffset:(CGSize)o { CA_SET(@"shadowOffset", _shadowOffset = o); }
 - (void)setContentsRect:(CGRect)r { CA_SET(@"contentsRect", _contentsRect = r); }
-- (void)setMasksToBounds:(BOOL)m { _masksToBounds = m; isim_ui_set_needs_display(); }
+- (void)setMasksToBounds:(BOOL)m { _masksToBounds = m; if (!_model) isim_ui_set_needs_display(); }
 - (void)setShouldRasterize:(BOOL)r { _shouldRasterize = r; isim_ui_set_needs_display(); }
 - (void)setRasterizationScale:(CGFloat)s { _rasterizationScale = s; isim_ui_set_needs_display(); }
-- (void)setHidden:(BOOL)h { _hidden = h; isim_ui_set_needs_display(); }
+- (void)setHidden:(BOOL)h { _hidden = h; if (!_model) isim_ui_set_needs_display(); }
 - (void)setMaskedCorners:(CACornerMask)m { _maskedCorners = m; isim_ui_set_needs_display(); }
-- (void)setContents:(id)c { _contents = c; isim_ui_set_needs_display(); }
+- (void)setContents:(id)c { _contents = c; if (!_model) isim_ui_set_needs_display(); }
 - (void)setContentsGravity:(CALayerContentsGravity)g { _contentsGravity = [g copy]; isim_ui_set_needs_display(); }
 - (void)setContentsScale:(CGFloat)s { _contentsScale = s > 0 ? s : 1; isim_ui_set_needs_display(); }
 - (void)setContentsCenter:(CGRect)r { _contentsCenter = r; isim_ui_set_needs_display(); }
@@ -716,6 +749,8 @@ static CATransform3D to_root(CALayer *l) {
     if (!_subs) _subs = [NSMutableArray array];
     [_subs insertObject:l atIndex:MIN((NSUInteger)idx, _subs.count)];
     l->_isimSuper = self;
+    if ([self isKindOfClass:CAReplicatorLayer.class]) custom_clocks = YES;
+    ca_parent_clock_changed(l, self);
     isim_ui_set_needs_display();
 }
 - (void)addSublayer:(CALayer *)l { [self insertSublayer:l atIndex:(unsigned)_subs.count]; }
@@ -741,6 +776,7 @@ static CATransform3D to_root(CALayer *l) {
     if (!s) return;
     [s->_subs removeObjectIdenticalTo:self];
     _isimSuper = nil;
+    ca_parent_clock_changed(self, s);
     _rendered = NO;
     isim_ui_set_needs_display();
 }
@@ -960,6 +996,12 @@ static BOOL transform_set(CATransform3D *t, NSString *sub, const ca_val *v) {
 }
 
 /* ---- animations ---- */
+/* A view supplies its own in-flight geometry, so start with a blank presentation layer. */
+- (CALayer *)_isim_viewSample {
+    CALayer *p = [CALayer new];
+    p->_model = self;
+    return p;
+}
 - (BOOL)_isim_hasAnimations { return _entries.count > 0; }
 - (void)addAnimation:(CAAnimation *)anim forKey:(NSString *)key {
     if (!anim) return;
@@ -982,9 +1024,7 @@ static BOOL transform_set(CATransform3D *t, NSString *sub, const ca_val *v) {
     ca_tx_register(e);
     if (!_entries) _entries = [NSMutableArray array];
     [_entries addObject:e];
-    if (!animated_layers) animated_layers = [NSMutableArray array];
-    if ([animated_layers indexOfObjectIdenticalTo:self] == NSNotFound) [animated_layers addObject:self];
-    ca_driver_wake();
+    [self _isim_driveAnimations];
     isim_ui_set_needs_display();
 }
 static void entry_stop(__IsimCAEntry *e, BOOL finished) {
@@ -995,10 +1035,15 @@ static void entry_stop(__IsimCAEntry *e, BOOL finished) {
     ca_tx_entry_done(e->txs); e->txs = nil;
 }
 - (void)removeAnimationForKey:(NSString *)key {
-    for (__IsimCAEntry *e in [_entries copy]) if ([e->key isEqual:key]) { [_entries removeObjectIdenticalTo:e]; entry_stop(e, NO); }
+    for (__IsimCAEntry *e in [_entries copy]) if ([e->key isEqual:key]) {
+        [_entries removeObjectIdenticalTo:e];
+        if (_replayWake) [self _isim_driveAnimations];
+        entry_stop(e, NO);
+    }
     isim_ui_set_needs_display();
 }
 - (void)removeAllAnimations {
+    [_replayWake invalidate]; _replayWake = nil;
     NSArray *es = [_entries copy]; [_entries removeAllObjects];
     for (__IsimCAEntry *e in es) entry_stop(e, NO);
     isim_ui_set_needs_display();
@@ -1014,7 +1059,7 @@ static void entry_stop(__IsimCAEntry *e, BOOL finished) {
     if (ca_in_video_tree(self)) return NO;
     double t = [self _isim_localTime:now];
     for (__IsimCAEntry *e in [_entries copy]) {
-        if (!e->started && t >= e->anim.beginTime) {
+        if (!e->stopped && !e->started && t >= e->anim.beginTime) {
             e->started = YES;
             id<CAAnimationDelegate> d = e->anim.delegate;
             if (d && [d respondsToSelector:@selector(animationDidStart:)]) [d animationDidStart:e->anim];
@@ -1024,7 +1069,58 @@ static void entry_stop(__IsimCAEntry *e, BOOL finished) {
             entry_stop(e, YES);
         }
     }
-    for (__IsimCAEntry *e in _entries) if (!e->stopped) return YES;
+    /* Delegates can rewind a retained animation. Keep completion final, but sample the
+       current clock again and drive any active interval, in either direction. */
+    if (!_entries.count) return NO;
+    BOOL pending = NO;
+    double rate = 1, next = INFINITY;
+    for (CALayer *l = self; l; l = l.superlayer) rate *= l->_speed;
+    t = [self _isim_localTime:now];
+    for (__IsimCAEntry *e in _entries) {
+        CAAnimation *a = e->anim;
+        double end = ca_anim_active_end(a);  /* uses absolute animation speed */
+        /* Delegate boundaries can differ from the visible interval (offset or negative
+           speed). A callback may also have queued another animation, even while paused. */
+        if (!e->stopped) {
+            pending = YES;
+            double due = e->started ? end : fmin(a.beginTime, end);
+            if (t >= due) return YES;
+            if (rate > 0) next = fmin(next, (due - t) / rate);
+        }
+        if (rate == 0 || a.speed == 0) continue;
+        double start = a.beginTime - a.timeOffset / a.speed;
+        if (a.speed < 0) end = a.beginTime - (end - a.beginTime);
+        double first = (start - t) / rate, last = (end - t) / rate;
+        double enter = fmin(first, last), leave = fmax(first, last);
+        if (enter <= 0 && leave > 0) return YES;
+        /* Replicators shift media time before layer conversion. Group the copies by
+           delay and skip expired ones. For nested groups bound the inner intervals. */
+        double step = 0, copies = 0;
+        for (CALayer *p = _isimSuper; p; p = p->_isimSuper) {
+            if (![p isKindOfClass:CAReplicatorLayer.class]) continue;
+            CAReplicatorLayer *r = (CAReplicatorLayer *)p;
+            if (r.instanceCount <= 1 || !r.instanceDelay) continue;
+            leave += step * copies;
+            step = fabs(r.instanceDelay); copies = r.instanceCount - 1;
+            if (r.instanceDelay < 0) { enter -= step * copies; leave -= step * copies; }
+        }
+        if (leave <= 0) {
+            if (leave + step * copies <= 0) continue;
+            enter += (floor(-leave / step) + 1) * step;
+        }
+        if (enter <= 0) return YES;
+        next = fmin(next, enter);
+    }
+    /* Sleep until the first visible change or callback. A paused clock wakes on edits. */
+    if (isfinite(next)) {
+        /* The run loop owns the timer. Until callbacks finish, preserve the driver's
+           ownership even for a detached layer. A replay alone must not retain it. */
+        CALayer *owner = pending ? self : nil;
+        __weak CALayer *weakSelf = self;
+        _replayWake = isim_scheduled_common_timer(next, NO, ^(NSTimer *timer) {
+            [(owner ?: weakSelf) _isim_driveAnimations];
+        });
+    }
     return NO;
 }
 - (void)_isim_applyAnimationsTo:(CALayer *)p at:(double)mediaTime {
@@ -1338,7 +1434,7 @@ void isim_ca_view_values(CALayer *layer, CGRect *frame, CGAffineTransform *xf, d
     if (*has3d) *t3d = layer.transform;
     if (![layer _isim_hasAnimations]) return;
     /* a standalone copy carrying the view's in-flight values, then the layer's Core Animation animations */
-    CALayer *p = [CALayer new];
+    CALayer *p = [layer _isim_viewSample];
     CGPoint an = layer.anchorPoint;
     p.bounds = CGRectMake(0, 0, frame->size.width, frame->size.height);
     p.anchorPoint = an;

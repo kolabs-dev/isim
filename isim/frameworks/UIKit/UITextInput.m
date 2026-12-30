@@ -1087,12 +1087,34 @@ id<UITextInputTokenizer> isim_ti_tokenizer(id v) {
     if (!st.tokenizer) st.tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:v];
     return st.tokenizer;
 }
+/* The first and last logical cells can share a visual span. Only resolve
+   an endpoint separately when its row has multiple candidates. */
+static NSUInteger selection_endpoint(id<IsimEditableText> v, NSRange r, NSArray<NSValue *> *rects, BOOL end) {
+    NSUInteger edge = end && rects.count ? rects.count - 1 : 0;
+    if (!r.length || rects.count < 2) return edge;
+    CGFloat y = rects[edge].CGRectValue.origin.y;
+    if (rects[end ? edge - 1 : 1].CGRectValue.origin.y != y) return edge;
+    NSUInteger index = end ? NSMaxRange(r) - 1 : r.location;
+    NSValue *cell = [v _isim_selectionRectsForRange:NSMakeRange(index, 1)].firstObject;
+    if (!cell) return edge;
+    CGFloat mid = CGRectGetMidX(cell.CGRectValue);
+    for (NSUInteger i = 0; i < rects.count; i++) {
+        CGRect span = rects[i].CGRectValue;
+        if (span.origin.y == y && CGRectGetMinX(span) <= mid && mid <= CGRectGetMaxX(span)) return i;
+    }
+    return edge;
+}
+CGRect isim_ti_first_rect(id<IsimEditableText> v, NSRange r) {
+    NSArray<NSValue *> *rects = [v _isim_selectionRectsForRange:r];
+    return rects.count ? rects[selection_endpoint(v, r, rects, NO)].CGRectValue : CGRectNull;
+}
 NSArray<UITextSelectionRect *> *isim_ti_selection_rect_objects(id<IsimEditableText> v, NSRange r) {
     NSArray *rects = [v _isim_selectionRectsForRange:r];
+    NSUInteger start = selection_endpoint(v, r, rects, NO), end = selection_endpoint(v, r, rects, YES);
     NSMutableArray *out = [NSMutableArray array];
     for (NSUInteger i = 0; i < rects.count; i++) {
         __IsimSelectionRect *x = [__IsimSelectionRect new];
-        x.isimRect = [rects[i] CGRectValue]; x.isimStart = i == 0; x.isimEnd = i + 1 == rects.count;
+        x.isimRect = [rects[i] CGRectValue]; x.isimStart = i == start; x.isimEnd = i == end;
         [out addObject:x];
     }
     return out;

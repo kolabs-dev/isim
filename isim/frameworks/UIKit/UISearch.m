@@ -267,8 +267,15 @@ FWD(BOOL, enablesReturnKeyAutomatically, setEnablesReturnKeyAutomatically)
 - (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, (self._isim_inNavigationBar ? 52 : isim_ui_glass() ? 64 : 56) + [self _isim_scopeHeight]); }
 - (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(s.width > 0 && s.width < 1e5 ? s.width : 320, self.intrinsicContentSize.height); }
 - (void)layoutSubviews { [super layoutSubviews]; [self _isim_layoutBar]; }
+/* Propagate changes, including a return to the app direction. Ordinary layout
+   must leave a direction set directly on the field alone. */
+- (void)setSemanticContentAttribute:(UISemanticContentAttribute)a {
+    if (a == self.semanticContentAttribute) return;
+    [super setSemanticContentAttribute:a];
+    _field.semanticContentAttribute = a;
+    _cancel.semanticContentAttribute = a;
+}
 - (void)_isim_layoutBar {
-    if (self.semanticContentAttribute && _field.semanticContentAttribute != self.semanticContentAttribute) _field.semanticContentAttribute = self.semanticContentAttribute;
     [self _isim_placeField];
     if ([self _isim_isRTL]) for (UIView *v in @[_field, _cancel]) v.frame = isim_ui_mirror_rect(v.frame, self.bounds.size.width);      /* Cancel is on the left */
     [self _isim_layoutFieldButtons];

@@ -76,7 +76,8 @@ static void glass_selection(double x, double y, double w, double h, double r, in
     if (w > h && ux > 0 && uy == 0) w = fmax(h, floor(w * ux + 1e-6) / ux);
     int on = glass_pane_at(x, y, w, h), sw, sh, ss;
     double beyond = on ? 40 : 2, over = on ? 12 : 2;
-    struct seen seen = see_through(x, y, w, h, beyond);
+    double scale = hypot(ux, uy);
+    struct seen seen = sample_backdrop(x, y, w, h, beyond * scale, 1);
     cairo_surface_t *tgt = cairo_get_group_target(cr), *small = NULL;
     const uint32_t *px = surface_argb(tgt, &sw, &sh, &ss);
     double b[4], own[4], ox, oy;
@@ -85,7 +86,7 @@ static void glass_selection(double x, double y, double w, double h, double r, in
     device_box(x - beyond, y - over, w + 2 * beyond, h + 2 * over, b);
     const double *bar = on ? glass_ground.pane[on - 1].box : NULL;
     double end = bar ? .5 * fmin(bar[2] - bar[0], bar[3] - bar[1]) : 0;
-    double scale = hypot(ux, uy), spread = fmin(5 * scale, end / 5);
+    double spread = fmin(5 * scale, end / 5);
     int cell = MAX(1, (int)lround(scale));
     int l = (int)fmax(0, floor(b[0] + ox)), t = (int)fmax(0, floor(b[1] + oy)), right = (int)fmin(sw, ceil(b[2] + ox)), bottom = (int)fmin(sh, ceil(b[3] + oy));
     int W = (right - l + cell - 1) / cell, H = (bottom - t + cell - 1) / cell;
@@ -322,13 +323,16 @@ static inline double shadow_at(double t) {
 typedef double glass_four __attribute__((vector_size(32)));
 typedef int glass_ints __attribute__((vector_size(16)));
 typedef unsigned char glass_bytes __attribute__((vector_size(4)));
-static inline __attribute__((always_inline)) glass_four glass_wide_pixel(uint32_t v) {
+/* Widen to doubles at the call site. Returning a 256-bit vector changes
+   the calling convention between builds with and without AVX. */
+static inline glass_ints glass_pixel_ints(uint32_t v) {
     glass_bytes b; memcpy(&b, &v, sizeof b);
-    return __builtin_convertvector(__builtin_convertvector(b, glass_ints), glass_four);
+    return __builtin_convertvector(b, glass_ints);
 }
+#define GLASS_WIDE(v) __builtin_convertvector(glass_pixel_ints(v), glass_four)
 /* A pixel in premultiplied BGRA order, as in Cairo's native ARGB32. */
 static inline __attribute__((always_inline)) void glass_unpack(double g[4], uint32_t v) {
-    glass_four a = glass_wide_pixel(v) * (1. / 255); memcpy(g, &a, sizeof a);
+    glass_four a = GLASS_WIDE(v) * (1. / 255); memcpy(g, &a, sizeof a);
 }
 static inline __attribute__((always_inline)) uint32_t glass_pack(const double g[4]) {
     glass_four a; memcpy(&a, g, sizeof a);
@@ -337,6 +341,12 @@ static inline __attribute__((always_inline)) uint32_t glass_pack(const double g[
     glass_bytes b = __builtin_convertvector(__builtin_convertvector(a, glass_ints), glass_bytes);
     uint32_t v; memcpy(&v, &b, sizeof v);
     return v;
+}
+/* Both the rim and its outer stroke can borrow light from a brighter
+   blur. Limit it to the pixel's own alpha after mixing with the page. */
+static inline uint32_t glass_pack_edge(double g[4]) {
+    if (g[3] < 1) for (int c = 0; c < 3; c++) g[c] = dmin(g[c], g[3]);
+    return glass_pack(g);
 }
 static inline __attribute__((always_inline)) void glass_over(double g[4], double r, double green, double b, double alpha) {
     g[0] += (b - g[0]) * alpha;
@@ -355,7 +365,7 @@ static inline __attribute__((always_inline)) void glass_sample_stride(double g[4
     int step = i + 1 < w;
     double u = x - i, v = y - j, u0 = 1 - u, v0 = 1 - v;
     uint32_t p00 = row0[0], p10 = row0[step], p01 = row1[0], p11 = row1[step];
-    glass_four a = (glass_wide_pixel(p00) * u0 + glass_wide_pixel(p10) * u) * v0 + (glass_wide_pixel(p01) * u0 + glass_wide_pixel(p11) * u) * v;
+    glass_four a = (GLASS_WIDE(p00) * u0 + GLASS_WIDE(p10) * u) * v0 + (GLASS_WIDE(p01) * u0 + GLASS_WIDE(p11) * u) * v;
     a *= 1. / 255; memcpy(g, &a, sizeof a);
     if ((p00 & p10 & p01 & p11) >= 0xff000000u) g[3] = 1;
 }
@@ -371,7 +381,7 @@ static void glass_line_fill(struct glass_line *l, const uint32_t *src, int h, do
     int j = (int)y; double v = y - j;
     const uint32_t *row0 = src + (size_t)j * l->n, *row1 = j + 1 < h ? row0 + l->n : row0;
     for (int i = 0; i < l->n; i++) {
-        glass_four a = glass_wide_pixel(row0[i]) * (1. / 255), b = glass_wide_pixel(row1[i]) * (1. / 255);
+        glass_four a = GLASS_WIDE(row0[i]) * (1. / 255), b = GLASS_WIDE(row1[i]) * (1. / 255);
         a += (b - a) * v; memcpy(l->at[i], &a, sizeof a);
         if ((row0[i] & row1[i]) >= 0xff000000u) l->at[i][3] = 1;
     }
@@ -434,9 +444,9 @@ static void glass_sample_twice(double g[4], const uint32_t *src, int w, int h, d
     uint32_t all = 0xff000000u;
     for (int j = 0; j < ny; j++) {
         const uint32_t *row = src + (size_t)iy[j] * w;
-        glass_four line = glass_wide_pixel(row[ix[0]]) * px[0] + glass_wide_pixel(row[ix[1]]) * px[1];
+        glass_four line = GLASS_WIDE(row[ix[0]]) * px[0] + GLASS_WIDE(row[ix[1]]) * px[1];
         all &= row[ix[0]] & row[ix[1]];
-        if (nx > 2) { line += glass_wide_pixel(row[ix[2]]) * px[2]; all &= row[ix[2]]; }
+        if (nx > 2) { line += GLASS_WIDE(row[ix[2]]) * px[2]; all &= row[ix[2]]; }
         sum += line * py[j];
     }
     sum *= 1. / 255; memcpy(g, &sum, sizeof sum);
@@ -446,33 +456,40 @@ static void glass_sample_twice(double g[4], const uint32_t *src, int w, int h, d
 /* What sRGB clipped from the gradients behind the glass, on a coarse grid: the colour each shows and, scaled as in
    host_paint.c, the part beyond it. The lattice belongs to the surface.
    A clipped redraw must sample the same hidden colours near the rim. */
-struct glass_wide { float (*at)[6]; int w, h; double inv; int dx, dy; unsigned char *filtered; };
+struct glass_wide {
+    float (*at)[6]; int w, h; double inv; int dx, dy; unsigned char *filtered;
+    int x0, y0;
+    const struct wide_list *masked;    /* borrowed for this draw */
+};
 static struct glass_wide glass_wide_samples(cairo_surface_t *tgt, int x0, int y0, int rW, int rH, double sc, int blurred) {
     const struct wide_list *l = cairo_surface_get_user_data(tgt, &wide_key);
     /* An isolated sampled gradient has a continuous colour before
        its final half-float rounding. Use a finer lattice for these
        colours. Stacked backdrops retain their composite estimate. */
     double rgb[3];
-    cairo_matrix_t user;
-    int texture = 0;
-    if (blurred && l && l->n == 1 && l->at[0].beyond) {
-        user = l->at[0].m;
-        texture = !cairo_matrix_invert(&user) && isim_host_gradient_sample(l->at[0].shown, 0, 0, rgb, 1);
+    cairo_matrix_t user[G_N_ELEMENTS(l->at)];
+    unsigned texture = 0;
+    for (int k = 0; blurred && l && k < l->n; k++) {
+        const struct wide_gradient *w = &l->at[k];
+        if (!w->beyond || w->x0 >= x0 + rW || w->x1 <= x0 || w->y0 >= y0 + rH || w->y1 <= y0 || !wide_isolated(l, w)) continue;
+        user[k] = w->m;
+        if (!cairo_matrix_invert(&user[k]) && isim_host_gradient_sample(w->shown, 0, 0, rgb, 1)) texture |= 1u << k;
     }
     int cell = MAX(4, (int)lround((texture ? 2 : 4) * sc));
     int dx = x0 % cell, dy = y0 % cell;
     if (dx < 0) dx += cell;
     if (dy < 0) dy += cell;
     x0 -= dx; y0 -= dy; rW += dx; rH += dy;
-    struct glass_wide g = { NULL, rW / cell + 2, rH / cell + 2, 1. / cell, dx, dy, NULL };
+    struct glass_wide g = { NULL, rW / cell + 2, rH / cell + 2, 1. / cell, dx, dy, NULL, x0 + dx, y0 + dy, NULL };
     for (int k = 0; l && k < l->n; k++) {
         const struct wide_gradient *w = &l->at[k];
         if (w->x0 >= x0 + rW || w->x1 <= x0 || w->y0 >= y0 + rH || w->y1 <= y0 || (!g.at && !w->beyond)) continue;
         if (!g.at) {
             size_t nodes = (size_t)g.w * g.h;
-            if (!(g.at = calloc(nodes, sizeof *g.at + texture))) return g;
+            if (!(g.at = calloc(nodes, sizeof *g.at + !!texture))) return g;
             if (texture) g.filtered = (unsigned char *)(g.at + nodes);
         }
+        if (w->covered) g.masked = l;
         cairo_surface_t *s[2];
         int ok = 1;
         for (int i = 0; i < 2; i++) {
@@ -507,10 +524,10 @@ static struct glass_wide glass_wide_samples(cairo_surface_t *tgt, int x0, int y0
                 q[c] = (float)((p >> 8 * c & 255) * (1. / 255));
                 q[c + 3] = w->beyond ? (float)(((e >> 8 * c & 255) * (1. / 255) - .5) * .5) : 0;
             }
-            if (texture) {
-                cairo_matrix_transform_point(&user, &px, &py);
+            if (texture & (1u << k)) {
+                cairo_matrix_transform_point(&user[k], &px, &py);
                 if (isim_host_gradient_sample(w->shown, px, py, rgb, 1)) {
-                    g.filtered[(size_t)y * g.w + x] = 1;
+                    g.filtered[(size_t)y * g.w + x] = k + 1;
                     for (int c = 0; c < 3; c++) q[c + 3] = (float)(rgb[2 - c] - q[c]);
                 }
             }
@@ -523,14 +540,18 @@ static struct glass_wide glass_wide_samples(cairo_surface_t *tgt, int x0, int y0
 static struct glass_wide glass_wide_grid(cairo_surface_t *tgt, int x0, int y0, int rW, int rH, double sc) {
     return glass_wide_samples(tgt, x0, y0, rW, rH, sc, 0);
 }
-/* see_through copies a backdrop into a transparent group, but its
+/* sample_backdrop copies a backdrop into a transparent group, but its
    extended colours still belong to the underlying surface. Recover
    these only if nothing in the group has covered that backdrop. */
-static struct glass_wide glass_backdrop_wide(cairo_surface_t *tgt, int x0, int y0, int w, int h, double sc) {
+static struct glass_wide glass_backdrop_wide(cairo_surface_t *tgt, int x0, int y0, int w, int h, double sc, int first_pass) {
     const struct seen *saved = glass_seen;
-    if (!saved || saved->group != tgt || cairo_surface_get_user_data(tgt, &wide_key))
-        return glass_wide_samples(tgt, x0, y0, w, h, sc, 1);
-    cairo_surface_t *under = saved->backdrop;
+    /* A temporary canvas stores only pixels. Use the gradient history of
+       the actual group, or its unobstructed parent in the nested pass. */
+    cairo_surface_t *group = cairo_get_group_target(cr);
+    if (group == tgt && (first_pass || !saved || saved->group != group || cairo_surface_get_user_data(group, &wide_key)))
+        return glass_wide_samples(group, x0, y0, w, h, sc, 1);
+    cairo_surface_t *under = cairo_surface_get_user_data(group, &wide_key) ? group :
+        !first_pass && saved && saved->group == group ? saved->backdrop : NULL;
     if (!under || !cairo_surface_get_user_data(under, &wide_key)) return (struct glass_wide){ 0 };
     double ox, oy, ux, uy;
     cairo_surface_get_device_offset(tgt, &ox, &oy);
@@ -542,30 +563,41 @@ static struct glass_wide glass_backdrop_wide(cairo_surface_t *tgt, int x0, int y
 }
 
 /* Give a backdrop sample at (x, y) its clipped part back, unless something else covers the gradient there. */
-static inline __attribute__((always_inline)) void glass_widen(double g[4], const struct glass_wide *wide, double x, double y) {
-    if (!wide->at || g[3] < 1) return;
-    /* A rounded P3 component can affect several dark sRGB levels even
-       a little way inside the gamut. */
-    if (dmin(g[0], dmin(g[1], g[2])) > (wide->filtered ? .12 : .02) && dmax(g[0], dmax(g[1], g[2])) < .98) return;
+static __attribute__((noinline)) void glass_restore_gradient(double g[4], const struct glass_wide *wide, double x, double y, int interior) {
+    /* An opaque matching pixel in a narrow hole can lie between all four nodes. */
+    if (wide->masked && !gradient_wide_visible(wide->masked, wide->x0 + x, wide->y0 + y)) return;
     x = dmin(wide->w - 1.001, dmax(0, (x + wide->dx) * wide->inv));
     y = dmin(wide->h - 1.001, dmax(0, (y + wide->dy) * wide->inv));
     int i = (int)x, j = (int)y;
     size_t at = (size_t)j * wide->w + i;
+    int filtered = 0;
     if (wide->filtered) {
-        const unsigned char *valid = wide->filtered + at;
-        if (!(valid[0] && valid[1] && valid[wide->w] && valid[wide->w + 1])) return;
+        /* Only interpolate between nodes from the same sampled ramp.
+           Zero denotes the ordinary composite estimate. */
+        const unsigned char *owner = wide->filtered + at;
+        filtered = owner[0];
+        if (owner[1] != filtered || owner[wide->w] != filtered || owner[wide->w + 1] != filtered || (!filtered && interior)) return;
     }
     const float (*q)[6] = (const float (*)[6])wide->at + at, (*n)[6] = q + wide->w;
     double u = x - i, v = y - j, w00 = (1 - u) * (1 - v), w10 = u * (1 - v), w01 = (1 - u) * v, w11 = u * v, e[6], off = 0;
     for (int c = 0; c < 6; c++) e[c] = q[0][c] * w00 + q[1][c] * w10 + n[0][c] * w01 + n[1][c] * w11;
     for (int c = 0; c < 3; c++) off = dmax(off, fabs(g[c] - e[c]));
     double part = clamp01(2 - 50 * off);
-    if (wide->filtered) {
+    if (filtered) {
         /* Account for the loss from rounding the screen and the blur
            separately. Preserve edges and unrelated overlaid colours. */
         double restore = clamp01(2 - (255. / 2) * off);
         for (int c = 0; c < 3; c++) g[c] += part * (e[c + 3] + restore * (e[c] - g[c]));
     } else for (int c = 0; c < 3; c++) g[c] += e[c + 3] * part;
+}
+/* Keep the common path small: each pane samples several rays per pixel. */
+static inline __attribute__((always_inline)) void glass_widen(double g[4], const struct glass_wide *wide, double x, double y) {
+    if (!wide->at || g[3] < 1) return;
+    /* A rounded P3 component can affect several dark sRGB levels even
+       a little way inside the gamut. */
+    int interior = dmin(g[0], dmin(g[1], g[2])) > .02 && dmax(g[0], dmax(g[1], g[2])) < .98;
+    if (interior && (!wide->filtered || dmin(g[0], dmin(g[1], g[2])) > .12)) return;
+    glass_restore_gradient(g, wide, x, y, interior);
 }
 
 /* The same for what is drawn over such a gradient and lets it through: the grid of a region, or NULL where there is none;
@@ -750,10 +782,18 @@ static inline __attribute__((always_inline)) void glass_shadow_px(uint32_t *px, 
             glass_over(bg, 0, 0, 0, shade * lift);
             double ink[4] = { seen[0], seen[1], seen[2], seen[3] };
             glass_over(ink, 0, 0, 0, shade * lift);
-            glass_burn(bg, ink, burn + .23 * wide, 0, s->big);
+            /* On broad glass the coloured stroke covers its share of the
+               dark line below. Undo that second attenuation and let the
+               tint deepen only the remaining fraction of the line. */
+            double amount = burn + .23 * wide;
+            if (!clear && wide < 1) {
+                double line_ink = burn / (1 - wide);
+                amount += s->sides * (line_ink + (1 - line_ink) * .23 * wide - amount);
+            }
+            glass_burn(bg, ink, amount, 0, s->big);
             deeper *= 2.5;      /* the tint's own line, past the glass's darkest */
             glass_over(bg, dmax(0, s->tint[0] - deeper * s->tint_gain[0]), dmax(0, s->tint[1] - deeper * s->tint_gain[1]), dmax(0, s->tint[2] - deeper * s->tint_gain[2]), wide);
-            *px = glass_pack(bg);
+            *px = glass_pack_edge(bg);
             return;
         }
         if (burn > .0001) {
@@ -761,7 +801,7 @@ static inline __attribute__((always_inline)) void glass_shadow_px(uint32_t *px, 
             if (!bright) glass_unpack(bg, *px);
             glass_over(bg, 0, 0, 0, shade * lift); glass_over(ink, 0, 0, 0, shade * lift);
             glass_burn(bg, ink, burn, dark && !clear, s->big);
-            *px = glass_pack(bg);
+            *px = glass_pack_edge(bg);
             return;
         }
     }
@@ -774,7 +814,7 @@ static inline __attribute__((always_inline)) void glass_shadow_px(uint32_t *px, 
         }
         uint32_t v = *px;
         double keep = 1 - shade;
-        glass_four a = glass_wide_pixel(v) * keep + (glass_four){ .5, .5, .5, 255 * shade + .5 };
+        glass_four a = GLASS_WIDE(v) * keep + (glass_four){ .5, .5, .5, 255 * shade + .5 };
         glass_bytes b = __builtin_convertvector(__builtin_convertvector(a, glass_ints), glass_bytes);
         uint32_t o; memcpy(&o, &b, sizeof o);
         *px = o;
@@ -787,6 +827,8 @@ static inline void glass_seen_at(double g[4], const uint32_t *blur, int bw, int 
     glass_sample(g, blur, bw, bh, (x + .5) * sampling - .5, (y + .5) * sampling - .5);
     glass_widen(g, wide, x, y);
 }
+
+#undef GLASS_WIDE
 
 /* Regular glass is a little darker in a soft ring along its outline, or rather along that outline 8 points further down: most of
    all 10 points below its upper edge, 2 points inside its sides, and not at its lower edge. `inside`: that outline's, in points. */
@@ -965,8 +1007,10 @@ static inline void glass_press(double g[4], int dark, float *past) {
     }
     glass_over(g, 1, 1, 1, white);
 }
-static inline __attribute__((always_inline)) void glass_tone(double g[4], int dark, int clear, const struct glass_shape *s,
-    int reduce, double shade, double more, double amount, double mix, double min_alpha, double glow, double shine, double edge_coverage, float *past) {
+/* Optionally keep the material before tinting for the narrow reflection.
+   Saving it here also works when the tint is nearly opaque. */
+static inline __attribute__((always_inline)) void glass_tone_base(double g[4], int dark, int clear, const struct glass_shape *s,
+    int reduce, double shade, double more, double amount, double mix, double min_alpha, double glow, double shine, double edge_coverage, float *past, double base[4]) {
     int whole = edge_coverage > 0;
     double alpha = g[3], v0 = g[0], v1 = g[1], v2 = g[2];
     if (alpha > 0 && alpha < 1) { double inv = 1 / alpha; v0 *= inv; v1 *= inv; v2 *= inv; }
@@ -1023,6 +1067,10 @@ static inline __attribute__((always_inline)) void glass_tone(double g[4], int da
         if (reduce) { v0 += ((dark ? b0 : .96) - v0) * .88; v1 += ((dark ? b1 : .96) - v1) * .88; v2 += ((dark ? b1 : .96) - v2) * .88; }
     }
     g[0] = v0 * alpha; g[1] = v1 * alpha; g[2] = v2 * alpha; g[3] = alpha;
+    if (base) {
+        memcpy(base, g, 4 * sizeof *g);
+        if (s->pressed) glass_press(base, dark, NULL);
+    }
     if (s->tint) {
         double tone[3];
         glass_tint(tone, s, lit);
@@ -1051,6 +1099,10 @@ static inline __attribute__((always_inline)) void glass_tone(double g[4], int da
         }
     }
     if (s->pressed) glass_press(g, dark, past);
+}
+static inline __attribute__((always_inline)) void glass_tone(double g[4], int dark, int clear, const struct glass_shape *s,
+    int reduce, double shade, double more, double amount, double mix, double min_alpha, double glow, double shine, double edge_coverage, float *past) {
+    glass_tone_base(g, dark, clear, s, reduce, shade, more, amount, mix, min_alpha, glow, shine, edge_coverage, past, NULL);
 }
 
 /* What surrounds the glass, for the light on its edge: averages over cells of
@@ -1160,8 +1212,8 @@ static void glass_rim(double g[4], const double from[3], double part, double sid
    Display P3. The sides of large regular panes turn paler in
    light mode and darker in dark mode, a little of it well into the glass. A
    tint colours its own highlight. Depth is in points. */
-static inline __attribute__((always_inline)) void glass_bevel(double g[4], double depth, double vertical, int clear, int dark,
-                              const struct glass_shape *s, const struct glass_style *style, const double around[3], double behind, double aside, double covered, double sc, int held, int whole) {
+static inline __attribute__((always_inline)) void glass_bevel_base(double g[4], double depth, double vertical, int clear, int dark,
+                              const struct glass_shape *s, const struct glass_style *style, const double around[3], double behind, double aside, double covered, double sc, int held, int whole, const double base[4]) {
     /* Fade the control bevel into the flatter profile of large panes. */
     double edge = style->contrast ? .32 : style->extra_edge ? (dark ? .22 : .10) * (1 - s->large) : 0;
     double dim = edge && !s->pressed ? edge * clamp01(1 - (depth - 1.1) / 3) : 0;
@@ -1169,6 +1221,7 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
     double facing = vertical * vertical, tint = s->tinted, plain = 1 - tint;
     double scatter[3] = { 0 };
     double rim = clamp01(1 - depth / (clear ? 1.18 : dark ? 1. : 1.085)), glow = clamp01(1 - depth / (clear ? 8 : 9)), light, own = 0;
+    if (!clear && !dark) rim *= 1 - s->large * (1 - glass_line_end(depth, sc));
     double most = covered < 1 || whole ? 4 : g[3];       /* the edge's own pixels are mixed before the light is cut off at white */
     if (clear) {
         double luma = .2126 * g[2] + .7152 * g[1] + .0722 * g[0];
@@ -1188,8 +1241,9 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
         /* Only broad panels have a dark band behind the upright rim.
            Compact controls keep their body colour there. Fade the band
            to zero by the end of the bevel, even on a straight wall. */
+        double band = 0;
         if (dark && turned > 0 && s->wall > 0) {
-            double band = turned * .04 * s->wall * s->wall * clamp01((9 - depth) / 3);
+            band = turned * .04 * s->wall * s->wall * clamp01((9 - depth) / 3);
             for (int c = 0; c < 3; c++) g[c] -= g[c] * band;
         }
         light = up * (dark ? .0595 - .027 * s->large : .0574) * glow * glow * glow;
@@ -1265,7 +1319,10 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
                     vpow += .2 * rim * (1 - s->large) * inside * (peak - vpow);
                 }
             }
-            double part = plain * plain * vpow;
+            /* A wide pane reflects light off the regular material below
+               the tint. Its share of the reflection is applied once. */
+            double split = base ? s->sides : 0;
+            double part = plain * (plain + split * tint) * vpow;
             /* The surroundings matter most on a large pane. The pixel
                itself will be mixed by coverage again after lighting. */
             double scene = glass_luma(around);
@@ -1285,7 +1342,20 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
             // surrounding reflection is strongest, towards the centre.
             double wash = s->large * (1 - dmin(1, aside * aside));
             line *= part * (.0417 + .0416 * s->large * behind * behind) * (1 - .16 * wash);
+            /* Set the tint aside for the reflected light alone. Its
+               own highlight and the softer glow still use the mixture. */
+            double coat[3];
+            if (base) {
+                /* glass_rim divides by the mixed alpha. Express the
+                   material at that alpha too, after the dark wash. */
+                double scale = (1 - band) * (1 - dim) * g[3] / (base[3] + (1 - base[3]) * dim);
+                for (int i = 0; i < 3; i++) {
+                    coat[i] = split * (g[i] - base[i] * scale);
+                    g[i] -= coat[i];
+                }
+            }
             glass_rim(g, around, part * rim, side, line, dark, s->large, s->sides, rim);
+            if (base) for (int i = 0; i < 3; i++) g[i] += coat[i];
             if (!whole) glass_cut(g, 0, dark, depth, vertical, tint);
         }
     }
@@ -1319,21 +1389,29 @@ static inline __attribute__((always_inline)) void glass_bevel(double g[4], doubl
             /* The glow of clear glass, which ends where the light does. It lifts every channel alike and makes the colour a little
                stronger, so a channel the tint has little of gains less under a bright colour than under a dark one. */
             double soft = dmax(0, glass_glow(dmax(0, depth), vertical) - glass_glow(9, vertical));
-            double line = clamp01(1 - depth / 1.128) * covered;
+            /* The tinted rim highlight follows a quadratic decay over the outer
+               point and terminates cleanly at 1 pt, matching clear and dark rims. */
+            double u = dmax(0, 1 - dmax(0, depth) / 1.8);
+            double line = u * u * glass_line_end(depth, sc) * covered;
             if (line > 0) {
                 double turn = vertical == 1 || vertical == 0 ? vertical : pow(vertical, 2 - 1.5 * s->large);
                 line *= turn;
                 line *= 1 - .9 * bright;
                 line *= 1 - .52 * s->large * dmin(1, aside);
             }
-            double wall = dark ? 0 : .219 * s->wall * (1 - facing) * clamp01(1 - depth / 1.1) * covered * covered;
+            double wall = dark ? 0 : .219 * s->wall * (1 - facing) * clamp01(1 - depth / 1.1) * glass_line_end(depth, sc) * covered * covered;
             for (int c = 0; c < 3; c++) {
                 double t = s->tint[2 - c], own_c = g[c] / g[3], room = clamp01((1.02 - own_c) / .17);
-                g[c] += tint * room * (soft * (.141 + .32 * (own_c - bright)) + line * (.113 + .57 * t + .13 * t * around[c]) + wall * own_c) * g[3];
+                g[c] += tint * (room * (soft * (.141 + .32 * (own_c - bright)) + wall * own_c)
+                                + line * (.113 + .57 * t + .13 * t * around[c])) * g[3];
             }
         }
     }
     for (int c = 0; c < 3; c++) g[c] = dmax(0, dmin(most, g[c] + own * g[c] + light * g[3] + scatter[c]));
+}
+static inline __attribute__((always_inline)) void glass_bevel(double g[4], double depth, double vertical, int clear, int dark,
+                              const struct glass_shape *s, const struct glass_style *style, const double around[3], double behind, double aside, double covered, double sc, int held, int whole) {
+    glass_bevel_base(g, depth, vertical, clear, dark, s, style, around, behind, aside, covered, sc, held, whole, NULL);
 }
 
 static void glass_shapes(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags, const struct glass_nest *given);
@@ -1396,6 +1474,16 @@ static inline double glass_facing(const struct glass_shape *s, double x, double 
    in the pane's unit ellipse. Give both vectors equal length before adding them.
    The outer lens weights the radial direction by distance from the centre. */
 static inline void glass_inward(const struct glass_shape *s, double x, double y, double *nx, double *ny, int inner) {
+    /* The outer ray follows the same extended corner as the inner
+       ray. The normal of the visible outline flips abruptly where
+       the two sides are equally close. */
+    if (!inner && s->bow) {
+        double qx = fabs(x) - (s->hx + s->radius - s->reach), qy = fabs(y) - (s->hy + s->radius - s->reach);
+        if (qx > 0 && qy > 0) {
+            double len = sqrt(qx * qx + qy * qy);
+            *nx = copysign(qx / len, x); *ny = copysign(qy / len, y);
+        }
+    }
     x /= s->hx + s->radius; y /= s->hy + s->radius;
     double r = inner ? sqrt(x * x + y * y) : 1;
     double dx = *nx * r + s->centred * x, dy = *ny * r + s->centred * y, len = sqrt(dx * dx + dy * dy);
@@ -1420,7 +1508,7 @@ static inline void glass_side(double g[4], const double from[3], const struct gl
                               double depth, double facing, double coverage, int dark) {
     double rim = clamp01(1 - depth / (dark ? 1 : 1.085));
     double part = .5 * rim * (1 - facing * facing) * (1 - s->centred) * (1 - s->tinted) * coverage;
-    for (int c = 0; c < 3; c++) g[c] += part * (from[c] - clamp01(g[c]));
+    for (int c = 0; c < 3; c++) g[c] += part * (from[c] * g[3] - dmax(0, dmin(g[c], g[3])));
 }
 /* The diffuse backdrop sets the strength of the outer lens. Mix its colour
    with the colour already there after inner refraction. Otherwise the two
@@ -1449,6 +1537,13 @@ static inline __attribute__((always_inline)) void glass_beside(double g[4], doub
     }
     bright = s->beside * outer * bright;
     colour = (s->beside - s->dispersion) * colour;
+    /* glass_tone_base divides by the diffuse alpha before applying the
+       tone curve. Premultiply the lens correction by that same alpha so
+       a faint backdrop cannot amplify it. At zero there is no division. */
+    if (g[3] > 0 && g[3] < 1) {
+        bright *= g[3];
+        colour *= g[3];
+    }
     for (int c = 0; c < 3; c++) g[c] += bright + colour * (beside[c] - away - g[c] + bent);
 }
 static inline __attribute__((always_inline)) void glass_put(uint32_t *to, const double g[4], double opacity) {
@@ -1475,9 +1570,21 @@ static int glass_turned(int n, const double *shapes, const double *tints, const 
     double co = m->xx / sc, si = m->yx / sc, ox, oy;
     int quarter = fabs(co) < 1e-6 || fabs(si) < 1e-6;
     if (quarter) { co = round(co); si = round(si); }
+    tgt = backdrop_source(tgt, glass_seen);
     cairo_surface_get_device_offset(tgt, &ox, &oy);
     /* the copy's corner lies on a corner of the surface's pixels, so a quarter turn moves whole pixels */
     double dx = round(co * x0 - si * y0 + m->x0 + ox) - ox, dy = round(si * x0 + co * y0 + m->y0 + oy) - oy;
+    /* The upright copy reads a rotated rectangle, including bilinear taps.
+       Keep a border pixel even for offscreen rectangles (EXTEND_PAD). */
+    if (glass_seen && tgt == glass_seen->extended) {
+        int sw = cairo_image_surface_get_width(tgt), sh = cairo_image_surface_get_height(tgt);
+        double x = dx + ox, y = dy + oy;
+        int l = (int)fmax(0, fmin(sw - 1, floor(x + fmin(0, co * w) + fmin(0, -si * h) - 2)));
+        int t = (int)fmax(0, fmin(sh - 1, floor(y + fmin(0, si * w) + fmin(0, co * h) - 2)));
+        int r = (int)fmin(sw, fmax(1, ceil(x + fmax(0, co * w) + fmax(0, -si * h) + 2)));
+        int b = (int)fmin(sh, fmax(1, ceil(y + fmax(0, si * w) + fmax(0, co * h) + 2)));
+        if (!backdrop_read(tgt, glass_seen, l, t, r, b)) return 0;
+    }
     double ex = dx - m->x0, ey = dy - m->y0;
     x0 = co * ex + si * ey; y0 = co * ey - si * ex;
     cairo_surface_t *flat = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)w, (int)h), *before = NULL;
@@ -1491,9 +1598,16 @@ static int glass_turned(int n, const double *shapes, const double *tints, const 
     cairo_set_operator(c, CAIRO_OPERATOR_SOURCE); cairo_paint(c); cairo_set_operator(c, CAIRO_OPERATOR_OVER);
     if (cairo_status(c) != CAIRO_STATUS_SUCCESS) { cairo_destroy(c); cairo_surface_destroy(flat); return 0; }
     cairo_matrix_t device;
+    cairo_surface_t *group = cairo_get_group_target(cr);
+    /* As for upright glass, an empty group borrows the visible parent's
+       gradient history. Transform it using that surface's own origin. */
+    cairo_surface_t *wide = group;
+    if (!cairo_surface_get_user_data(group, &wide_key) && glass_seen &&
+        glass_seen->group == group && glass_seen->backdrop) wide = glass_seen->backdrop;
+    cairo_surface_get_device_offset(wide, &ox, &oy);
     cairo_matrix_init(&device, 1, 0, 0, 1, -ox, -oy);
     cairo_matrix_multiply(&device, &device, &turn);
-    wide_copy(tgt, flat, &device);
+    wide_copy(wide, flat, &device);
     if (!quarter) {
         before = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)w, (int)h);
         cairo_t *b = cairo_create(before);
@@ -1506,9 +1620,29 @@ static int glass_turned(int n, const double *shapes, const double *tints, const 
     thread_cr = saved;
     free(glass_past.at); glass_past.at = NULL;             /* it is in the copy's pixels, not the target's */
     cairo_surface_flush(flat);
+    if (!quarter) {
+        /* Cairo centres its 16.16 sampling error on the clip. Anchor both
+           return passes to the copy's centre, measured from its pixel-aligned
+           corner. As in image_bilinear_round, avoid ties at half-pixel clips. */
+        double x = (co * w - si * h) / 2, y = (si * w + co * h) / 2;
+        double a = nearbyint(co * 65536), b = nearbyint(si * 65536);
+        double tx = nearbyint(w * 32768 - a * x - b * y) + .25;
+        double ty = nearbyint(h * 32768 + b * x - a * y) + .25;
+        cairo_matrix_init(&turn, a / 65536, -b / 65536, b / 65536, a / 65536,
+                          (tx - a * dx - b * dy) / 65536, (ty + b * dx - a * dy) / 65536);
+    }
     cairo_matrix_invert(&turn);                            /* and back: from the copy to the target */
     cairo_matrix_t back = turn;
     cairo_save(cr);
+    if (quarter && glass_seen && glass_seen->group == group) {
+        /* Rounding the upright copy and then turning it can add a border
+           pixel. Never stamp the sampled canvas outside the saved group. */
+        cairo_surface_get_device_offset(group, &ox, &oy);
+        cairo_identity_matrix(cr);
+        cairo_new_path(cr);
+        cairo_rectangle(cr, glass_seen->x - ox, glass_seen->y - oy, glass_seen->w, glass_seen->h);
+        cairo_clip(cr);
+    }
     if (!quarter) {
         /* Turning blurs a little: outside the panes only their shadow is drawn, over what is there. */
         cairo_surface_flush(before);
@@ -1595,6 +1729,22 @@ static uint32_t *glass_cells(const uint32_t *px, int stride, int x0, int y0, int
     if (full_i0 > full_i1) full_i0 = full_i1;
     for (int j = 0; j < h; j++) {
         int top = MAX(y0 + j * size, 0), end = MIN(y0 + (j + 1) * size, y1);
+        /* A packed 16-bit channel holds at most 257 white pixels.
+           At extreme zoom even a cell's scaled sum can exceed 32 bits. */
+        if (size > 257) {
+            uint16_t *crow = cell + 4 * (size_t)(j % 5) * w;
+            for (int i = 0; i < w; i++) {
+                int lo = MAX(0, x0 + i * size), hi = MIN(x1, x0 + (i + 1) * size);
+                uint64_t n = (uint64_t)(hi - lo) * (end - top), total[4] = { 0 };
+                for (int y = top; y < end; y++) for (int x = lo; x < hi; x++) {
+                    uint32_t value = px[(size_t)y * stride + x];
+                    for (int c = 0; c < 4; c++) total[c] += value >> (8 * c) & 255;
+                }
+                for (int c = 0; c < 4; c++) crow[4 * i + c] = n ? (uint16_t)((total[c] * 128 + n / 2) / n) : 0;
+            }
+            if (j >= 2) glass_cell_row(out, cell, w, h, j - 2);
+            continue;
+        }
         memset(sum, 0, sizeof *sum * 4 * (size_t)w);
         for (int y = top; y < end; y++) {
             const uint32_t *row = px + (size_t)y * stride;
@@ -1749,6 +1899,11 @@ static void glass_scatter(uint32_t *blur, int w, int h, double x0, double y0, in
     float (*weight)[3] = light + total;
     const struct pane_history *history = pane_history_current();
     pthread_once(&p3_once, p3_tables);
+    /* The quantized local light depends only on the packed pixel.
+       Equal neighbours reuse it even where pane coverage varies.
+       Transparent pixels are skipped, so zero starts an empty cache. */
+    uint32_t previous = 0;
+    double local[3];
     for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
         double x = x0 + (i + .5) * step, y = y0 + (j + .5) * step;
         double part = 0;
@@ -1765,9 +1920,11 @@ static void glass_scatter(uint32_t *blur, int w, int h, double x0, double y0, in
         double color[4]; glass_unpack(color, blur[p]);
         if (color[3] <= 0) continue;
         weight[p][0] = (float)(color[3] * part);
-        double p3[3];
-        glass_layer_light(p3, color);
-        for (int c = 0; c < 3; c++) light[p][c] = (float)(color[3] * part * p3[c]);
+        if (blur[p] != previous) {
+            glass_layer_light(local, color);
+            previous = blur[p];
+        }
+        for (int c = 0; c < 3; c++) light[p][c] = (float)(color[3] * part * local[c]);
     }
     if (!soften(light, w, h, radius) || !soften(weight, w, h, radius)) {
         free(light);
@@ -1780,8 +1937,11 @@ static void glass_scatter(uint32_t *blur, int w, int h, double x0, double y0, in
         double color[4]; glass_unpack(color, blur[p]);
         if (color[3] <= 0) continue;
         double p3[3], rgb[3];
-        glass_layer_light(p3, color);
-        for (int c = 0; c < 3; c++) p3[c] = (1 - far) * p3[c] + far * light[p][c] / weight[p][0];
+        if (blur[p] != previous) {
+            glass_layer_light(local, color);
+            previous = blur[p];
+        }
+        for (int c = 0; c < 3; c++) p3[c] = (1 - far) * local[c] + far * light[p][c] / weight[p][0];
         glass_linear_srgb(rgb, p3[0], p3[1], p3[2]);
         for (int c = 0; c < 3; c++) color[c] = color[3] * clamp01(p3_encode(rgb[2 - c]));
         /* A clear layer lets a little of the backing pane's scattered
@@ -2066,7 +2226,9 @@ static void *glass_rows(void *job) {
             double glow = 0, shine = 0, facing = fabs(ny);
             if (!lens && depth_pt < 9 && s->bow && single) facing = glass_facing(s, cx0 + x + .5 - s->cx, cy0 + y + .5 - s->cy, ny);
             uint32_t page = 0;
-            if (coverage < 1 && shadow) {
+            /* At tiny scales an interpolation sample can still touch the rim.
+               Its colour is needed, but only destination pixels receive a shadow. */
+            if (inside && coverage < 1 && shadow) {
                 page = row[x];
                 double seen[4];
                 glass_seen_at(seen, blur, bW, bH, sampling, &wide, src_x, src_y, row[x]);
@@ -2121,17 +2283,17 @@ static void *glass_rows(void *job) {
                     glass_beside(g, diffuse, beside, s, dark);
                 }
             }
-            /* Along a level bevel, reuse exact matches only when there
-               is no position-dependent glow. Stay beyond the rim, and
+            /* Match depth in points because the slope can vary at a join.
+               Exclude position-dependent glow and the rim, and
                always calculate the samples retained for later ink. */
             if (!lens && (clear || !s->centred || s->tinted == 1) && facing == 1 && depth >= 1 && depth_pt >= 1.3 && depth < from) {
-                if (!kept && edge_x == x - 1 && edge_depth == depth && !memcmp(g, edge_color, sizeof g)) {
+                if (!kept && edge_x == x - 1 && edge_depth == depth_pt && !memcmp(g, edge_color, sizeof g)) {
                     edge_x = x;
                     row[x] = row[x - 1];
                     continue;
                 }
                 edge_x = x;
-                edge_depth = depth;
+                edge_depth = depth_pt;
                 memcpy(edge_color, g, sizeof g);
             }
             if (clear && !lens && depth_pt < 9 && s->tinted < 1) {
@@ -2148,8 +2310,9 @@ static void *glass_rows(void *job) {
                     shine *= 1 - (.7 - .27 * coverage) * (1 - part);
                 }
             }
-            /* Colours beyond sRGB stay whole until the light is added and the edge mixed with what is behind. */
-            int whole = !lens && depth_pt < 1.3 && g[3] == 1;
+            /* Regular glass reflects the same material at every backdrop
+               opacity. Clip only after lighting and edge coverage. */
+            int whole = !lens && depth_pt < 1.3 && (!clear || g[3] == 1);
             double light[3] = { 0 };
             if (around.at && depth_pt < 1.19) {
                 double out = glass_light_reach(dmin(s->hx, s->hy) + s->radius) + depth;
@@ -2171,9 +2334,11 @@ static void *glass_rows(void *job) {
                 if (g[3] > 0 && g[3] < 1) for (int c = 0; c < 3; c++) seen[c] /= g[3];
                 behind = glass_clear_lit(seen);
             }
-            glass_tone(g, dark, clear, s, reduce, shade, more, amount, mix, min_alpha, glow, shine, whole ? coverage : 0, kept);
+            double base[4];
+            double *untinted = whole && !clear && s->sides > 0 && s->tinted > 0 && s->tinted < 1 ? base : NULL;
+            glass_tone_base(g, dark, clear, s, reduce, shade, more, amount, mix, min_alpha, glow, shine, whole ? coverage : 0, kept, untinted);
             if (depth_pt < 9) {
-                glass_bevel(g, depth_pt, facing, clear, dark, s, &gs, light, behind, fabs(cx0 + x + .5 - s->cx) / (s->hx + s->radius), coverage, sc, lens, whole);
+                glass_bevel_base(g, depth_pt, facing, clear, dark, s, &gs, light, behind, fabs(cx0 + x + .5 - s->cx) / (s->hx + s->radius), coverage, sc, lens, whole, untinted);
             }
             else for (int c = 0; c < 3; c++) g[c] = dmin(g[3], g[c]);      /* no light is left, only the bevel's limit */
             if (!whole) glass_tint_finish(g, s, depth_pt);      /* a whole edge keeps its precision until coverage is applied */
@@ -2196,11 +2361,8 @@ static void *glass_rows(void *job) {
                     glass_cut(g, clear, dark, depth_pt, facing, s->tinted);
                 }
                 for (int i = 0; i < 4; i++) g[i] = bg[i] + (g[i] - bg[i]) * coverage * opacity;
-                /* The rim can exceed white until it mixes with the backdrop. On a
-                   transparent target the stored premultiplied white is alpha. */
-                if (g[3] < 1) for (int c = 0; c < 3; c++) g[c] = dmin(g[c], g[3]);
             } else if (whole) glass_cut(g, clear, dark, depth_pt, facing, s->tinted);
-            row[x] = glass_pack(g);
+            row[x] = glass_pack_edge(g);
         }
     }
     free(line.at);
@@ -2406,6 +2568,7 @@ static int glass_between(int n, const double *shapes, const double *tints, const
     /* One copy of the affected pixels, bounded to 64 MiB on very large
        targets. The caller can draw the nearer state without a copy. */
     if (w <= 0 || h <= 0 || w > 16 * 1024 * 1024 / h) return 0;
+    if (x < 0 || y < 0 || x > cairo_image_surface_get_width(tgt) - w || y > cairo_image_surface_get_height(tgt) - h) return 0;
     cairo_surface_flush(tgt);
     int stride = cairo_image_surface_get_stride(tgt) / 4;
     unsigned char *data = cairo_image_surface_get_data(tgt);
@@ -2415,12 +2578,9 @@ static int glass_between(int n, const double *shapes, const double *tints, const
     if (!page) return 0;
     uint32_t *px = (uint32_t *)data + (size_t)y * stride + x;
     for (int j = 0; j < h; j++) memcpy(page + (size_t)j * w, px + (size_t)j * stride, row);
-    struct seen *seen = glass_seen;
     uint32_t part = (uint32_t)lround(256 * nest.all);
-    glass_seen = NULL;                                      /* the second one tells what is covered */
     free(glass_past.at); glass_past.at = NULL;
     glass_shapes(n, shapes, tints, pressed, spacing, flags, &(struct glass_nest){ 0 });
-    glass_seen = seen;
     struct glass_past past = glass_past;
     glass_past.at = NULL;
     cairo_surface_flush(tgt);
@@ -2454,22 +2614,112 @@ static int glass_between(int n, const double *shapes, const double *tints, const
     free(page);
     return 1;
 }
+/* Estimate the affected area on both axes. The shadow uses the geometric
+   mean of their scales, so measuring only one can leave a visible seam. */
+static double glass_max_scale(const cairo_matrix_t *m) {
+    return fmax(hypot(m->xx, m->yx), hypot(m->xy, m->yy));
+}
+/* Three blur boxes of radius 5, a drop of 3 and a fixed allowance
+   in device pixels for rounding and the blur grid. */
+static double glass_path_pad(double scale) { return 18 * scale + 8; }
+/* The path fallback blurs its own shadow. Clipping either the mask or
+   the shadow before blurring leaves a seam inside a dirty rectangle.
+   Stage only the panes and their sampling margin. Return -1 for a miss,
+   0 to draw directly and 1 to composite through the original clip. */
+static int glass_path_stage(int n, const double *shapes, cairo_surface_t *tgt, const cairo_matrix_t *m, cairo_rectangle_t *box) {
+    cairo_surface_t *group = cairo_get_group_target(cr), *under = cairo_surface_get_user_data(group, &under_key);
+    if (glass_seen && glass_seen->group == group && under == cairo_get_target(cr)
+        && cairo_surface_get_type(under) == CAIRO_SURFACE_TYPE_IMAGE && cairo_image_surface_get_format(under) == CAIRO_FORMAT_ARGB32)
+        tgt = under;
+    int sw = cairo_image_surface_get_width(tgt), sh = cairo_image_surface_get_height(tgt);
+    double l, t, r, b, ox, oy;
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    int simple = wide_area(1, &l, &t, &r, &b);
+    if (!simple) cairo_clip_extents(cr, &l, &t, &r, &b);
+    cairo_restore(cr);
+    if (r <= l || b <= t) return -1;
+    if (simple && r - l >= sw && b - t >= sh) return 0;
+    double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (int i = 0; i < n; i++) {
+        const double *q = shapes + (size_t)5 * i;
+        if (!(q[2] > 0 && q[3] > 0)) continue;
+        double d[4]; device_box(q[0], q[1], q[2], q[3], d);
+        x0 = fmin(x0, d[0]); y0 = fmin(y0, d[1]); x1 = fmax(x1, d[2]); y1 = fmax(y1, d[3]);
+    }
+    double pad = glass_path_pad(glass_max_scale(m));
+    cairo_surface_get_device_offset(tgt, &ox, &oy);
+    x0 = fmax(0, floor(x0 + ox - pad)) - ox; y0 = fmax(0, floor(y0 + oy - pad)) - oy;
+    x1 = fmin(sw, ceil(x1 + ox + pad)) - ox; y1 = fmin(sh, ceil(y1 + oy + pad)) - oy;
+    if (!(x1 > l && y1 > t && x0 < r && y0 < b)) return -1;
+    if (simple && l <= x0 && t <= y0 && r >= x1 && b >= y1) return 0;
+    /* Keep the target origin for Cairo's gradient rounding. Only copy
+       and paint the affected region and cap the group at 32 MiB. */
+    if ((x1 + ox) * (y1 + oy) > 8 * 1024 * 1024) return 0;
+    *box = (cairo_rectangle_t){x0, y0, x1 - x0, y1 - y0};
+    /* Resetting the clip cannot expand an existing cropped group. */
+    cairo_surface_t *stage = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)(x1 + ox), (int)(y1 + oy));
+    cairo_surface_set_device_offset(stage, ox, oy);
+    if (under && cairo_surface_set_user_data(stage, &under_key, under, NULL)) {
+        cairo_surface_destroy(stage);
+        return 0;
+    }
+    cairo_t *c = cairo_create(stage);
+    cairo_surface_destroy(stage);
+    if (cairo_status(c)) { cairo_destroy(c); return 0; }
+    cairo_set_operator(c, cairo_get_operator(cr));
+    cairo_set_antialias(c, cairo_get_antialias(cr));
+    cairo_set_tolerance(c, cairo_get_tolerance(cr));
+    thread_cr = c;
+    cairo_rectangle(cr, x0, y0, box->width, box->height); cairo_clip(cr);
+    cairo_save(cr);
+    cairo_set_source_surface(cr, tgt, 0, 0);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint(cr);
+    if (group != tgt) backdrop_group(cr, group, glass_seen);
+    cairo_restore(cr);
+    cairo_set_matrix(cr, m);
+    return 1;
+}
 /* `given`: draw all or nothing of that nested look. NULL: find out what is behind. */
 static void glass_shapes(int n, const double *shapes, const double *tints, const int *pressed, double spacing, int flags, const struct glass_nest *given) {
     cairo_matrix_t m; cairo_get_matrix(cr, &m);
-    cairo_surface_t *tgt = cairo_get_group_target(cr);
+    cairo_surface_t *group = cairo_get_group_target(cr), *tgt = group;
     if ((fabs(m.xy) > 1e-6 || fabs(m.yx) > 1e-6 || m.xx < 0) && cairo_surface_get_type(tgt) == CAIRO_SURFACE_TYPE_IMAGE
         && cairo_image_surface_get_format(tgt) == CAIRO_FORMAT_ARGB32 && glass_turned(n, shapes, tints, pressed, spacing, flags, &m, tgt)) return;
     if (fabs(m.xy) > 1e-6 || fabs(m.yx) > 1e-6 || m.xx <= 0 || m.yy <= 0 ||
         cairo_surface_get_type(tgt) != CAIRO_SURFACE_TYPE_IMAGE || cairo_image_surface_get_format(tgt) != CAIRO_FORMAT_ARGB32) {
+        cairo_rectangle_t box;
+        cairo_t *saved = thread_cr;
+        int staged = !(flags & 4) && cairo_surface_get_type(tgt) == CAIRO_SURFACE_TYPE_IMAGE &&
+            cairo_image_surface_get_format(tgt) == CAIRO_FORMAT_ARGB32 ? glass_path_stage(n, shapes, tgt, &m, &box) : 0;
+        if (staged < 0) return;
         for (int i = 0; i < n; i++) {
             const double *q = shapes + (size_t)5 * i;
             if (q[2] > 0 && q[3] > 0) glass_path(q[0], q[1], q[2], q[3], q[4],
                 tints ? tints + (size_t)4 * i : NULL, flags | (pressed && pressed[i] ? 8 : 0));
         }
+        if (staged) {
+            cairo_t *stage = thread_cr;
+            thread_cr = saved;
+            if (cairo_status(stage) || cairo_surface_status(cairo_get_target(stage))) {
+                cairo_destroy(stage);
+                return;
+            }
+            cairo_save(cr);
+            cairo_identity_matrix(cr);
+            cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+            cairo_set_source_surface(cr, cairo_get_target(stage), 0, 0);
+            cairo_new_path(cr);
+            cairo_rectangle(cr, box.x, box.y, box.width, box.height);
+            cairo_fill(cr);
+            cairo_restore(cr);
+            cairo_destroy(stage);
+        }
         return;
     }
 
+    tgt = backdrop_source(group, glass_seen);
     int dark = flags & 1, clear = flags & 2, shadow = !(flags & 4), lens = flags & 16;
     double sc = sqrt(m.xx * m.yy), ox, oy, lift = 1, opacity = 1, shrink = 0;
     if (lens) {
@@ -2582,7 +2832,10 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
     int w = cx1 - cx0, h = cy1 - cy0;
     struct glass_nest nest = given ? *given : lens ? (struct glass_nest){ 0 } : glass_backing(shapes, n);
     if (!given && nest.all > 0 && nest.all < 1) {
-        if (glass_between(n, shapes, tints, pressed, spacing, flags, nest, tgt, cx0, cy0, w, h)) {
+        /* Both passes sample the same backdrop but mix their results in group coordinates. */
+        double gx, gy;
+        cairo_surface_get_device_offset(group, &gx, &gy);
+        if (glass_between(n, shapes, tints, pressed, spacing, flags, nest, group, cx0 + (int)lround(gx - ox), cy0 + (int)lround(gy - oy), w, h)) {
             free(shapes_px);
             return;
         }
@@ -2641,7 +2894,18 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
        Within another pane, both styles show a narrow image and a wider
        glow. About a quarter of the local contrast survives. */
     int nested = nest.all > 0 && !gs.reduce;
+    int first_pass = given && !given->all;
+    int single = k == 0 || count == 1;
     double sigma_pt = nested ? 2 * 1.169 : clear ? .28 : .4714 + 1.8667 * max_blur;
+    /* On a regular pane at 3x, stripes resolve four-pixel cells at 128 pt
+       and six at 135 pt. Ease into the two-point grid between them so the
+       per-pixel blur at 1x and the cell rounding at higher scales can use
+       their intermediate spreads. Keep the tone ramp independent. */
+    if (!nested && !clear && !lens && single) {
+        double start = glass_diffusion(128), end = glass_diffusion(135);
+        double t = clamp01((max_blur - start) / (end - start));
+        sigma_pt += t * (2 * 1.169 - sigma_pt);
+    }
     double sigma_px = sigma_pt * sc * (.6 + .8 * gs.tint);
     int cells = (clear && !nested) || lens ? 0 : (int)lround(sigma_px / 1.169);
     if (nested) cells = MIN(64, MAX(3, cells));         /* also filter at live preview scale */
@@ -2672,6 +2936,19 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
             int gx = rx0 - (int)lround(ox), gy = ry0 - (int)lround(oy);
             rx0 -= (gx % ds + ds) % ds; ry0 -= (gy % ds + ds) % ds;
         }
+        /* The layer reads every output row. Edge lighting also samples
+           the whole outer cell and a bilinear neighbour on each side. */
+        int l = MIN(cx0, rx0), t = MIN(cy0, ry0), r = MAX(cx1, rx1), b = MAX(cy1, ry1);
+        double reach = 0;
+        if (!clear && !gs.reduce) {
+            for (int i = 0; i < count; i++)
+                reach = dmax(reach, .5 * (dmin(shapes_px[i].hx, shapes_px[i].hy) + shapes_px[i].radius));
+            reach += 8 * sc;
+            double pad = reach + dmax(1, 8 * sc) + 2;
+            l = MIN(l, (int)dmax(0, floor(cx0 + gx0 - pad))); t = MIN(t, (int)dmax(0, floor(cy0 + gy0 - pad)));
+            r = MAX(r, (int)dmin(sw, ceil(cx0 + gx1 + pad))); b = MAX(b, (int)dmin(sh, ceil(cy0 + gy1 + pad)));
+        }
+        if (!backdrop_read(tgt, glass_seen, l, t, r, b)) goto finish;
         int rW = rx1 - rx0, rH = ry1 - ry0;
         bW = (rW + ds - 1) / ds; bH = (rH + ds - 1) / ds;
         blur = cells ? glass_cells(px, stride, rx0, ry0, rx1, ry1, ds, bW, bH) : malloc(sizeof *blur * (size_t)bW * bH);
@@ -2710,15 +2987,11 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
             }
             if (bend != 0) glass_bend(blur, (size_t)bW * bH, bend, 1);
         }
-        if (!clear && !gs.reduce) {
-            double reach = 0;
-            for (int i = 0; i < count; i++)        /* as far as any one pixel looks: a clip may end at that pixel */
-                reach = dmax(reach, .5 * (dmin(shapes_px[i].hx, shapes_px[i].hy) + shapes_px[i].radius));
-            reach += 8 * sc;
+        if (reach > 0)
             around = glass_around_grid(px, stride, sw, sh, ox, oy, cx0 + gx0 - reach, cy0 + gy0 - reach, cx0 + gx1 + reach, cy0 + gy1 + reach, sc);
-        }
-        wide = glass_backdrop_wide(tgt, rx0, ry0, rW, rH, sc);
-    }
+        /* The plain pass of a mixed draw sees only the group's own gradients. */
+        wide = glass_backdrop_wide(tgt, rx0, ry0, rW, rH, sc, first_pass);
+    } else if (!backdrop_read(tgt, glass_seen, cx0, cy0, cx1, cy1)) goto finish;
     pthread_once(&p3_once, p3_tables);
     if (shadow) pthread_once(&shadow_once, shadow_table);
     float *past = !lens ? calloc((size_t)((w + 3) >> 2) * ((h + 3) >> 2), 3 * sizeof *past) : NULL;
@@ -2727,13 +3000,13 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         glass_past.at = past; glass_past.step = 4; glass_past.x = cx0 - ox; glass_past.y = cy0 - oy; glass_past.w = (w + 3) >> 2; glass_past.h = (h + 3) >> 2;
     }
 
-    /* A rectangular clip can be updated in place. For rounded clips,
-       holes and multiple rectangles, let Cairo composite the result
-       through the original clip, including fractional edge coverage. */
+    /* Only update in place when reading from the destination itself.
+       Otherwise paint just the affected pixels through the original clip,
+       including any fractional coverage at its edges. */
     cairo_surface_t *layer = NULL;
     uint32_t *out = px + (size_t)cy0 * stride + cx0;
     int pitch = stride;
-    if (!simple) {
+    if (!simple || group != tgt) {
         layer = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
         if (cairo_surface_status(layer) != CAIRO_STATUS_SUCCESS) {
             cairo_surface_destroy(layer);
@@ -2743,7 +3016,6 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         pitch = cairo_image_surface_get_stride(layer) / 4;
     }
     double inv = 1 / sc, sampling = 1. / ds;
-    int single = k == 0 || count == 1;
     double more = dmax(0, gs.tint - .5), amount = dmin(1, clear ? .5 + gs.tint : 2 * gs.tint);
     double mix = clear || dark ? 1.1 * more : 0, min_alpha = dmax(clear ? .30 : .70, gs.reduce ? .92 : 0);
     int reduce = gs.reduce;
@@ -2776,7 +3048,8 @@ static void glass_shapes(int n, const double *shapes, const double *tints, const
         cairo_restore(cr);
         cairo_surface_destroy(layer);
     } else cairo_surface_mark_dirty_rectangle(tgt, cx0, cy0, cx1 - cx0, cy1 - cy0);
-    if (glass_seen && glass_seen->group == tgt) {
+    /* In a two-pass draw the second pass supplies the coverage. */
+    if (!first_pass && glass_seen && glass_seen->group == group) {
         cairo_surface_t *in = cairo_image_surface_create(CAIRO_FORMAT_A8, w, h);
         unsigned char *to = cairo_image_surface_get_data(in);
         int step = cairo_image_surface_get_stride(in);
@@ -2800,7 +3073,10 @@ ISIM_GUEST_ABI void isim_gfx_glass_shapes(int n, const double *shapes, const dou
         return;
     }
     double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
+    /* Cover the join and the maximum shadow pad (2 + 8 + 2.7 * 17).
+       A lens uses spacing for lift, without extending the footprint. */
     double margin = 80;
+    if (!(flags & 16) && isfinite(spacing)) margin = fmax(margin, 56 + spacing);
     for (int i = 0; i < n; i++) {
         const double *q = shapes + (size_t)5 * i;
         if (!(q[2] > 0 && q[3] > 0)) continue;
@@ -2808,12 +3084,16 @@ ISIM_GUEST_ABI void isim_gfx_glass_shapes(int n, const double *shapes, const dou
         left = fmin(left, q[0]); top = fmin(top, q[1]); right = fmax(right, q[0] + q[2]); bottom = fmax(bottom, q[1] + q[3]);
     }
     struct seen seen = { 0 };
-    if (right > left) seen = see_through(left, top, right - left, bottom - top, margin);
+    cairo_matrix_t m; cairo_get_matrix(cr, &m);
+    if (right > left) {
+        double scale = glass_max_scale(&m);
+        double reach = fmax(margin * scale, glass_path_pad(scale));
+        seen = sample_backdrop(left, top, right - left, bottom - top, reach, 1);
+    }
     struct seen *outer = glass_seen;
     glass_seen = &seen;
     glass_shapes(n, shapes, tints, pressed, spacing, flags, NULL);
     glass_seen = outer;
-    cairo_matrix_t m; cairo_get_matrix(cr, &m);
     if (seen.group && !seen.cover && (fabs(m.xy) > 1e-6 || fabs(m.yx) > 1e-6 || m.xx <= 0 || m.yy <= 0) && !(flags & 16 && !(spacing > 0))) {
         cairo_new_path(cr);                                                   /* a turned view's shapes, before they merge */
         for (const double *q = shapes; q < shapes + 5 * (size_t)n; q += 5) if (q[2] > 0 && q[3] > 0) rounded_panel(q[0], q[1], q[2], q[3], q[4]);

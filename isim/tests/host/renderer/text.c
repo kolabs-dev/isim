@@ -643,6 +643,94 @@ static void check_fitted_strokes(void) {
         g_free(m);
     }
 }
+static struct outline test_outline(const char *text, const char *family, int weight, int style) {
+    PangoLayout *l = layout_for_family(text, family, 17, uifont_weight(weight), OpticalSizing | style, 0, 0, 0);
+    PangoGlyphItem *run = pango_layout_get_line_readonly(l, 0)->runs->data;
+    struct outline o = { 0 };
+    letter_outline(&o, run->item->analysis.font, run->glyphs->glyphs[0].glyph, NULL, 0);
+    g_object_unref(l);
+    return o;
+}
+/* Compare the points themselves. Measuring the advance or a loose bounding
+   box would miss a change to the counter inside a letter. */
+static int curve_changes(const char *text, const char *family, int weight, int style) {
+    int saved = ui.graded;
+    ui.graded = 0;
+    struct outline before = test_outline(text, family, weight, style);
+    ui.graded = saved;
+    struct outline after = test_outline(text, family, weight, style);
+    check(before.points > 0 && before.points == after.points && before.contours == after.contours);
+    int changed = before.points == after.points && before.points && memcmp(before.at, after.at, before.points * sizeof *before.at);
+    outline_free(&before);
+    outline_free(&after);
+    return changed;
+}
+static void check_curve_fitting(void) {
+    /* A split vertical edge wraps around the contour seam and ends at a control. */
+    FT_Vector points[] = { { 0, 10 }, { 0, 20 }, { 0, 30 }, { 20, 30 }, { 20, 0 }, { 0, 0 } };
+    FT_Vector by[] = { { 4, 0 }, { 8, 0 }, { -6, 0 }, { 9, 0 }, { 9, 0 }, { 0, 0 } };
+    unsigned char tags[] = { FT_CURVE_TAG_ON, FT_CURVE_TAG_ON, FT_CURVE_TAG_CONIC, FT_CURVE_TAG_ON, FT_CURVE_TAG_ON, FT_CURVE_TAG_ON };
+    unsigned short end = 5;
+    struct outline o = { .points = 6, .contours = 1, .at = points, .tag = tags, .end = &end };
+    keep_straight(&o, by, 0, 5, 0);
+    check(by[5].x == 4 && by[0].x == 4 && by[1].x == 4 && by[2].x == 4 && by[3].x == 9);
+    /* A short cut between two curves retains its direction even if the
+       proposed shifts would exchange its endpoints. */
+    by[0].y = 8; by[1].y = -8;
+    keep_straight(&o, by, 0, 5, 1);
+    check(by[0].y == by[1].y);
+    struct ui_normal zero = left_normal(points[0], points[0]), up = left_normal(points[0], points[1]);
+    check(zero.x == 0 && zero.y == 0 && up.x == -1 && up.y == 0);
+    /* A shoulder adjustment bows the sides without moving the extrema. */
+    const double shoulder[12] = { [3] = 8 };
+    check(curve_shift(shoulder, .5, 0, 0) == 3 && curve_shift(shoulder, -1, 0, 0) == 0);
+    /* Even out-of-range coefficients must leave the move bounded on both axes. */
+    struct ui_curve extreme = { .by = { { { 240 }, { -240 } } } };
+    double part[6] = { 1 };
+    fit_curves(&o, &extreme, 1, part);
+    check(points[0].x == StrokeReach && points[0].y == 10 - StrokeReach);
+    /* Smooth quadratic join and a deliberate corner with the same controls. */
+    FT_Vector bend[] = { { 0, 0 }, { 20, 20 }, { 40, 40 }, { 40, 0 } };
+    FT_Vector delta[] = { { 0, 0 }, { 9, 0 }, { 4, 2 }, { 7, 8 } };
+    unsigned char conic[] = { FT_CURVE_TAG_CONIC, FT_CURVE_TAG_ON, FT_CURVE_TAG_CONIC, FT_CURVE_TAG_ON };
+    struct outline join = { .points = 4, .at = bend, .tag = conic };
+    keep_tangents(&join, delta, 0, 3);
+    check(delta[1].x == 2 && delta[1].y == 1 && delta[3].x == 7 && delta[3].y == 8);
+
+    if (!have_ui_faces) return;
+    measure_context();
+    check(ui.graded);
+    for (int style = 0; style <= Italic; style += Italic) {
+        for (const char *s = "028AOSabcdegkmoprstuvw"; *s; s++) {
+            char letter[] = { *s, 0 };
+            check(curve_changes(letter, NULL, 400, style));
+            if (g_ascii_isdigit(*s)) check(curve_changes(letter, NULL, 400, style | TabularDigits));
+        }
+        check(curve_changes("t", NULL, 700, style));
+        check(!curve_changes("é", NULL, 400, style) && !curve_changes("ö", NULL, 400, style));
+        check(!curve_changes("о", NULL, 400, style));  /* Cyrillic o */
+        check(!curve_changes("o", "\037system-ui wdth=750", 400, style));
+        check(!curve_changes("o", "\037system-ui wdth=1250", 400, style));
+        check(!curve_changes("t", NULL, 100, style) && !curve_changes("t", NULL, 200, style));
+        check(!curve_changes("t", NULL, 900, style));
+    }
+    check(!curve_changes("o", NULL, 400, RoundedDesign));
+    /* These letters keep the full shear. After removing it, only the
+       bearing may change, including at the straight-to-curve joins. */
+    for (const char *c = "mt"; *c; c++) {
+        char letter[] = { *c, 0 };
+        struct outline a = test_outline(letter, NULL, 700, 0), b = test_outline(letter, NULL, 700, Italic);
+        check(a.points > 0 && a.points == b.points);
+        double lo = HUGE_VAL, hi = -HUGE_VAL;
+        for (int i = 0; i < a.points && i < b.points; i++) {
+            double x = b.at[i].x - UISlant * b.at[i].y - a.at[i].x;
+            lo = fmin(lo, x); hi = fmax(hi, x);
+        }
+        check(hi - lo < 17 * PANGO_SCALE / 1024.);
+        outline_free(&a);
+        outline_free(&b);
+    }
+}
 /* The forms iOS uses: text stays as typed next to capitals and digits, except for a raised colon; the middle dot is low
    and the bullet a larger one; the italic is slanted upright text; the "l" is a plain bar; and the monospaced font has a
    slashed zero, a 1 with a foot, an open 4 and round dots. */
@@ -669,6 +757,27 @@ static void check_forms(void) {
             outline_free(&o);
             g_object_unref(layout);
         }
+    /* The ink and the advance are independent. Measure the outside of each bowl at the text
+       and display designs, in 1/2048 em. The regular lowercase o narrows at display sizes. */
+    static const struct { const char *text; int size, weight, width; } bowls[] = {
+        { "o", 17, 400, 993 }, { "o", 28, 400, 961 }, { "O", 17, 400, 1320 },
+        { "O", 17, 600, 1360 }, { "o", 28, 700, 1061 }, { "0", 17, 400, 1018 },
+    };
+    for (unsigned i = 0; i < G_N_ELEMENTS(bowls); i++) {
+        int size = bowls[i].size;
+        PangoLayout *l = layout_for_family(bowls[i].text, NULL, size, uifont_weight(bowls[i].weight), OpticalSizing, 0, 0, 0);
+        PangoGlyphItem *run = pango_layout_get_line_readonly(l, 0)->runs->data;
+        struct outline o = { 0 };
+        letter_outline(&o, run->item->analysis.font, run->glyphs->glyphs[0].glyph, NULL, 0);
+        double left = HUGE_VAL, right = -HUGE_VAL;
+        for (int j = 0; j < o.points; j++) {
+            left = fmin(left, o.at[j].x);
+            right = fmax(right, o.at[j].x);
+        }
+        check(fabs((right - left) * 2048 / (size * PANGO_SCALE) - bowls[i].width) < 5);
+        outline_free(&o);
+        g_object_unref(l);
+    }
     for (int tabular = 0; tabular <= TabularDigits; tabular += TabularDigits) {
         int style = OpticalSizing | tabular, n;
         unsigned hyphen = shaped("a-b", style, 0, 1, &n);
@@ -798,6 +907,14 @@ static void check_damaged_shapes(void) {
     gsize size;
     if (!g_file_get_contents(path, &data, &size, NULL)) { g_free(path); return; }
     g_free(path);
+    unsigned head_length = 0;
+    unsigned char *head = (unsigned char *)sfnt_table((const unsigned char *)data, size, "head", &head_length);
+    check(ui_curve_source(head, head_length) && !ui_curve_source(head, 11));
+    if (head && head_length >= 12) {
+        head[8] ^= 1;  /* another font revision or repack must disable the curve table */
+        check(!ui_curve_source(head, head_length));
+        head[8] ^= 1;
+    }
     FT_Library lib; FT_Face face;
     unsigned ids[UIShapes] = { 0 };
     check(!FT_Init_FreeType(&lib) && !FT_New_Memory_Face(lib, (FT_Byte *)data, (FT_Long)size, 0, &face));
@@ -1120,6 +1237,36 @@ static void check_exact_widths(void) {
    final advance and custom spacing count even when no next glyph follows. */
 static void check_fractional_advances(void) {
     if (!have_ui_faces) return;
+    /* Core Text retains the original glyphs. Its cumulative rounded pens
+       must agree with UIKit, including where the caret falls in the run. */
+    if (isim_os_version() >= 260000) {
+        const char *text = "West Pier";
+        PangoLayout *line = pango_layout_new(optical_ctx);
+        pango_layout_set_markup(line, "<span font_family=\"Adwaita Sans\" size=\"17408\" weight=\"400\">West Pier</span>", -1);
+        isim_ct_system_line(line, 17, 400, 0);
+        struct ui_pens pens;
+        style_pens(&pens, 17, 400, 0, 0);
+        PangoLayoutLine *ln = pango_layout_get_line_readonly(line, 0);
+        PangoRectangle box;
+        pango_layout_line_get_extents(ln, NULL, &box);
+        check(box.width == lround(single_line_width(text, &pens) * PANGO_SCALE));
+        int x, index, trailing;
+        pango_layout_line_index_to_x(ln, 5, FALSE, &x);
+        check(pango_layout_line_x_to_index(ln, x, &index, &trailing) && index == 5 && !trailing);
+        g_object_unref(line);
+    }
+    /* A label must still fit at its own pixel-rounded width. */
+    double original_scale = px_scale, width, height;
+    px_scale = 1.1;
+    const char *sample = "<span font_family=\"system-ui\" size=\"15872\" weight=\"500\" letter_spacing=\"-1088\">AVATAR</span>";
+    isim_text_measure_markup(sample, 0, 0, 0, 0, &width, &height);
+    check(fabs(width * px_scale - 56) < 1e-8);
+    for (int limit = 0; limit <= 1; limit++) {
+        PangoLayout *l = layout_markup(sample, width, limit, 0, 0);
+        check(!pango_layout_is_wrapped(l) && !pango_layout_is_ellipsized(l));
+        g_object_unref(l);
+    }
+    px_scale = original_scale;
     struct ui_pens pens;
     ui_pens_for(&pens, 21, 600, UIText, 0);
     check(pens.part[1] + pens.part[3] == 6256. / 16384);
@@ -1300,6 +1447,69 @@ static void check_script_direction(void) {
                 g_object_unref(l);
             }
         }
+    }
+}
+
+/* Colour cells keep their own advance at text and display sizes.
+   Only emoji presentations count as pictographs for line balancing. */
+static void check_emoji_cells(void) {
+    static const struct { int size, advance; } cells[] = { { 17, 23 }, { 18, 24 }, { 19, 24 }, { 32, 36 } };
+    for (unsigned i = 0; i < G_N_ELEMENTS(cells); i++) {
+        PangoLayout *l = layout_for_family("😀😀", NULL, cells[i].size, 0, OpticalSizing, 0, 1, 0);
+        PangoGlyphItem *run = pango_layout_get_line_readonly(l, 0)->runs->data;
+        if (colour_emoji(run)) {
+            int width;
+            pango_layout_get_size(l, &width, NULL);
+            check(fabs(width / (2. * PANGO_SCALE) - cells[i].advance) < .05);
+        }
+        g_object_unref(l);
+    }
+    static const struct { const char *s; int icon; } tokens[] = {
+        { "5\ufe0f\u20e3!", 1 }, { "👩🏻‍🎨", 1 }, { "🇵🇪.", 1 }, { "🪵log", 0 },
+        { "🪵$", 0 }, { "🪵∑", 0 }, { "🪵☀︎", 0 }, { "🪵🐻", 1 },
+        { "✈\ufe0e", 0 }, { "✈\ufe0f", 1 }, { "3\ufe0e", 0 }
+    };
+    for (unsigned i = 0; i < G_N_ELEMENTS(tokens); i++) {
+        PangoLayout *l = layout_for_family(tokens[i].s, NULL, 17, 0, OpticalSizing, 0, 1, 0);
+        const char *text = pango_layout_get_text(l);
+        check(pictograph_word(l, text, text, text + strlen(text)) == tokens[i].icon);
+        g_object_unref(l);
+    }
+    /* An emoji can stand alone. A single word followed by an emoji
+       still brings down the word before it. */
+    const char *prefix[] = { "Remember the blue bus", "Remember the blue" };
+    const char *tail[] = { "🚌.", "blue bus 🚌." };
+    for (int i = 0; i < 2; i++) {
+        double room, height;
+        isim_text_measure_f(prefix[i], NULL, 17, 0, OpticalSizing, 0, 0, &room, &height);
+        PangoLayout *l = layout_for_family("Remember the blue bus 🚌.", NULL, 17, 0, OpticalSizing | BalanceLabel, room + 2, 0, 0);
+        PangoLayoutLine *last = pango_layout_get_line_readonly(l, 1);
+        check(pango_layout_get_line_count(l) == 2);
+        check(last && !strcmp(pango_layout_get_text(l) + last->start_index, tail[i]));
+        g_object_unref(l);
+    }
+    /* Balancing a short word before an icon must not force an extra
+       line or truncate a label that fit in the proposed width. */
+    const char *short_label = "Fresh sea-air now 🙂";
+    /* Keep the original width unless the fallback needs three lines
+       even without balancing. */
+    double room = 100;
+    if (!have_ui_faces) {
+        double height;
+        PangoLayout *plain = layout_for_family(short_label, NULL, 17, 0, OpticalSizing, room, 0, 0);
+        if (pango_layout_get_line_count(plain) > 2)
+            isim_text_measure_f("Fresh sea-air", NULL, 17, 0, OpticalSizing, 0, 0, &room, &height);
+        g_object_unref(plain);
+    }
+    for (int limit = 0; limit <= 2; limit += 2) {
+        int style = OpticalSizing | BalanceLabel;
+        double w, h, again, high;
+        isim_text_measure_f(short_label, NULL, 17, 0, style, room, limit, &w, &h);
+        isim_text_measure_f(short_label, NULL, 17, 0, style, w, limit, &again, &high);
+        check(again == w && high == h);
+        PangoLayout *l = layout_for_family(short_label, NULL, 17, 0, style, room, limit, 0);
+        check(pango_layout_get_line_count(l) == 2 && !pango_layout_is_ellipsized(l));
+        g_object_unref(l);
     }
 }
 
@@ -1775,6 +1985,104 @@ static void check_joined_spans(void) {
     g_object_unref(l);
 }
 
+static void check_balanced_break(const char *text, const char *prefix, int width) {
+    PangoLayout *row = layout_for_family(text, NULL, 17, 0, OpticalSizing | BalanceLabel, width, 0, 0);
+    PangoLayoutLine *last = pango_layout_get_line_readonly(row, 1);
+    check(pango_layout_get_line_count(row) == 2);
+    check(last && last->start_index == (int)strlen(prefix));
+    g_object_unref(row);
+}
+
+/* Final ideographic punctuation loses only its trailing half cell.
+   Korean prefers word boundaries, but can still break a long word. */
+static void check_east_asian_wrap(void) {
+    int fitted;
+    if (other_fit(Kana, 400, &fitted)->scale != 1 && fitted) {
+        double w, h, other, high;
+        isim_text_measure_f("が。", NULL, 20, 0, OpticalSizing, 0, 0, &w, &h);
+        isim_text_measure_f("か\u3099。", NULL, 20, 0, OpticalSizing, 0, 0, &other, &high);
+        check(other == w && high == h);
+        examine(20, 400, "ひとつ、ふたつ。");
+        /* Balance by whole cells, including the decomposed dakuten.
+           Before digits, only one wide letter moves to join them. */
+        check_balanced_break("XY しらかば", "XY しら", 66);
+        check_balanced_break("XY しらかば", "XY しら", 79);
+        check_balanced_break("XY しらかは\u3099", "XY しら", 79);
+        check_balanced_break("ひらがな 28", "ひらが", 68);
+        check_balanced_break("かたかば 28", "かたか", 68);
+        check_balanced_break("かたかは\u3099 28", "かたか", 68);
+    }
+    if (other_fit(Ideographs, 400, &fitted)->scale != 1 && fitted) {
+        double w, h;
+        isim_text_measure_f("山川。", NULL, 20, 0, OpticalSizing, 0, 1, &w, &h);
+        check(fabs(w - 2.5 * .9355 * 20) < 1);
+        double other, high;
+        isim_text_measure_f("山川。\u2029A", NULL, 20, 0, OpticalSizing, 0, 0, &other, &high);
+        check(other == w);
+        examine(20, 400, "山川。");
+        /* An ellipsis gets its own advance after a paragraph cut.
+           The preceding punctuation keeps its shortened cell. */
+        int label = OpticalSizing | BalanceLabel;
+        PangoLayout *cut = layout_for_family("山川。\n次", NULL, 17, 0, label, 200, 1, 0);
+        check(!strcmp(pango_layout_get_text(cut), "山川。…"));
+        PangoAttrList *attrs = pango_layout_get_attributes(cut);
+        check(letter_spacing_at(attrs, strlen("山川")) < 0 && !letter_spacing_at(attrs, strlen("山川。")));
+        PangoLayoutLine *line = pango_layout_get_line_readonly(cut, 0);
+        PangoLayoutRun *dots = g_slist_last(line->runs)->data;
+        check(!item_attr(dots->item, inset_class.type));
+        g_object_unref(cut);
+        /* A hidden stop must not shift the visible end ellipsis or
+           change which letters fit in front of it. */
+        isim_text_measure_f("New York 山川、", NULL, 17, 0, label, 45, 1, &w, &h);
+        isim_text_measure_f("New York 山川海", NULL, 17, 0, label, 45, 1, &other, &high);
+        check(w == other && h == high);
+        /* A character found only in the second face gets extra
+           advance, with the same line box and mixed-script gaps. */
+        struct han_fonts fonts = { 0 };
+        PangoFontDescription *desc = pango_font_description_from_string("Sans 18");
+        double extra = han_tracking(&fonts, desc, 0x8f66, 18);
+        if (fonts.kana && fonts.han && pango_font_has_char(fonts.kana, 0x8eca) &&
+            !pango_font_has_char(fonts.kana, 0x8f66) && pango_font_has_char(fonts.han, 0x8f66)) {
+            check(extra > .9 && extra < 1.1 && !han_tracking(&fonts, desc, 0x8eca, 18));
+            int style = OpticalSizing | BalanceLabel;
+            isim_text_measure_f("山水車道", NULL, 18, 0, style, 68, 0, &w, &h);
+            isim_text_measure_f("山水车道", NULL, 18, 0, style, 68, 0, &other, &high);
+            check(h < 24 && high > 40);
+            PangoLayout *mixed = layout_for_family("A车9", NULL, 18, 0, style, 0, 0, 0);
+            int gap = letter_spacing_at(pango_layout_get_attributes(mixed), 1);
+            check(fabs(gap / (double)PANGO_SCALE - (4.5 + extra)) < .002);
+            g_object_unref(mixed);
+            examine(18, 400, "山水车道");
+        }
+        g_clear_object(&fonts.kana); g_clear_object(&fonts.han);
+        pango_font_description_free(desc);
+        /* A wide suffix already has several possible breaks. Moving a
+           Latin word down would needlessly force a third line. */
+        check_balanced_break("Go to M 山川海空", "Go to M ", 67);
+    }
+    if (other_fit(Syllables, 400, &fitted)->scale == 1 || !fitted) return;
+    for (int chars = 0; chars < 2; chars++) {
+        int style = OpticalSizing | (chars ? BreakCharacters : 0);
+        PangoLayout *l = layout_for_family("학교 바닷가", NULL, 20, 0, style, 64, 0, 0);
+        PangoLayoutLine *last = pango_layout_get_line_readonly(l, 1);
+        check(pango_layout_get_line_count(l) == 2);
+        check(last && last->start_index == (int)strlen(chars ? "학교 바" : "학교 "));
+        g_object_unref(l);
+    }
+    const char *glue[] = { "\u00a0", "\u2011", "\u2060" };
+    for (unsigned i = 0; i < G_N_ELEMENTS(glue); i++) {
+        char *text = g_strconcat("산 학교", glue[i], "바다", NULL);
+        PangoLayout *row = layout_for_family(text, NULL, 20, 0, OpticalSizing, 84, 0, 0);
+        PangoLayoutLine *last = pango_layout_get_line_readonly(row, 1);
+        int edge = (int)strlen("산 학교");
+        check(last && last->start_index != edge && last->start_index != edge + (int)strlen(glue[i]));
+        g_object_unref(row);
+        g_free(text);
+    }
+    PangoLayout *l = layout_for_family("해바라기", NULL, 20, 0, OpticalSizing, 40, 0, 0);
+    check(pango_layout_get_line_count(l) == 2);
+    g_object_unref(l);
+}
 /* The gap lives on the full-width cell. Keep it across ink changes
    without changing the original UTF-8 or separating a keycap. */
 static void check_ideographic_space(void) {
@@ -1974,8 +2282,20 @@ static void check_indic_metrics(void) {
         }
         if (covered) {
             double ratio = width[1] / width[0];
-            if (face == Devanagari) check(ratio > 1.04 && ratio < 1.12);
-            else check(fabs(ratio - 1) < .03);
+            if (face == Devanagari) {
+                check(ratio > 1.04 && ratio < 1.12);
+                /* Per-em advances contract between caption and body sizes,
+                   then level off by 23 pt. Allow one pixel of rounding. */
+                double caption, body, title, display, h;
+                isim_text_measure_f(other_faces[face].sample, NULL, 13, 0, OpticalSizing, 0, 1, &caption, &h);
+                isim_text_measure_f(other_faces[face].sample, NULL, 17, 0, OpticalSizing, 0, 1, &body, &h);
+                isim_text_measure_f(other_faces[face].sample, NULL, 23, 0, OpticalSizing, 0, 1, &title, &h);
+                isim_text_measure_f(other_faces[face].sample, NULL, 32, 0, OpticalSizing, 0, 1, &display, &h);
+                double relative = (caption / 13) / (display / 32);
+                check(relative > 1.05 && relative < 1.08);
+                check(fabs(body - 17 * 1.044 * display / 32) < 1.1 / px_scale);
+                check(fabs(title - 23 * display / 32) < 1.1 / px_scale);
+            } else check(fabs(ratio - 1) < .03);
         }
     }
     const char *text = "กี่๗8क॑३";
@@ -2479,7 +2799,20 @@ static void check_fitted_script_ink(void) {
     };
     for (unsigned i = 0; i < G_N_ELEMENTS(joins); i++) {
         const char *word = joins[i].word;
-        check(arabic_medial(word, word + strlen(word)) == joins[i].medial);
+        /* With no measured terminals the only change is to runs with no medial joins. */
+        double growth = arabic_run_growth(word, word + strlen(word), &(struct other_fit){ 0 }, 1);
+        check(growth == (joins[i].medial ? 1 : .985));
+    }
+    /* Final yeh takes more space than an isolated yeh. Keep the join
+       and the vowel marks and adjust the word as a unit. */
+    {
+        struct other_fit fit = { .yeh = .60 };
+        const char *word = "كِتَابِي";
+        double growth = arabic_run_growth(word, word + strlen(word), &fit, 1);
+        check(growth > 1 && growth <= 1.09);
+        const char *plain = "كتابي", *separated = "كتاب\u200cي";
+        check(arabic_run_growth(plain, plain + strlen(plain), &fit, 1) == growth);
+        check(arabic_run_growth(separated, separated + strlen(separated), &fit, 1) == 1);
     }
     /* Fullwidth stops keep a full cell next to kana and in isolation. */
     PangoLayout *stops = layout_for_family("．，", NULL, 24, 0, OpticalSizing, 0, 1, 0);
@@ -2683,6 +3016,38 @@ static void check_hyphens(void) {
         g_object_unref(l);
     }
 }
+/* Redrawing a two-line label must hide the same letters. Check a break
+   forced by balancing and a natural break where the ellipsis alone moves. */
+static void check_balanced_ellipsis(void) {
+    static const struct { const char *text; double width; int must_cut; } labels[] = {
+        { "Sunny 🌧\ufe0e outside", 70, 0 }, { "Wait on platform", 64, 0 },
+        { "Wait on platform seven", 64, 1 }  /* Force a cut even with a narrower fallback. */
+    };
+    int style = OpticalSizing | BalanceLabel;
+    for (unsigned k = 0; k < G_N_ELEMENTS(labels); k++) {
+        const char *text = labels[k].text;
+        double width = labels[k].width, w, h, again, high;
+        isim_text_measure_f(text, NULL, 17, 0, style, width, 2, &w, &h);
+        isim_text_measure_f(text, NULL, 17, 0, style, w, 2, &again, &high);
+        check(w <= width && w == again && h == high);
+        int cut[2] = { -1, -1 }, start[2];
+        for (int i = 0; i < 2; i++) {
+            PangoLayout *l = layout_for_family(text, NULL, 17, 0, style, i ? w : width, 2, 0);
+            PangoLayoutLine *last = pango_layout_get_line_readonly(l, 1);
+            check(pango_layout_get_line_count(l) == 2);
+            start[i] = last ? last->start_index : -1;
+            for (GSList *r = last ? last->runs : NULL; r; r = r->next) {
+                PangoLayoutRun *run = r->data;
+                if (run->item->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS) cut[i] = run->item->offset;
+            }
+            g_object_unref(l);
+        }
+        if (labels[k].must_cut) check(cut[0] >= 0);
+        check(cut[0] == cut[1]);
+        if (cut[0] >= 0) check(start[0] == start[1]);
+    }
+}
+
 /* How UIKit lays a label out in a given width: what it takes never depends on spaces that hang at a line's end, is never wider
    than it was offered, and is the same again in the width it reports. */
 static void check_line_rules(void) {
@@ -2715,6 +3080,18 @@ static void check_line_rules(void) {
         check(pango_layout_get_line_count(balanced) <= 3);
         g_object_unref(fit); g_object_unref(balanced);
     }
+    /* A moved syllable must not force an extra line for a pictograph.
+       Measure the alternative locally so this also covers fallback fonts. */
+    {
+        const char *label = "Mountain 🚲 and sky";
+        int style = OpticalSizing | BalanceLabel;
+        for (int width = 46; width <= 64; width += 2) {
+            PangoLayout *plain = layout_for_family(label, NULL, 17, 0, style, width, 0, 0);
+            PangoLayout *split = layout_for_family(label, NULL, 17, 0, style | Hyphenates, width, 0, 0);
+            check(pango_layout_get_line_count(split) <= pango_layout_get_line_count(plain));
+            g_object_unref(plain); g_object_unref(split);
+        }
+    }
     /* one space or three behind a word: the same line ends there */
     for (int width = 60; width <= 200; width += 3) {
         PangoLayout *one = layout_for_family("Harbour West Central", NULL, 17, 0, OpticalSizing | BalanceLabel, width, 0, 0),
@@ -2731,15 +3108,51 @@ static void check_line_rules(void) {
         check(pango_layout_get_line_count(l) == 3 && pango_layout_get_line_readonly(l, 1)->start_index == 3 && pango_layout_get_line_readonly(l, 2)->start_index == 11);
         g_object_unref(l);
     }
+    /* The colon separates two numeric fields. A decimal still counts as one word. */
+    {
+        double room;
+        isim_text_measure_f("Boarding at", NULL, 17, 0, OpticalSizing, 0, 0, &room, &h);
+        PangoLayout *time = layout_for_family("Boarding at 9:42.", NULL, 17, 0, OpticalSizing | BalanceLabel, room + 1, 0, 0);
+        PangoLayout *number = layout_for_family("Boarding at 9.42.", NULL, 17, 0, OpticalSizing | BalanceLabel, room + 1, 0, 0);
+        check(pango_layout_get_line_count(time) == 2 && pango_layout_get_line_readonly(time, 1)->start_index == 12);
+        check(pango_layout_get_line_count(number) == 2 && pango_layout_get_line_readonly(number, 1)->start_index == 9);
+        PangoLayout *code = layout_for_family("Boarding at 1:2a", NULL, 17, 0, OpticalSizing | BalanceLabel, room + 1, 0, 0);
+        check(pango_layout_get_line_count(code) == 2 && pango_layout_get_line_readonly(code, 1)->start_index == 9);
+        g_object_unref(time); g_object_unref(number); g_object_unref(code);
+    }
+    /* The raised colon opens a gap before the five. That gap counts
+       when a final time just misses the measured line width. */
+    if (have_ui_faces) {
+        struct ui_pens pens;
+        ui_pens_for(&pens, 17, 400, UIText, 0);
+        double room = single_line_width("Arrives 9:52", &pens);
+        const char *s = "Platform Arrives 9:52";
+        int style = OpticalSizing | BalanceLabel | Hyphenates;
+        PangoLayout *fit = layout_for_family(s, NULL, 17, 0, style, room, 0, 0);
+        PangoLayout *narrow = layout_for_family(s, NULL, 17, 0, style, room - .1, 0, 0);
+        PangoLayout *limited = layout_for_family(s, NULL, 17, 0, style, room - .1, 2, 0);
+        check(pango_layout_get_line_count(fit) == 2);
+        check(pango_layout_get_line_count(narrow) == 3 && pango_layout_get_line_readonly(narrow, 2)->start_index == 17);
+        check(pango_layout_get_line_count(limited) == 2 && !pango_layout_is_ellipsized(limited));
+        g_object_unref(fit); g_object_unref(narrow); g_object_unref(limited);
+        /* Narrowing for the final time would move the first paragraph's
+           break even though the second paragraph still starts at the same byte. */
+        PangoLayout *two = layout_for_family("Arrives 9:52 at HQ\nArrives 9:52", NULL, 17, 0, style, room - .1, 0, 0);
+        check(pango_layout_get_line_count(two) == 3 &&
+              pango_layout_get_line_readonly(two, 1)->start_index == 13);
+        g_object_unref(two);
+    }
     /* The left and right edges stay visual when the paragraph direction changes.
-       The digit at one end of an RTL line has system spacing, the Hebrew letter none. */
+       Test a digit with system spacing against both an untracked and a tracked Hebrew letter. */
     for (int align = 0; align <= 2; align += 2) {
-        PangoLayout *l = layout_for_family("רציף 4\nGate 4", NULL, 17, 0, OpticalSizing, 200, 0, align);
+        PangoLayout *l = layout_for_family("שער 4\nרציף 4\nGate 4", NULL, 17, 0, OpticalSizing, 200, 0, align);
         PangoLayoutIter *it = pango_layout_get_iter(l);
         do {
             PangoLayoutLine *line = pango_layout_iter_get_line_readonly(it);
             PangoRectangle box; pango_layout_iter_get_line_extents(it, NULL, &box);
-            double spacing = system_spacing(17, 0) * (line->start_index ? 1 : .5);
+            double digit = system_spacing(17, 0);
+            double other = line->resolved_dir != PANGO_DIRECTION_RTL ? digit : line->start_index ? -84. * 17 / 2048 : 0;
+            double spacing = (digit + other) / 2;
             double room = 200 - box.width / (double)PANGO_SCALE - spacing;
             check(fabs(line_start(l, line, &box, align * .5) - (align ? room : 0)) < .006);
         } while (pango_layout_iter_next_line(it));
@@ -3029,6 +3442,7 @@ static void check_serif_pairs(void) {
    with the next copy. Test the shape and the layout independently. */
 static void check_serif_diagonals(void) {
     if (serif_scale(serif) == 1) return;
+    serif_ink_width("v", 40, 0);
     const double weights[] = { 0, .3, .4 };
     const char *sample = "Willows in bloom, wide windows over a snowy meadow.";
     const char *letters[] = { "v", "w", "W", "o" };
@@ -3095,10 +3509,38 @@ static void check_serif_spacing(void) {
                  serif, pango_weight(weight));
         isim_text_measure_markup(span, 0, 1, ExactSize, 0, &w, &h);
         check(fabs(w - x - 6) < .01);
+        /* Italic tightens the word space only. Neither ro pair may kern across
+           a change of face, and tracking still applies to all three clusters. */
+        PangoLayout *italic = layout_for_family("o r", serif, size, weight, OpticalSizing | Italic, 0, 1, 0);
+        PangoAttrList *attrs = pango_layout_get_attributes(italic);
+        check(!letter_spacing_at(attrs, 0) && !letter_spacing_at(attrs, 2));
+        check(letter_spacing_at(attrs, 1) == lround(size * (weight ? -.05 : -.04) * PANGO_SCALE));
+        g_object_unref(italic);
+        double left, right;
+        isim_text_end_point_f("r", serif, size, weight, OpticalSizing, 0, &left, &y);
+        isim_text_end_point_f("o", serif, size, weight, OpticalSizing, 0, &right, &y);
+        isim_text_end_point_f("o r", serif, size, weight, OpticalSizing | Italic, 0, &x, &y);
+        for (int kern = -1; kern <= 1; kern++) {
+            snprintf(span, sizeof span, "<span font_family=\"system-ui\" size=\"19456\"><span font_family=\"%s\" weight=\"%d\">"
+                     "r<span style=\"italic\" letter_spacing=\"%d\">o r</span>o</span></span>", serif, pango_weight(weight), kern * PANGO_SCALE);
+            isim_text_measure_markup(span, 0, 1, ExactSize, 0, &w, &h);
+            check(fabs(w - left - x - right - 3 * kern) < .01);
+        }
         /* Combining marks do not receive a second advance. */
         isim_text_end_point_f("Cafe\314\201", serif, size, weight, OpticalSizing, 0, &x, &y);
         isim_text_end_point_f("Café", serif, size, weight, OpticalSizing, 0, &w, &h);
         check(fabs(x - w) < .01);
+    }
+    /* Tracking tightens in ems from captions to body text and through
+       large titles. Semibold tightens even on the shared bold face. */
+    const struct { double weight, small, large; } sizes[] = {
+        { 0, 13, 17 }, { 0, 32, 40 }, { .3, 23, 32 },
+    };
+    for (unsigned i = 0; i < G_N_ELEMENTS(sizes); i++) {
+        double small, large, y;
+        isim_text_end_point_f("nnnn", serif, sizes[i].small, sizes[i].weight, OpticalSizing, 0, &small, &y);
+        isim_text_end_point_f("nnnn", serif, sizes[i].large, sizes[i].weight, OpticalSizing, 0, &large, &y);
+        check(small / sizes[i].small > large / sizes[i].large + .01);
     }
     /* A paragraph near a word boundary keeps the same break at the width
        it reports. The narrower unadjusted face fits this in one line. */
@@ -3205,6 +3647,32 @@ static void check_label_lines(void) {
     check(pango_layout_get_line_readonly(l, 0)->length > pango_layout_get_line_readonly(words, 0)->length);
     g_object_unref(l); g_object_unref(words);
 }
+/* Moving a label half a pixel must not open a gap after its leading ellipsis.
+   Compare the translated bitmap above with the fractional draw below. */
+static void check_translated_ellipsis(void) {
+    if (!have_ui_faces) return;
+    const char *span = "<span font_family=\"system-ui\" size=\"20480\">Hello world! Hello there.</span>";
+    const double black[] = { 0, 0, 0, 1 };
+    int style = BalanceLabel | TruncateHead;
+    double dx = .5 / px_scale;
+    check(isim_gfx_offscreen_begin(120, 80, px_scale, 0));
+    cairo_push_group(cr);
+    isim_text_draw_markup(span, 20, 10, 75, 1, style, 0, black);
+    cairo_pattern_t *label = cairo_pop_group(cr);
+    isim_text_draw_markup(span, 20 + dx, 50, 75, 1, style, 0, black);
+    cairo_translate(cr, dx, 0);
+    cairo_pattern_set_filter(label, CAIRO_FILTER_BILINEAR);
+    cairo_set_source(cr, label);
+    cairo_paint(cr);
+    cairo_pattern_destroy(label);
+    cairo_surface_t *s = cairo_get_target(cr);
+    cairo_surface_flush(s);
+    size_t half = (size_t)cairo_image_surface_get_stride(s) * cairo_image_surface_get_height(s) / 2;
+    const unsigned char *px = cairo_image_surface_get_data(s);
+    check(memchr(px, 255, half));
+    check(!memcmp(px, px + half, half));
+    isim_gfx_offscreen_end();
+}
 /* Many raised colons or groups of tabular digits in one paragraph: Pango has room for the features of 32 in a run. The text
    is laid out as far as a shorter one of the same words is. */
 static void check_many_features(void) {
@@ -3233,10 +3701,71 @@ static void check_many_features(void) {
             g_string_free(text, TRUE);
         }
 }
+static void check_selection_ranges(void) {
+    double x[4] = { 0, 0, -1, -1 }, r[4];
+    int rtl;
+    PangoLayout *l = isim_tl_create("A אב 12", 200, 1, 0, 0, 0, NULL, NULL);
+    /* The first digit touches the Latin prefix, not the Hebrew run. */
+    check(isim_tl_ranges(l, 0, 0, 7, &rtl, x, 1) == 2 && !rtl && x[2] == -1);
+    check(isim_tl_ranges(l, 0, 0, 7, &rtl, x, 2) == 2 && x[0] < x[1] && x[1] < x[2] && x[2] < x[3]);
+    isim_tl_index_rect(l, 7, r);
+    check(x[1] == r[0] + r[2]);
+    check(isim_tl_tight_range(l, 0, 0, 7, &rtl, x) == -1 && !rtl);
+    isim_tl_free(l);
+    l = isim_tl_create("1 אב", 200, 2, 0, 0, 0, NULL, NULL);
+    check(isim_tl_ranges(l, 0, 0, 0, &rtl, x, 1) == 1 && rtl);
+    check(isim_tl_ranges(l, 0, 0, 0, &rtl, x, 0) == 0 && rtl);
+    isim_tl_free(l);
+    l = isim_tl_create("AéB", 200, 1, 0, 0, 0, NULL, NULL);
+    check(isim_tl_ranges(l, 0, 2, 2, &rtl, x, 1) == 1);
+    isim_tl_index_rect(l, 1, r);
+    check(x[0] == r[0] && x[1] == r[0] + r[2] && x[1] > x[0]);
+    /* A cached glyph range can extend past the reshaped run. */
+    int n = isim_ct_run_glyphs(l, 0, 0, NULL, NULL, NULL, NULL, 0);
+    isim_ct_run_ink(l, 0, 0, n - 1, 1, x);
+    isim_ct_run_ink(l, 0, 0, n - 1, 2, r);
+    check(x[2] > 0 && x[3] > 0);
+    for (int i = 0; i < 4; i++) check(r[i] == x[i]);
+    isim_ct_run_ink(l, 0, 0, n, 1, x);
+    isim_ct_run_ink(l, 0, 0, -1, 2, r);
+    for (int i = 0; i < 4; i++) check(x[i] == 0 && r[i] == 0);
+    isim_tl_free(l);
+    /* A ZWJ sequence with no ligature still owns every fallback glyph,
+       including when the selected text continues into the next run. */
+    for (int dir = 0; dir < 2; dir++) {
+        const char *word = dir ? "א👩‍🐢ב" : "a👩‍🐢b";
+        char *mk = g_strdup_printf("<span font_family=\"system-ui\" size=\"17408\">%s</span>", word);
+        l = isim_tl_create(mk, 200, 2, 0, 0, 0, NULL, NULL);
+        int at = dir ? 2 : 1;
+        isim_tl_index_rect(l, at, r);
+        check(isim_tl_ranges(l, 0, at, at, &rtl, x, 2) == 1 && rtl == dir);
+        check(x[0] == MIN(r[0], r[0] + r[2]) && x[1] == MAX(r[0], r[0] + r[2]));
+        check(isim_tl_ranges(l, 0, at, at + strlen("👩‍🐢"), &rtl, x, 2) == 1);
+        isim_tl_free(l);
+        g_free(mk);
+    }
+    /* The mark belongs to the lam. Adjacent selections share one edge. */
+    l = isim_tl_create("<span font_family=\"system-ui\" size=\"17408\">لَا</span>", 200, 0, 0, 0, 0, NULL, NULL);
+    check(isim_tl_ranges(l, 0, 0, 2, &rtl, x, 1) == 1);
+    check(isim_tl_ranges(l, 0, 4, 4, &rtl, x + 2, 1) == 1 && x[0] == x[3]);
+    check(isim_tl_tight_range(l, 0, 0, 2, &rtl, x) == -1 && rtl);
+    isim_tl_free(l);
+    /* A negative advance can move the selection back over an earlier cell. */
+    l = isim_tl_create("<span font_family=\"system-ui\" size=\"18432\" letter_spacing=\"-10240\">WiWW</span>", 0, 0, 0, 0, 0, NULL, NULL);
+    for (int last = 0; last < 4; last++) {
+        check(isim_tl_tight_range(l, 0, 0, last, &rtl, x) == 1 && !rtl);
+        for (int j = 0; j <= last; j++) {
+            isim_tl_index_rect(l, j, r);
+            check(x[0] <= MIN(r[0], r[0] + r[2]) && x[1] >= MAX(r[0], r[0] + r[2]));
+        }
+    }
+    isim_tl_free(l);
+}
 /* TextKit reads a retained paragraph a line at a time, and can then
    change its tab stops. Compare each result with a fresh Pango iterator. */
 static void check_retained_lines(void) {
     GString *s = g_string_new("<span font_family=\"system-ui\" size=\"17408\">");
+    g_string_append(s, "  אב\n\n");
     for (int i = 0; i < 64; i++) g_string_append(s, "Café\t1234 سلام\n駅 1️⃣\tbus\n");
     g_string_append(s, "</span>");
     PangoLayout *l = isim_tl_create(s->str, 144, 1, 1.25, 0, 0, NULL, NULL);
@@ -3254,9 +3783,20 @@ static void check_retained_lines(void) {
             PangoRectangle box; pango_layout_iter_get_line_extents(it, NULL, &box);
             pango_layout_iter_get_line_yrange(it, &y0, &y1);
             check(start == line->start_index && length == line->length);
+            int rtl;
+            isim_tl_ranges(l, i - 1, 0, 0, &rtl, r, 0);
+            check(rtl == (pango_layout_line_get_resolved_direction(line) == PANGO_DIRECTION_RTL));
             check(r[0] * PANGO_SCALE == box.x && r[1] * PANGO_SCALE == y0);
             check(r[2] * PANGO_SCALE == box.width && r[3] * PANGO_SCALE == y1 - y0);
             check(base * PANGO_SCALE == pango_layout_iter_get_baseline(it));
+            /* Count hard breaks and UTF-8 characters between line starts.
+               Selecting just the accent must cover the whole e plus accent. */
+            if (g_str_has_prefix(pango_layout_get_text(l) + start, "Café")) {
+                double span[2] = {0}, cell[4];
+                check(isim_tl_ranges(l, i - 1, start + 4, start + 4, &rtl, span, 1) == 1);
+                isim_tl_index_rect(l, start + 3, cell);
+                check(span[0] == cell[0] && span[1] == cell[0] + cell[2]);
+            }
         } while (pango_layout_iter_next_line(it));
         check(i == isim_tl_line_count(l) && i > 100);
         pango_layout_iter_free(it);
@@ -3270,9 +3810,10 @@ static void check_short_labels(void) {
     for (int pass = 0; pass < 3; pass++) {
         if (pass == 2) pango_context_set_round_glyph_positions(optical_ctx, TRUE);
         g_strlcpy(buf, pass ? "12:31 Résumé 1️⃣" : "Edit", sizeof buf);
-        for (int i = 0; i < 32; i++) {
+        for (int i = 0; i < 64; i++) {
             int style = OpticalSizing | (i & 1 ? TabularDigits : 0), lines = (i >> 1) & 1;
-            double size = i & 4 ? 14 : 17, maxw = i & 8 ? 76 : 120, weight = i & 16 ? .3 : 0;
+            static const double sizes[] = {17, 14, 22, 19};
+            double size = sizes[((i >> 4) & 2) | ((i >> 2) & 1)], maxw = i & 8 ? 76 : 120, weight = i & 16 ? .3 : 0;
             double w, h;
             for (int j = 0; j < 2; j++) isim_text_measure_f(buf, NULL, size, weight, style, maxw, lines, &w, &h);
             PangoLayout *l = layout_for_family(buf, NULL, size, weight, style, maxw, lines, 0);
@@ -3417,11 +3958,23 @@ int main(int argc, char **argv) {
     check_stem_ends();
     check_cap_stems();
     check_fitted_strokes();
+    check_curve_fitting();
     check_forms();
     check_curves();
     check_rounded_join();
     check_italic_bowls();
     FcConfigAppFontAddDir(FcConfigGetCurrent(), (const FcChar8 *)getenv("TEST_FONT_DIR"));
+    /* These exercise shaping and break positions independently of the pixel grid. */
+    measure_context();
+    check_serif_size();
+    check_syllables();
+    check_joined_spans();
+    check_misread_pictographs();
+    check_rtl_weights();
+    check_composed_letters();
+    check_shared_script_metrics();
+    check_many_features();
+    check_long_words();
     const char *examples[] = {"Won",     "Lost",    "east bay", "résumé 180",     "طريق ۱۲",
                               "Estação", "世界 27", "Øye",      "한",           "e\314\201tage",
                               "₹١٢٣",    "Café ☕", "𝄞 2026 ©", "item 220 title", "1",
@@ -3441,22 +3994,21 @@ int main(int argc, char **argv) {
         check_fractional_advances();
         check_many_faces();
         check_label_lines();
+        check_translated_ellipsis();
         check_whole_pixels();
-        check_serif_size(); check_serif_lines(); check_serif_spacing(); check_serif_pairs(); check_serif_diagonals();
-        check_hyphens(); check_syllables(); check_line_rules(); check_broken_words(); check_odd_text(); check_exact_sizes();
+        check_serif_lines(); check_serif_spacing(); check_serif_pairs(); check_serif_diagonals();
+        check_balanced_ellipsis();
+        check_hyphens(); check_line_rules(); check_broken_words(); check_odd_text(); check_exact_sizes();
         check_script_direction();
         check_fallback_clusters();
-        check_joined_spans();
+        check_emoji_cells();
         check_bidi_emoji();
         check_pictograph_direction();
-        check_misread_pictographs();
         check_emoji_indices();
-        check_rtl_weights();
         check_arabic_figures();
         check_ideographic_space();
+        check_east_asian_wrap();
         check_hangul_clusters();
-        check_composed_letters();
-        check_shared_script_metrics();
         check_other_scripts();
         check_indic_metrics();
         check_script_lines();
@@ -3464,8 +4016,7 @@ int main(int argc, char **argv) {
         check_fitted_script_ink();
         check_cell_positions();
         check_drawn_lines();
-        check_many_features();
-        check_retained_lines(); check_short_labels(); check_long_words();
+        check_selection_ranges(); check_retained_lines(); check_short_labels();
         for (int i = 0; examples[i]; i++)
             for (int j = 10; j <= 35; j++)
                 for (int w = 400; w <= 600; w += 200)
@@ -3474,5 +4025,6 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     check_face_slots();
+    if (have_ui_faces) check_short_labels();
     return !!bad;
 }

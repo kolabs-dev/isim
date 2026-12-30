@@ -58,7 +58,7 @@ extension RoundedRectangle: InsettableShape, _ShapeInfo, _InsetPath, _PrimitiveV
     func _makeNode(_ ctx: _Context) -> _Node { _ShapeView(shape: self, style: ForegroundStyle())._makeNode(ctx) }
 }
 public enum RoundedCornerStyle: Hashable, Sendable { case circular, continuous }
-private func _inscribedSquare(_ rect: CGRect) -> CGRect {
+func _inscribedSquare(_ rect: CGRect) -> CGRect {
     let d = min(rect.width, rect.height)
     return CGRect(x: rect.midX - d / 2, y: rect.midY - d / 2, width: d, height: d)
 }
@@ -171,8 +171,11 @@ extension _InsetShape: InsettableShape {}
 /// A type-erased shape.
 public struct AnyShape: @unchecked Sendable {
     let make: @Sendable (CGRect) -> Path
+    // Glass draws built-in outlines directly, without constructing a Path.
+    let kind: _ShapeKind?
     public init<S: Shape>(_ shape: S) {
         if let a = shape as? AnyShape { self = a; return }
+        kind = (shape as? _ShapeInfo)?._kind
         make = { r in shape.path(in: r) }
     }
     public func path(in rect: CGRect) -> Path { make(rect) }

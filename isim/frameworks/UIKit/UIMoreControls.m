@@ -119,6 +119,12 @@ static void slider_fill(BOOL smooth, UIColor *color, double x, double y, double 
 }
 @end
 
+static void set_clamped_value(float *current, float value, float low, float high) {
+    value = fmaxf(low, fminf(high, value));
+    if (value != *current) isim_ui_set_needs_display();
+    *current = value;
+}
+
 @implementation UISlider { BOOL _dragging; double _startX; float _startValue; NSMutableDictionary<NSNumber *, UIImage *> *_thumbImages, *_minTrackImages, *_maxTrackImages;
     UISliderStyle _sliderStyle; UISliderTrackConfiguration *_trackConfiguration; }
 - (instancetype)initWithFrame:(CGRect)f {
@@ -136,10 +142,17 @@ static void slider_fill(BOOL smooth, UIColor *color, double x, double y, double 
 }
 - (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, [self _height]); }
 - (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(s.width > 0 ? s.width : 118, [self _height]); }
-- (void)setValue:(float)v { _value = fmaxf(_minimumValue, fminf(_maximumValue, v)); isim_ui_set_needs_display(); }
+- (void)setValue:(float)v { set_clamped_value(&_value, v, _minimumValue, _maximumValue); }
 - (void)setValue:(float)v animated:(BOOL)a { self.value = v; }
-- (void)setMinimumValue:(float)v { _minimumValue = v; if (_maximumValue < v) _maximumValue = v; self.value = _value; }
-- (void)setMaximumValue:(float)v { _maximumValue = v; if (_minimumValue > v) _minimumValue = v; self.value = _value; }
+/* Changing the range can move the thumb without changing the value. */
+- (void)setMinimumValue:(float)v {
+    if (v != _minimumValue) isim_ui_set_needs_display();
+    _minimumValue = v; if (_maximumValue < v) _maximumValue = v; self.value = _value;
+}
+- (void)setMaximumValue:(float)v {
+    if (v != _maximumValue) isim_ui_set_needs_display();
+    _maximumValue = v; if (_minimumValue > v) _minimumValue = v; self.value = _value;
+}
 - (void)setMinimumValueImage:(UIImage *)i { _minimumValueImage = i; [self invalidateIntrinsicContentSize]; isim_ui_set_needs_display(); }
 - (void)setMaximumValueImage:(UIImage *)i { _maximumValueImage = i; [self invalidateIntrinsicContentSize]; isim_ui_set_needs_display(); }
 /* images: setting a thumb tint drops custom thumb images and vice versa, like UIKit */
@@ -564,8 +577,13 @@ static NSUInteger moved_index(NSUInteger k, NSUInteger at, int by) {
     [super _isim_sendEvents:ev withEvent:event];
 }
 - (NSInteger)_indexAt:(CGPoint)p {
-    if ([self _isim_isRTL]) p.x = self.bounds.size.width - p.x;
-    for (NSUInteger i = 0; i < _items.count; i++) if (p.x < CGRectGetMaxX([self _segmentRectLTR:i])) return (NSInteger)i;
+    BOOL rtl = [self _isim_isRTL];
+    CGFloat width = self.bounds.size.width;
+    for (NSUInteger i = 0; i < _items.count; i++) {
+        CGFloat edge = CGRectGetMaxX([self _segmentRectLTR:i]);
+        /* Mirroring turns the exclusive right edge into an inclusive left edge. */
+        if (rtl ? p.x >= width - edge : p.x < edge) return (NSInteger)i;
+    }
     return (NSInteger)_items.count - 1;
 }
 - (BOOL)beginTrackingWithTouch:(UITouch *)t withEvent:(UIEvent *)e {
@@ -652,7 +670,10 @@ static UIColor *bitmap_color(UIColor *color) {
 - (instancetype)initWithProgressViewStyle:(UIProgressViewStyle)st { if ((self = [self initWithFrame:CGRectZero])) _progressViewStyle = st; return self; }
 - (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, 4); }
 - (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(s.width > 0 ? s.width : 150, 4); }
-- (void)setProgress:(float)p { _progress = fmaxf(0, fminf(1, p)); isim_ui_set_needs_display(); }
+- (void)setProgress:(float)p { set_clamped_value(&_progress, p, 0, 1); }
+- (void)setProgressViewStyle:(UIProgressViewStyle)s { if (s == _progressViewStyle) return; _progressViewStyle = s; isim_ui_set_needs_display(); }
+- (void)setProgressTintColor:(UIColor *)c { if (isim_ui_same_color(_progressTintColor, c)) return; _progressTintColor = c; isim_ui_set_needs_display(); }
+- (void)setTrackTintColor:(UIColor *)c { if (isim_ui_same_color(_trackTintColor, c)) return; _trackTintColor = c; isim_ui_set_needs_display(); }
 - (void)setProgress:(float)p animated:(BOOL)a { self.progress = p; }
 /* the bar grows from the leading edge */
 - (CGRect)_barOfWidth:(CGFloat)w {

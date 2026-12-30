@@ -114,8 +114,8 @@ static NSAttributedString *scale_text(NSAttributedString *s, CGFloat scale) {
     s.height += o.top + o.bottom;
     return s;
 }
-- (void)setSizingRule:(UILetterformAwareSizingRule)r { _sizingRule = r; [self _changed]; }
-- (void)setBaselineAdjustment:(UIBaselineAdjustment)b { _baselineAdjustment = b; isim_ui_set_needs_display(); }
+- (void)setSizingRule:(UILetterformAwareSizingRule)r { if (r == _sizingRule) return; _sizingRule = r; [self _changed]; }
+- (void)setBaselineAdjustment:(UIBaselineAdjustment)b { if (b == _baselineAdjustment) return; _baselineAdjustment = b; isim_ui_set_needs_display(); }
 /* a truncated label shows its full text as a tooltip on iPad (UIToolTipInteraction, UIHover.m) */
 - (void)setShowsExpansionTextWhenTruncated:(BOOL)b { _showsExpansionTextWhenTruncated = b; [self _isim_updateExpansion]; }
 - (BOOL)_isim_truncated {
@@ -136,23 +136,36 @@ static NSAttributedString *scale_text(NSAttributedString *s, CGFloat scale) {
 }
 - (void)layoutSubviews { [super layoutSubviews]; if (_showsExpansionTextWhenTruncated) [self _isim_updateExpansion]; }
 - (void)setFont:(UIFont *)f {
-    _font = f = f ?: [UIFont systemFontOfSize:17];
+    /* Even the current font, color or alignment can override an attributed run. */
+    f = f ?: [UIFont systemFontOfSize:17];
+    if (f == _font && !_attributedText.length) return;
+    _font = f;
     [self _isim_replace:NSFontAttributeName with:^id(id own) { return f; }]; [self _changed];
 }
 - (void)setTextColor:(UIColor *)c {
-    _textColor = c = c ?: UIColor.labelColor;
+    c = c ?: UIColor.labelColor;
+    if (isim_ui_same_color(_textColor, c) && !_attributedText.length) return;
+    _textColor = c;
     [self _isim_replace:NSForegroundColorAttributeName with:^id(id own) { return c; }]; isim_ui_set_needs_display();
 }
-- (void)setShadowColor:(UIColor *)c { _shadowColor = c; isim_ui_set_needs_display(); }
-- (void)setShadowOffset:(CGSize)o { _shadowOffset = o; isim_ui_set_needs_display(); }
+- (void)setShadowColor:(UIColor *)c { if (isim_ui_same_color(_shadowColor, c)) return; _shadowColor = c; isim_ui_set_needs_display(); }
+- (void)setShadowOffset:(CGSize)o {
+    if (!CGSizeEqualToSize(o, _shadowOffset)) isim_ui_set_needs_display();
+    _shadowOffset = o;
+}
 - (void)setTextAlignment:(NSTextAlignment)a {
+    if (a == _textAlignment && !_attributedText.length) return;
     _textAlignment = a;
     [self _isim_changeParagraphs:^(NSMutableParagraphStyle *style) { style.alignment = a; }]; isim_ui_set_needs_display();
 }
-- (void)setNumberOfLines:(NSInteger)n { _numberOfLines = n; [self _changed]; }
-- (void)setPreferredMaxLayoutWidth:(CGFloat)w { _preferredMaxLayoutWidth = w; [self _changed]; }
-- (void)setEnabled:(BOOL)e { _enabled = e; isim_ui_set_needs_display(); }
-- (void)setHighlighted:(BOOL)h { _highlighted = h; isim_ui_set_needs_display(); }
+- (void)setNumberOfLines:(NSInteger)n { if (n == _numberOfLines) return; _numberOfLines = n; [self _changed]; }
+- (void)setPreferredMaxLayoutWidth:(CGFloat)w {
+    CGFloat old = _preferredMaxLayoutWidth; _preferredMaxLayoutWidth = w;
+    if (w != old) [self _changed];
+}
+- (void)setEnabled:(BOOL)e { if (e == _enabled) return; _enabled = e; isim_ui_set_needs_display(); }
+- (void)setHighlighted:(BOOL)h { if (h == _highlighted) return; _highlighted = h; isim_ui_set_needs_display(); }
+- (void)setHighlightedTextColor:(UIColor *)c { if (isim_ui_same_color(_highlightedTextColor, c)) return; _highlightedTextColor = c; if (_highlighted) isim_ui_set_needs_display(); }
 - (CGFloat)_wrapWidth {
     if (_numberOfLines == 1) return 0;
     if (_preferredMaxLayoutWidth > 0) return _preferredMaxLayoutWidth;
@@ -275,8 +288,35 @@ static CGFloat on_line_pixel(CGFloat v) { CGFloat u = isim_ui_device()->scale; r
     else isim_ui_draw_label(_text, f, c, r, _textAlignment, lines, alpha, style);
 }
 - (BOOL)_isim_usesWholePointTitleInset { return NO; }
+/* SwiftUI keeps offscreen List rows mounted. Reject only the text draw,
+   in the current context's coordinates, before computing the line count. */
+static BOOL outside_text_clip(CGRect r, UIFont *font, NSString *text) {
+    CGContextRef cg = isim_cg_current_context();
+    if (!cg || !(r.size.height > 0 && r.size.width > 0)) return NO;
+    CGRect clip = CGContextGetClipBoundingBox(cg);
+    /* A short frame still draws one line. With explicit spacing each
+       baseline step can also round up a pixel. Keep the full path for
+       tiny type and tall paragraphs where that drift can accumulate. */
+    CGFloat line = font.lineHeight;
+    if (!(line >= 12 && r.size.height <= 16 * line)) return NO;
+    CGFloat pad = 3 * line;
+    if (!(CGRectGetMaxY(r) + pad < CGRectGetMinY(clip) || CGRectGetMinY(r) - pad > CGRectGetMaxY(clip))) return NO;
+    /* Nonuniform or subpixel scaling can change wrapping at draw time. */
+    CGAffineTransform m = CGContextGetCTM(cg);
+    if (m.b || m.c || !(m.a >= 1 && fabs(m.d) == m.a)) return NO;
+    /* Only Latin-1. Stacked combining marks and fallback fonts can escape
+       ordinary line metrics. UTF-8 above U+00FF starts above 0xc3. */
+    const unsigned char *p = (const unsigned char *)text.UTF8String;
+    if (!p) return NO;
+    while (*p && *p <= 0xc3) p++;
+    return !*p;
+}
 - (void)drawTextInRect:(CGRect)r {
     if (!_text.length) return;
+    /* Above the text optical size, drawing can register another font face. */
+    if (_swiftUIText && !_attributedText && !_shadowColor && !_adjustsFontSizeToFitWidth &&
+        _lineBreakMode == NSLineBreakByTruncatingTail && _sizingRule != UILetterformAwareSizingRuleOversize &&
+        _font.pointSize <= 17 && !_font._isim_family && isim_ui_glass() && outside_text_clip(r, _font, _text)) return;
     UIColor *c = _highlighted && _highlightedTextColor ? _highlightedTextColor : _textColor;
     BOOL one = _numberOfLines == 1;
     CGFloat scale = [self _isim_scaleToFit:r.size];
@@ -876,6 +916,13 @@ static CGFloat title_top(CGRect r, CGFloat h) {
     return CGRectMake(halves_down(x), on_pixel(tr.origin.y + (tr.size.height - is.height) / 2), is.width, is.height);
 }
 - (CGSize)intrinsicContentSize { return [self _isim_sizeIn:0]; }
+/* Keep the natural width for hugging, but give a wrapped title the height it draws at the solved width. */
+- (BOOL)_isim_heightTracksWidth { return _configuration && self.currentTitle.length; }
+- (CGSize)_isim_intrinsicSizeForWidth:(CGFloat)width {
+    CGSize s = self.intrinsicContentSize;
+    if (_configuration && width > 0 && s.width > width + .05) s.height = [self _isim_sizeIn:width].height;
+    return s;
+}
 - (CGSize)sizeThatFits:(CGSize)size {
     CGSize s = [self _isim_sizeIn:0];
     return _configuration && size.width > 0 && s.width > size.width + .05 ? [self _isim_sizeIn:size.width] : s;
@@ -889,7 +936,11 @@ static CGFloat title_top(CGRect r, CGFloat h) {
     if (img || spin) {
         CGSize is = [self _isim_imageSize];
         /* iOS 26: a symbol's alignment rect is one line of its text size high, at every scale (measured) */
-        if (_configuration && img._isim_symbolBaseline != 0) is.height = fmin(is.height, [UIFont systemFontOfSize:img.symbolConfiguration._isim_pointSize ?: 17].lineHeight);
+        if (_configuration && img._isim_symbolBaseline != 0) {
+            is.height = fmin(is.height, [UIFont systemFontOfSize:img.symbolConfiguration._isim_pointSize ?: 17].lineHeight);
+            /* The line-height cap applies to the symbol, not the slot reserved above or below the title. */
+            if (!spin && [self _isim_vertical]) is.height = fmax(is.height, _configuration.imageReservation);
+        }
         if ([self _isim_vertical]) { s.height += is.height + (t.length ? [self _imagePadding] : 0); s.width = MAX(s.width, is.width); }
         else { s.width += is.width + (t.length ? [self _imagePadding] : 0); s.height = MAX(s.height, is.height); }
     }
@@ -1005,7 +1056,9 @@ static CGSize switch_size(void) { return isim_ui_glass() ? CGSizeMake(63, 28) : 
 - (instancetype)initWithFrame:(CGRect)f { CGSize z = switch_size(); if ((self = [super initWithFrame:CGRectMake(f.origin.x, f.origin.y, z.width, z.height)])) {} return self; }
 - (CGSize)intrinsicContentSize { return switch_size(); }
 - (CGSize)sizeThatFits:(CGSize)s { return switch_size(); }
-- (void)setOn:(BOOL)on { _on = on; isim_ui_set_needs_display(); }
+- (void)setOn:(BOOL)on { if (on == _on) return; _on = on; isim_ui_set_needs_display(); }
+- (void)setOnTintColor:(UIColor *)c { if (isim_ui_same_color(_onTintColor, c)) return; _onTintColor = c; if (_on) isim_ui_set_needs_display(); }
+- (void)setThumbTintColor:(UIColor *)c { if (isim_ui_same_color(_thumbTintColor, c)) return; _thumbTintColor = c; isim_ui_set_needs_display(); }
 - (void)setOn:(BOOL)on animated:(BOOL)a { self.on = on; }
 - (void)_isim_touchUpInside { self.on = !_on; [self _isim_sendEvents:UIControlEventValueChanged withEvent:nil]; }
 - (void)_isim_drawContent {
@@ -1056,8 +1109,14 @@ const CGFloat UIStackViewSpacingUseSystem = 1.1754943508222875e-38;
     if (v.superview != self) [self addSubview:v];
     isim_ui_constraints_changed(); [self setNeedsLayout];
 }
-- (void)removeArrangedSubview:(UIView *)v { [_arranged removeObjectIdenticalTo:v]; isim_ui_constraints_changed(); [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; }
-- (void)willRemoveSubview:(UIView *)v { [_arranged removeObjectIdenticalTo:v]; [self invalidateIntrinsicContentSize]; }
+/* Custom spacing belongs to the arrangement. Hiding or reordering keeps it. */
+- (void)_isim_forgetArrangedSubview:(UIView *)v {
+    [_arranged removeObjectIdenticalTo:v];
+    [_customSpacing removeObjectForKey:[NSValue valueWithNonretainedObject:v]];
+    [self invalidateIntrinsicContentSize];
+}
+- (void)removeArrangedSubview:(UIView *)v { [self _isim_forgetArrangedSubview:v]; [self setNeedsLayout]; }
+- (void)willRemoveSubview:(UIView *)v { [self _isim_forgetArrangedSubview:v]; }
 - (void)setAxis:(UILayoutConstraintAxis)a { _axis = a; isim_ui_constraints_changed(); [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; }
 - (void)setSpacing:(CGFloat)s { _spacing = s; isim_ui_constraints_changed(); [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; }
 - (void)setAlignment:(UIStackViewAlignment)a { _alignment = a; isim_ui_constraints_changed(); [self setNeedsLayout]; }

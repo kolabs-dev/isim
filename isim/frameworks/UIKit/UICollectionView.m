@@ -694,6 +694,7 @@ static NSString *attr_key(UICollectionViewLayoutAttributes *a) {
 - (void)prepareForTransitionFromLayout:(UICollectionViewLayout *)l {}
 - (void)finalizeLayoutTransition {}
 /* isim private hooks for the collection view */
+- (BOOL)_isim_updateInsetInputs { return NO; }
 - (BOOL)_isim_setPreferredSize:(CGSize)s forAttributes:(UICollectionViewLayoutAttributes *)a { return NO; }
 - (BOOL)_isim_orthogonalSection:(NSInteger)s band:(CGRect *)band contentWidth:(CGFloat *)w { return NO; }
 - (UICollectionLayoutListConfiguration *)_isim_listConfigForSection:(NSInteger)s { return nil; }
@@ -709,6 +710,7 @@ static NSString *attr_key(UICollectionViewLayoutAttributes *a) {
     NSMutableArray *_headers, *_footers;     /* NSNull for none */
     NSMutableDictionary<NSIndexPath *, NSValue *> *_preferred;
     CGSize _content;
+    UIEdgeInsets _lastCrossInsets, _lastConditionalSafeInsets;
 }
 /* written left to right, mirrored in a right-to-left app (UIKit's flow and compositional layouts do the same) */
 - (BOOL)flipsHorizontallyInOppositeLayoutDirection { return YES; }
@@ -725,6 +727,22 @@ static NSString *attr_key(UICollectionViewLayoutAttributes *a) {
 - (void)setMinimumInteritemSpacing:(CGFloat)v { _minimumInteritemSpacing = v; [self invalidateLayout]; }
 - (void)setHeaderReferenceSize:(CGSize)s { _headerReferenceSize = s; [self invalidateLayout]; }
 - (void)setFooterReferenceSize:(CGSize)s { _footerReferenceSize = s; [self invalidateLayout]; }
+- (BOOL)_isim_updateInsetInputs {
+    UICollectionView *cv = self.collectionView;
+    /* With scrollableAxes, adjustedContentInset depends on our own content size.
+       Track the two inputs separately so fitting a row cannot invalidate itself. */
+    BOOL conditional = cv.contentInsetAdjustmentBehavior == UIScrollViewContentInsetAdjustmentScrollableAxes;
+    UIEdgeInsets inset = conditional ? cv.contentInset : cv.adjustedContentInset;
+    UIEdgeInsets safe = conditional ? cv.safeAreaInsets : UIEdgeInsetsZero;
+    /* Section inset references can distinguish opposite edges with the same total. */
+    if (_scrollDirection == UICollectionViewScrollDirectionVertical) inset.top = inset.bottom = safe.top = safe.bottom = 0;
+    else inset.left = inset.right = safe.left = safe.right = 0;
+    if (UIEdgeInsetsEqualToEdgeInsets(inset, _lastCrossInsets) &&
+        UIEdgeInsetsEqualToEdgeInsets(safe, _lastConditionalSafeInsets)) return NO;
+    _lastCrossInsets = inset;
+    _lastConditionalSafeInsets = safe;
+    return YES;
+}
 - (BOOL)_estimating { return _estimatedItemSize.width > 0 && _estimatedItemSize.height > 0; }
 - (CGSize)_sizeFor:(NSIndexPath *)ip {
     NSValue *p = _preferred[ip]; if (p && [self _estimating]) return p.CGSizeValue;
@@ -1536,7 +1554,13 @@ static NSString *pkey(NSString *kind, NSInteger s, NSInteger i) { return [NSStri
 }
 - (void)_prepareIfNeeded {
     if (!_loaded) { [self _loadCounts]; _collectionViewLayout._isim_valid = NO; }
-    if (!CGSizeEqualToSize(_lastSize, self.bounds.size)) { _lastSize = self.bounds.size; _collectionViewLayout._isim_valid = NO; if ([_collectionViewLayout respondsToSelector:@selector(_isim_forgetPreferredSizes)]) [(id)_collectionViewLayout _isim_forgetPreferredSizes]; }
+    /* The available space can change without a resize, even before the next layoutSubviews. */
+    CGSize size = self.bounds.size;
+    if ([_collectionViewLayout _isim_updateInsetInputs] || !CGSizeEqualToSize(_lastSize, size)) {
+        _lastSize = size;
+        _collectionViewLayout._isim_valid = NO;
+        if ([_collectionViewLayout respondsToSelector:@selector(_isim_forgetPreferredSizes)]) [(id)_collectionViewLayout _isim_forgetPreferredSizes];
+    }
     if (!_collectionViewLayout._isim_valid) {
         _collectionViewLayout.collectionView = self;
         [_collectionViewLayout prepareLayout];

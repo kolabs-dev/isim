@@ -154,6 +154,17 @@ static void relayout_item(id item) {
 
 @implementation UILayoutGuide { CGRect (^_provider)(void); unsigned _alGen; int _alVars[4]; UIEdgeInsets _alInsets; CGRect _solved; }
 ANCHORS(UILayoutGuide)
+- (void)_isim_saveSolverState:(NSMutableArray *)restore {
+    unsigned gen = _alGen;
+    UIEdgeInsets insets = _alInsets;
+    struct { int vars[4]; } saved;
+    memcpy(saved.vars, _alVars, sizeof saved.vars);
+    [restore addObject:^{
+        self->_alGen = gen;
+        self->_alInsets = insets;
+        memcpy(self->_alVars, saved.vars, sizeof saved.vars);
+    }];
+}
 - (void)_isim_setFrameProvider:(CGRect (^)(void))p { _provider = [p copy]; }
 - (CGRect)layoutFrame { return _provider ? _provider() : _solved; }
 - (int *)_isim_alVars:(unsigned)gen { return _alGen == gen ? _alVars : NULL; }
@@ -189,7 +200,8 @@ ANCHORS(UILayoutGuide)
     NSMutableArray<UIView *> *_subs;
     __weak UIView *_superview;
     __weak UIWindow *_window;
-    BOOL _needsLayout;
+    BOOL _needsLayout, _tracksSafeArea, _safeAreaDirty;
+    int _safeAreaDescendants;
     NSMutableArray *_installed, *_guides, *_gestures;
     UILayoutGuide *_safeGuide, *_marginsGuide, *_readableGuide;
     UIColor *_tint;
@@ -250,7 +262,7 @@ static void cg_rgba(CGColorRef c, double out[4]) {
     isim_ui_animations_tick();                       /* values for now, not for the last rendered frame */
     double x[6];
     CGRect f = [v _isim_layoutFrame]; CGAffineTransform t = v.transform; double alpha = v.alpha;
-    CALayer *p = [CALayer new];
+    CALayer *p = [self _isim_viewSample];
     p.cornerRadius = self.cornerRadius; p.borderWidth = self.borderWidth; p.shadowOpacity = self.shadowOpacity; p.shadowRadius = self.shadowRadius;
     p.shadowOffset = self.shadowOffset; p.borderColor = self.borderColor; p.shadowColor = self.shadowColor; p.backgroundColor = v.backgroundColor.CGColor ?: self.backgroundColor;
     if (anim_presentation(v, AK_FRAME, x)) f = CGRectMake(x[0], x[1], x[2], x[3]);
@@ -314,11 +326,17 @@ static char kContentScale;
         if ([_layer isKindOfClass:[__IsimViewLayer class]]) ((__IsimViewLayer *)_layer)->_isim_view = self;
         _layoutMargins = UIEdgeInsetsMake(8, 8, 8, 8); _clearsContextBeforeDrawing = YES; _multipleTouchEnabled = NO;
         _transform = CGAffineTransformIdentity;
+        SEL changed = @selector(safeAreaInsetsDidChange);
+        _tracksSafeArea = class_getMethodImplementation(object_getClass(self), changed) != class_getMethodImplementation([UIView class], changed);
         _hug[0] = _hug[1] = UILayoutPriorityDefaultLow; _resist[0] = _resist[1] = UILayoutPriorityDefaultHigh;
     }
     return self;
 }
-- (void)dealloc { free(_anim); free(_vfx); }
+- (void)dealloc {
+    /* The children's weak superview links clear without removeFromSuperview. */
+    if (ca_animated_layers()) for (UIView *v in _subs) ca_parent_clock_changed(v->_layer, _layer);
+    free(_anim); free(_vfx);
+}
 - (void)_isim_removeAllAnimations { anim_remove_all(self); }
 /* colour matrix, blur, content drop shadow and blend mode applied to this view and its subviews as one group
    (layout: isim_gfx_pop_group_filtered); NULL removes them */
@@ -337,6 +355,35 @@ static char kContentScale;
 }
 - (NSString *)description {
     return [NSString stringWithFormat:@"<%@: %p; frame = (%g %g; %g %g)%s>", [self class], self, _frame.origin.x, _frame.origin.y, _frame.size.width, _frame.size.height, _hidden ? "; hidden" : ""];
+}
+
+/* A scrolling safe edge can change a row's clamped inset only if it sweeps
+   through that row. Check both edges, even outside the scroll view's clip. */
+static BOOL crosses_edge(CGFloat edge, CGFloat delta, CGFloat lo, CGFloat hi) {
+    return delta && MIN(edge, edge + delta) < hi && MAX(edge, edge + delta) > lo;
+}
+static BOOL invalidate_safe_area(UIView *v, CGRect safe, CGPoint delta) {
+    if (!v->_tracksSafeArea && !v->_safeAreaDescendants) return NO;
+    /* A transform or controller may change the local safe rectangle. */
+    if (!CGRectIsNull(safe) && (!CGAffineTransformIsIdentity(v->_transform) || v->_vc)) safe = CGRectNull;
+    CGRect f = v->_frame;
+    BOOL dirty = v->_tracksSafeArea && (CGRectIsNull(safe) ||
+        crosses_edge(CGRectGetMinX(safe), delta.x, CGRectGetMinX(f), CGRectGetMaxX(f)) ||
+        crosses_edge(CGRectGetMaxX(safe), delta.x, CGRectGetMinX(f), CGRectGetMaxX(f)) ||
+        crosses_edge(CGRectGetMinY(safe), delta.y, CGRectGetMinY(f), CGRectGetMaxY(f)) ||
+        crosses_edge(CGRectGetMaxY(safe), delta.y, CGRectGetMinY(f), CGRectGetMaxY(f)));
+    if (dirty) {
+        v->_safeAreaDirty = YES;
+        /* A bounds translation or transform alone does not schedule a solve. */
+        if (v->_safeGuide && !al_applying) isim_ui_constraints_changed();
+    }
+    if (!v->_safeAreaDescendants) return dirty;
+    if (!CGRectIsNull(safe)) safe = CGRectOffset(safe, v->_boundsOrigin.x - f.origin.x, v->_boundsOrigin.y - f.origin.y);
+    for (UIView *s in v->_subs) dirty |= invalidate_safe_area(s, safe, delta);
+    return dirty;
+}
+- (void)_isim_invalidateSafeArea {
+    if (invalidate_safe_area(self, CGRectNull, CGPointZero)) isim_ui_set_needs_layout();
 }
 
 /* ---- geometry ---- */
@@ -362,6 +409,7 @@ static char kContentScale;
         double a[4] = { _frame.origin.x, _frame.origin.y, _frame.size.width, _frame.size.height }, b[4] = { f.origin.x, f.origin.y, f.size.width, f.size.height };
         anim_rebase(self, AK_FRAME, a, b, 4);
     }
+    if ((_tracksSafeArea || _safeAreaDescendants) && !CGRectEqualToRect(_frame, f)) [self _isim_invalidateSafeArea];
     _frame = f;
     if (!CGSizeEqualToSize(old, f.size) && !_superview && [self isKindOfClass:[UIWindow class]]) isim_ui_traits_invalidate(self);   /* size classes */
     /* a resize lays the view out again; the solver's rounding noise (143.00000000000003 then 142.99999999999997 for
@@ -375,6 +423,20 @@ static char kContentScale;
 - (CGRect)bounds { return (CGRect){ _boundsOrigin, _frame.size }; }
 - (void)setBounds:(CGRect)b {
     CGPoint c = self.center, a = view_anchor(self);
+    /* Scrolling changes local insets below us, not our own. Schedule a pass only
+       if a descendant needs it, without forcing layout of the scroll view. */
+    if (_safeAreaDescendants && !CGPointEqualToPoint(_boundsOrigin, b.origin)) {
+        CGPoint delta = CGPointMake(b.origin.x - _boundsOrigin.x, b.origin.y - _boundsOrigin.y);
+        CGRect safe = CGRectNull;
+        /* Share the unclamped safe rect across the translation-only subtree.
+           CGRectNull requests a full check where that shortcut is unsafe. */
+        UIView *ancestor = self;
+        while (ancestor && CGAffineTransformIsIdentity(ancestor->_transform)) ancestor = ancestor->_superview;
+        if (!ancestor && _window && _window != self) safe = [self convertRect:isim_ui_safe_rect(self) fromView:nil];
+        BOOL dirty = NO;
+        for (UIView *s in _subs) dirty |= invalidate_safe_area(s, safe, delta);
+        if (dirty) isim_ui_set_needs_layout();
+    }
     _boundsOrigin = b.origin;
     self.frame = CGRectMake(c.x - a.x * b.size.width, c.y - a.y * b.size.height, b.size.width, b.size.height);
 }
@@ -391,6 +453,7 @@ static char kContentScale;
         double a[6] = { _transform.a, _transform.b, _transform.c, _transform.d, _transform.tx, _transform.ty }, b[6] = { t.a, t.b, t.c, t.d, t.tx, t.ty };
         anim_set(self, AK_TRANSFORM, a, b, 6);
     }
+    if (!CGAffineTransformEqualToTransform(t, _transform)) [self _isim_invalidateSafeArea];
     _transform = t; isim_ui_set_needs_display();
 }
 - (void)_isim_autoresizeFrom:(CGSize)o to:(CGSize)n {
@@ -412,6 +475,9 @@ static char kContentScale;
 }
 
 /* ---- hierarchy ---- */
+static void track_safe_descendants(UIView *v, int delta) {
+    if (delta) for (; v; v = v->_superview) v->_safeAreaDescendants += delta;
+}
 - (UIView *)superview { return _superview; }
 - (NSArray *)subviews { return [_subs copy]; }
 - (UIWindow *)window { return _window; }
@@ -423,17 +489,23 @@ void (*isim_ui_appearance_hook)(UIView *v);          /* UIAppearance.m: proxies 
     if (!w && (UIResponder *)self == first_responder) [self resignFirstResponder];
     [self willMoveToWindow:w];
     _window = w;
+    _safeAreaDirty = _tracksSafeArea;
     if (w) { isim_ui_traits_invalidate(self); isim_ui_view_entered_window(self); } else _traitReported = nil;
     for (UIView *s in _subs) [s _isim_movedToWindow:w];
     [self didMoveToWindow];
 }
+- (void)_isim_layoutForSubviewChange:(UIView *)child { [self setNeedsLayout]; }
 - (void)insertSubview:(UIView *)v atIndex:(NSInteger)i {
     if (!v || v == self) return;
     if (v->_superview == self) [_subs removeObjectIdenticalTo:v];
     else {
         [v removeFromSuperview];
+        if (v->_superview) return;  /* a callback already reparented the subtree */
         [v willMoveToSuperview:self];
+        if (v->_superview) return;
         v->_superview = self;
+        ca_parent_clock_changed(v->_layer, _layer);
+        track_safe_descendants(self, v->_safeAreaDescendants + v->_tracksSafeArea);
     }
     if (i < 0) i = 0;
     if ((NSUInteger)i > _subs.count) i = (NSInteger)_subs.count;
@@ -442,7 +514,7 @@ void (*isim_ui_appearance_hook)(UIView *v);          /* UIAppearance.m: proxies 
     [v didMoveToSuperview];
     [self didAddSubview:v];
     isim_ui_constraints_changed();
-    [self setNeedsLayout];
+    [self _isim_layoutForSubviewChange:v];
 }
 - (void)addSubview:(UIView *)v { [self insertSubview:v atIndex:(NSInteger)_subs.count + (v.superview == self ? -1 : 0)]; }
 - (void)insertSubview:(UIView *)v belowSubview:(UIView *)s { NSUInteger i = [_subs indexOfObjectIdenticalTo:s]; [self insertSubview:v atIndex:i == NSNotFound ? 0 : (NSInteger)i]; }
@@ -454,10 +526,14 @@ void (*isim_ui_appearance_hook)(UIView *v);          /* UIAppearance.m: proxies 
     UIView *sup = _superview;
     if (!sup) return;
     [sup willRemoveSubview:self];
+    if (_superview != sup) return;
     [self willMoveToSuperview:nil];
+    if (_superview != sup) return;  /* a callback already removed or moved us */
     UIView *keep = self;                          /* keep alive through the callbacks */
     [sup->_subs removeObjectIdenticalTo:self];
+    track_safe_descendants(sup, -_safeAreaDescendants - _tracksSafeArea);
     _superview = nil;
+    ca_parent_clock_changed(_layer, sup->_layer);
     [self _isim_movedToWindow:nil];
     [self didMoveToSuperview];
     for (NSLayoutConstraint *c in [active_constraints copy])
@@ -466,7 +542,7 @@ void (*isim_ui_appearance_hook)(UIView *v);          /* UIAppearance.m: proxies 
             if (other && other != self && ![other isKindOfClass:[UILayoutGuide class]] && ![(UIView *)other isDescendantOfView:self]) c.active = NO;
         }
     isim_ui_constraints_changed();
-    [sup setNeedsLayout];
+    [sup _isim_layoutForSubviewChange:self];
     (void)keep;
 }
 - (void)didAddSubview:(UIView *)s {}
@@ -482,7 +558,10 @@ void (*isim_ui_appearance_hook)(UIView *v);          /* UIAppearance.m: proxies 
     return nil;
 }
 - (UIViewController *)_isim_viewController { return _vc; }
-- (void)_isim_setViewController:(UIViewController *)vc { _vc = vc; }
+- (void)_isim_setViewController:(UIViewController *)vc {
+    _vc = vc;
+    [self _isim_invalidateSafeArea];
+}
 - (UIResponder *)nextResponder {
     UIViewController *vc = self._isim_viewController;
     if (vc) return vc;
@@ -665,9 +744,25 @@ UIEdgeInsets isim_ui_safe_insets_for_rect(UIView *v, CGRect inWin) {
     CGFloat left = MAX(0, CGRectGetMinX(r) - inWin.origin.x), right = MAX(0, CGRectGetMaxX(inWin) - CGRectGetMaxX(r));
     return UIEdgeInsetsMake(MIN(top, inWin.size.height), MIN(left, inWin.size.width), MIN(bottom, inWin.size.height), MIN(right, inWin.size.width));
 }
-- (UIEdgeInsets)safeAreaInsets {
+/* Keep the common case (no insets) out of every view's instance size. */
+static char layout_safe_area;
+static void remember_safe_area(UIView *v, UIEdgeInsets insets) {
+    NSValue *value = UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero) ? nil : [NSValue valueWithUIEdgeInsets:insets];
+    objc_setAssociatedObject(v, &layout_safe_area, value, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (UIEdgeInsets)_isim_currentSafeAreaInsets {
     if (!_window) return UIEdgeInsetsZero;
     return isim_ui_safe_insets_for_rect(self, [self convertRect:self.bounds toView:nil]);
+}
+- (UIEdgeInsets)safeAreaInsets {
+    UIEdgeInsets insets = [self _isim_currentSafeAreaInsets];
+    /* Seed once. An early query must not consume a pending change. */
+    if (!_tracksSafeArea) {
+        _tracksSafeArea = YES;
+        track_safe_descendants(_superview, 1);
+        if (!UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero)) remember_safe_area(self, insets);
+    }
+    return insets;
 }
 - (void)safeAreaInsetsDidChange {}
 - (void)setLayoutMargins:(UIEdgeInsets)m {
@@ -734,7 +829,7 @@ ANCHORS(UIView)
 - (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric); }
 - (void)invalidateIntrinsicContentSize {
     isim_ui_constraints_changed();
-    [_superview setNeedsLayout];
+    [_superview _isim_layoutForSubviewChange:self];
     if ([_superview isKindOfClass:[UIStackView class]]) [_superview invalidateIntrinsicContentSize];
 }
 - (UILayoutPriority)contentHuggingPriorityForAxis:(UILayoutConstraintAxis)a { return _hug[a]; }
@@ -761,6 +856,21 @@ ANCHORS(UIView)
         if (pvc) [pvc updatePropertiesIfNeeded];
         [self updatePropertiesIfNeeded];
     }
+    /* An ancestor may have moved or changed its additional insets without resizing us.
+       Only check views that read their insets or override the change callback. */
+    if (_safeAreaDirty) {
+        _safeAreaDirty = NO;
+        UIEdgeInsets insets = self.safeAreaInsets;
+        NSValue *previous = objc_getAssociatedObject(self, &layout_safe_area);
+        UIEdgeInsets old = previous ? previous.UIEdgeInsetsValue : UIEdgeInsetsZero;
+        /* Ignore solver rounding noise, as in setFrame:. */
+        if (fabs(insets.top - old.top) > 1e-6 || fabs(insets.left - old.left) > 1e-6 ||
+            fabs(insets.bottom - old.bottom) > 1e-6 || fabs(insets.right - old.right) > 1e-6) {
+            remember_safe_area(self, insets);
+            _needsLayout = YES;
+            [self safeAreaInsetsDidChange];
+        }
+    }
     if (_needsLayout) {
         _needsLayout = NO;
         UIViewController *vc = self._isim_viewController;
@@ -772,7 +882,8 @@ ANCHORS(UIView)
         if (vc) isim_ui_tracked(vc, @selector(viewDidLayoutSubviews), ^{ [vc viewDidLayoutSubviews]; }, ^{ [weakSelf setNeedsLayout]; isim_ui_set_needs_layout(); });
         isim_ui_pop_traits();
     }
-    for (UIView *s in [_subs copy]) [s _isim_layoutPass];
+    /* An earlier sibling's callback may have removed or reparented this one. */
+    for (UIView *s in [_subs copy]) if ((!s->_safeAreaDirty && !s->_safeAreaDescendants) || s->_superview == self) [s _isim_layoutPass];
 }
 - (void)layoutSubviews {}
 
@@ -791,9 +902,9 @@ ANCHORS(UIView)
  * Multi-line labels and safe-area insets depend on the result, so the solve repeats until
  * those inputs are stable (max 4 passes). */
 struct isim_al { cw_solver *s; unsigned gen; };
-static unsigned al_gen;
+static unsigned al_gen, al_change_gen;
 static BOOL al_dirty = YES;
-void isim_ui_constraints_changed(void) { al_dirty = YES; isim_ui_set_needs_layout(); }
+void isim_ui_constraints_changed(void) { al_dirty = YES; ++al_change_gen; isim_ui_set_needs_layout(); }
 #define AL_STRUCTURAL 1e13
 #define AL_WEAK 0.01
 static double al_strength(UILayoutPriority p) { return p >= 1000 ? 1e12 : p <= 0 ? 0 : pow(10, p / 125.0); }
@@ -942,6 +1053,41 @@ static int *al_vars(id item, unsigned gen) {
 }
 static CGPoint al_bo(UIView *v) { return [v isKindOfClass:[UIScrollView class]] ? CGPointZero : v->_boundsOrigin; }
 static void al_collect(UIView *v, NSMutableArray *out) { [out addObject:v]; for (UIView *s in v->_subs) al_collect(s, out); }
+static void al_mark_up(UIView *v, UIView *root, unsigned mark) {
+    for (UIView *p = v; p && p->_alGen != mark; p = p->_superview) {
+        p->_alGen = mark;
+        if (p == root) break;
+    }
+}
+static NSArray<UIView *> *al_active_views(UIView *root) {
+    NSMutableArray *all = [NSMutableArray array];
+    al_collect(root, all);
+    unsigned in_tree = ++al_gen;
+    for (UIView *v in all) v->_alGen = in_tree;
+    unsigned mark = ++al_gen;
+    root->_alGen = mark;
+    for (UIView *v in all) {
+        if (!v->_translatesAutoresizingMaskIntoConstraints || v->_guides.count) {
+            al_mark_up(v, root, mark);
+        }
+        if ([v isKindOfClass:[UIStackView class]]) {
+            al_mark_up(v, root, mark);
+            for (UIView *s in v->_subs) s->_alGen = mark;
+        }
+    }
+    for (NSLayoutConstraint *c in active_constraints) {
+        id items[2] = { c.firstItem, c.secondItem };
+        for (int i = 0; i < 2; i++) {
+            id it = items[i];
+            if (!it) continue;
+            UIView *v = [it isKindOfClass:[UIView class]] ? it : [it isKindOfClass:[UILayoutGuide class]] ? ((UILayoutGuide *)it).owningView : nil;
+            if (v && (v->_alGen == in_tree || v->_alGen == mark)) al_mark_up(v, root, mark);
+        }
+    }
+    NSMutableArray *active = [NSMutableArray arrayWithCapacity:all.count];
+    for (UIView *v in all) if (v->_alGen == mark) [active addObject:v];
+    return active;
+}
 - (NSArray<UILayoutGuide *> *)_isim_allGuides {
     NSMutableArray *g = [NSMutableArray array];
     if (_safeGuide) [g addObject:_safeGuide];
@@ -949,6 +1095,31 @@ static void al_collect(UIView *v, NSMutableArray *out) { [out addObject:v]; for 
     if (_readableGuide) [g addObject:_readableGuide];
     if (_guides) [g addObjectsFromArray:_guides];
     return g;
+}
+
+/* A fitting or ambiguity query in a layout callback builds a different tableau (including
+   the pruned views). Restore the outer solver's symbols before the next sibling uses them. */
+static unsigned al_depth;
+static NSArray *al_begin_query(NSArray<UIView *> *views) {
+    if (!al_depth++) return nil;
+    NSMutableArray *restore = [NSMutableArray array];
+    for (UIView *v in views) {
+        unsigned gen = v->_alGen;
+        CGFloat width = v->_alUsedWidth;
+        struct { int vars[4]; } saved;
+        memcpy(saved.vars, v->_alVars, sizeof saved.vars);
+        [restore addObject:^{
+            v->_alGen = gen;
+            v->_alUsedWidth = width;
+            memcpy(v->_alVars, saved.vars, sizeof saved.vars);
+        }];
+        for (UILayoutGuide *g in [v _isim_allGuides]) [g _isim_saveSolverState:restore];
+    }
+    return restore;
+}
+static void al_end_query(NSArray *restore) {
+    for (void (^reset)(void) in restore) reset();
+    --al_depth;
 }
 
 /* the engine's inputs for a window (or a subtree root). probe: a view whose weak pull goes to another frame (its own
@@ -1033,12 +1204,17 @@ static BOOL al_solve_once(UIView *root, NSArray<UIView *> *views) {
     return again || al_tamic_moved;
 }
 static void al_solve_root(UIView *root) {
-    NSMutableArray *views = [NSMutableArray array];
-    al_collect(root, views);
+    unsigned seen = al_change_gen;
+    NSArray<UIView *> *views = al_active_views(root);
     BOOL any = active_constraints.count > 0;
     for (UIView *v in views) if (!v->_translatesAutoresizingMaskIntoConstraints && v != root) { any = YES; break; }
     if (!any) return;
-    for (int pass = 0; pass < 4; pass++) if (!al_solve_once(root, views)) break;
+    ++al_depth;
+    for (int pass = 0; pass < 4; pass++) {
+        if (!al_solve_once(root, views)) break;
+        if (pass < 3 && al_change_gen != seen) { seen = al_change_gen; views = al_active_views(root); }
+    }
+    --al_depth;
 }
 /* hasAmbiguousLayout: the view's frame in window terms (left, top, width, height) solved with its weak pull on its
    own frame and on a moved one; a constraint-pinned view stays put. YES with the other frame (in its superview) when
@@ -1048,6 +1224,7 @@ static BOOL al_ambiguity(UIView *v, CGRect *other) {
     UIView *root = v; while (root->_superview) root = root->_superview;
     NSMutableArray *views = [NSMutableArray array];
     al_collect(root, views);
+    NSArray *restore = al_begin_query(views);
     double val[2][4];
     for (int k = 0; k < 2; k++) {
         isim_al al = { cw_new(), ++al_gen };
@@ -1056,6 +1233,7 @@ static BOOL al_ambiguity(UIView *v, CGRect *other) {
         for (int i = 0; i < 4; i++) val[k][i] = cw_value(al.s, v->_alVars[i]) - (i < 2 ? cw_value(al.s, sup->_alVars[i]) : 0);
         cw_free(al.s);
     }
+    al_end_query(restore);
     BOOL moved = NO;
     for (int i = 0; i < 4; i++) if (fabs(val[0][i] - val[1][i]) > 0.5) moved = YES;
     if (moved && other) *other = CGRectMake(val[1][0] + al_bo(v->_superview).x, val[1][1] + al_bo(v->_superview).y, fmax(0, val[1][2]), fmax(0, val[1][3]));
@@ -1090,6 +1268,7 @@ void isim_ui_layout_window(UIView *root) {
 - (CGSize)systemLayoutSizeFittingSize:(CGSize)target withHorizontalFittingPriority:(UILayoutPriority)hp verticalFittingPriority:(UILayoutPriority)vp {
     NSMutableArray *views = [NSMutableArray array];
     al_collect(self, views);
+    NSArray *restore = al_begin_query(views);
     isim_al al = { cw_new(), ++al_gen };
     for (UIView *v in views) { v->_alGen = al.gen; for (int i = 0; i < 4; i++) v->_alVars[i] = cw_var(al.s); for (UILayoutGuide *g in [v _isim_allGuides]) [g _isim_allocVars:al.s gen:al.gen]; }
     const double one = 1;
@@ -1130,6 +1309,7 @@ void isim_ui_layout_window(UIView *root) {
     CGSize out = CGSizeMake(ceil(cw_value(al.s, r[2])), ceil(cw_value(al.s, r[3])));
     cw_free(al.s);
     _alGen = 0;
+    al_end_query(restore);
     return out;
 }
 - (CGSize)systemLayoutSizeFittingSize:(CGSize)t { return [self systemLayoutSizeFittingSize:t withHorizontalFittingPriority:UILayoutPriorityFittingSizeLevel verticalFittingPriority:UILayoutPriorityFittingSizeLevel]; }
@@ -1480,7 +1660,8 @@ static IMP base_drawRect;
     /* Core Animation on the view's layer: CA animations, 3D transforms (CoreAnimation.m) */
     double caOpacity = _layer.opacity; CATransform3D t3d; BOOL has3d = NO;
     isim_ca_view_values(_layer, &frame, &xf, &caOpacity, &radius, &borderW, borderC, &borderAnim, bgv, &bgAnim, &shadowOp, &shadowRad, &shadowOff, &t3d, &has3d);
-    if (isim_ca_flat_view == self) { frame.origin = CGPointZero; xf = CGAffineTransformIdentity; has3d = NO; isim_ca_flat_view = nil; }
+    BOOL flatRoot = isim_ca_flat_view == self;
+    if (flatRoot) { frame.origin = CGPointZero; xf = CGAffineTransformIdentity; has3d = NO; isim_ca_flat_view = nil; }
     {   /* motion effects (parallax): added to the presentation (UIMotionEffect.m) */
         extern BOOL isim_ui_motion_effect_values(UIView *, CGPoint *, CGSize *, CGFloat *);
         CGPoint dc = CGPointZero; CGSize ds = CGSizeZero; CGFloat da = 0;
@@ -1500,8 +1681,8 @@ static IMP base_drawRect;
         isim_gfx_concat(xf.a, xf.b, xf.c, xf.d, xf.tx, xf.ty);
         isim_gfx_translate(-an.x * sz.width, -an.y * sz.height);
     }
-    /* a window, a view controller's view and a view with trait overrides draw with their own traits (dynamic colors) */
-    BOOL pushedStyle = _vc || [self _isim_hasTraitOverrides] || !_superview;
+    /* A layer snapshot starts here, skipping the ancestors that normally push inherited traits. */
+    BOOL pushedStyle = flatRoot || _vc || [self _isim_hasTraitOverrides] || !_superview;
     BOOL wasRTL = isim_ui_drawing_rtl;
     isim_ui_drawing_rtl = [self _isim_isRTL];
     BOOL wasComposite = display.composite;
@@ -1944,7 +2125,8 @@ BOOL isim_ui_animations_tick(void) {
         }
         if (!viewActive) [animating removeObjectIdenticalTo:v];
     }
-    isim_ui_set_needs_display();
+    /* Paused tracks stay attached for scrubbing. Changing their clock requests a frame itself. */
+    if (any) isim_ui_set_needs_display();
     for (__IsimTimeline *tl in timelines) if (timeline_running(tl)) any = YES;
     return any;
 }

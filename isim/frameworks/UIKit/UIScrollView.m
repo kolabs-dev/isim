@@ -17,6 +17,7 @@ const UIScrollViewDecelerationRate UIScrollViewDecelerationRateNormal = 0.998, U
 @property (nonatomic) BOOL lock, noBounceX, noBounceY, scrollAnimating, toTop, noAutoIndicators, cannotCancel, noDelay, noTransferX, noTransferY, noKeyboard;
 @property (nonatomic) int lockAxis;                   /* 0 undecided, 1 x, 2 y */
 @property (nonatomic) BOOL physicsOffset;
+@property (nonatomic) double indicatorWake;
 @property (nonatomic) CGPoint snapShift;
 @property (nonatomic) NSUInteger stopGeneration;
 @property (nonatomic) UIScrollViewIndicatorStyle indicatorStyle;
@@ -67,6 +68,11 @@ static int tracking_views;
 static void update_tracking(UIScrollView *s, BOOL active) {
     if (active == s->_countsTracking) return;
     s->_countsTracking = active;
+    /* Hold the indicators through a stationary drag and any deceleration.
+       Release can leave the offset unchanged, so request the expiry draw here. */
+    if (active) ex_if(s).indicatorWake = 0;   /* ignore the pending wake from an earlier release */
+    else s->_indicatorUntil = fmax(s->_indicatorUntil, isim_time() + 0.5);
+    isim_ui_set_needs_display();
     tracking_views += active ? 1 : -1;
     isim_runloop_set_main_mode(tracking_views > 0 ? UITrackingRunLoopMode : NSDefaultRunLoopMode);
 }
@@ -177,7 +183,7 @@ static void update_tracking(UIScrollView *s, BOOL active) {
     }
     return a;
 }
-- (UIEdgeInsets)safeAreaInsets {
+- (UIEdgeInsets)_isim_currentSafeAreaInsets {
     /* the safe area of a scroll view is measured on its frame (independent of scrolling) */
     UIView *sup = self.superview;
     if (!self.window || !sup) return UIEdgeInsetsZero;
@@ -290,7 +296,6 @@ static double scroll_decay_rate(double rate) {
         }
         CGPoint o = CGPointMake(_dragStart.x - ([self _canScrollX] ? t.x : 0), _dragStart.y - ([self _canScrollY] ? t.y : 0));
         [self _isim_physicsOffset:[self _rubberBanded:o]];
-        _indicatorUntil = isim_time() + 0.5;
         break; }
     case UIGestureRecognizerStateEnded: case UIGestureRecognizerStateCancelled: {
         _dragging = _tracking = NO;
@@ -374,7 +379,6 @@ static double scroll_decay_rate(double rate) {
     if (done) o = [self _clamped:CGPointMake(o.x + _velocity.x / k, o.y + _velocity.y / k)];
     [self _isim_physicsOffset:o];
     if (_anim != timer) return;
-    _indicatorUntil = now + 0.5;
     if (done) {
         [self _stopAnimation];
         id<UIScrollViewDelegate> d = _delegate;
@@ -406,7 +410,6 @@ static double scroll_decay_rate(double rate) {
         CGPoint begin = CGPointMake(from.x + shift.x, from.y + shift.y);
         [s _isim_physicsOffset:CGPointMake(begin.x + (end.x - begin.x) * k, begin.y + (end.y - begin.y) * k)];
         if (s->_anim != t) return;
-        s->_indicatorUntil = isim_time() + 0.5;
         if (k >= 1) {
             [s _stopAnimation];
             id<UIScrollViewDelegate> dd = s.delegate;
@@ -437,8 +440,29 @@ static double scroll_decay_rate(double rate) {
 - (void)dealloc { [_anim invalidate]; if (_countsTracking) { tracking_views--; isim_runloop_set_main_mode(tracking_views > 0 ? UITrackingRunLoopMode : NSDefaultRunLoopMode); } }
 
 /* ---- indicators ---- */
+- (void)setShowsVerticalScrollIndicator:(BOOL)show {
+    if (_showsVerticalScrollIndicator == show) return;
+    _showsVerticalScrollIndicator = show;
+    isim_ui_set_needs_display();
+}
+- (void)setShowsHorizontalScrollIndicator:(BOOL)show {
+    if (_showsHorizontalScrollIndicator == show) return;
+    _showsHorizontalScrollIndicator = show;
+    isim_ui_set_needs_display();
+}
+- (void)setVerticalScrollIndicatorInsets:(UIEdgeInsets)i {
+    if (UIEdgeInsetsEqualToEdgeInsets(_verticalScrollIndicatorInsets, i)) return;
+    _verticalScrollIndicatorInsets = i;
+    isim_ui_set_needs_display();
+}
+- (void)setHorizontalScrollIndicatorInsets:(UIEdgeInsets)i {
+    if (UIEdgeInsetsEqualToEdgeInsets(_horizontalScrollIndicatorInsets, i)) return;
+    _horizontalScrollIndicatorInsets = i;
+    isim_ui_set_needs_display();
+}
 - (void)_isim_drawOverlay {
-    if (isim_time() > _indicatorUntil) return;
+    double remaining = _indicatorUntil - isim_time();
+    if (!_countsTracking && remaining <= 0) return;
     CGSize b = self.bounds.size; CGPoint o = self.contentOffset; UIEdgeInsets a = self.adjustedContentInset;
     double col[4] = { 0, 0, 0, 0.35 };
     UIScrollViewIndicatorStyle is = ex_if(self).indicatorStyle;
@@ -450,18 +474,38 @@ static double scroll_decay_rate(double rate) {
         UIEdgeInsets sa = self.safeAreaInsets;
         vi.top -= sa.top; vi.bottom -= sa.bottom; hi.left -= sa.left; hi.right -= sa.right; hi.bottom -= sa.bottom;
     }
+    BOOL drewIndicator = NO;
     if (_showsVerticalScrollIndicator && contentH > viewH + 0.5) {
         double track = viewH - a.top - a.bottom - vi.top - vi.bottom - 6, len = fmax(36, track * viewH / contentH);
         double pos = (o.y + a.top) / (contentH - viewH); pos = fmin(fmax(pos, 0), 1);
+        drewIndicator = YES;
         isim_gfx_fill_rounded(o.x + b.width - 6 - vi.right, o.y + a.top + vi.top + 3 + (track - len) * pos, 3, len, 1.5, col);
     }
     double contentW = _contentSize.width + a.left + a.right;
     if (_showsHorizontalScrollIndicator && contentW > b.width + 0.5) {
         double track = b.width - hi.left - hi.right - 6, len = fmax(36, track * b.width / contentW);
         double pos = (o.x + a.left) / (contentW - b.width); pos = fmin(fmax(pos, 0), 1);
+        drewIndicator = YES;
         isim_gfx_fill_rounded(o.x + hi.left + 3 + (track - len) * pos, o.y + b.height - a.bottom - hi.bottom - 6, len, 3, 1.5, col);
     }
-    dispatch_async(dispatch_get_main_queue(), ^{ isim_ui_set_needs_display(); });   /* keep redrawing until it fades */
+    if (_countsTracking) return;
+    if (!drewIndicator) {
+        ex_if(self).indicatorWake = 0;  /* hidden or no longer scrollable, including after a flash */
+        return;
+    }
+    /* Wake once to clear the indicators. A later flash may extend the deadline. */
+    __IsimScrollExtras *e = ex(self);
+    double deadline = _indicatorUntil;
+    if (!e.indicatorWake || deadline < e.indicatorWake) {
+        e.indicatorWake = deadline;
+        __weak __IsimScrollExtras *pending = e;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __IsimScrollExtras *state = pending;
+            if (state.indicatorWake != deadline) return;
+            state.indicatorWake = 0;
+            isim_ui_set_needs_display();
+        });
+    }
 }
 
 /* ---- the documentation sweep's members (#9) ---- */

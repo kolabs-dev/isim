@@ -343,10 +343,18 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         if let b = (n as? _BackgroundNode)?.background { extendIntoSafeArea(b, offset: base, safe: safe, bounds: bounds, inScroll: inScroll) }
     }
 
-    private func extraNodes(_ n: _Node) -> [_Node?] {
-        let section = n as? _SectionNode
-        return [section?.header, section?.footer, (n as? _BackgroundNode)?.background,
-                (n as? _AlphaMaskNode)?.mask, (n as? _PaintedTextNode)?.text]
+    // Both layout passes visit every node. Most have no views outside children.
+    private func forEachExtraNode(of n: _Node, _ visit: (_Node) -> Void) {
+        switch n {
+        case let section as _SectionNode:
+            if let header = section.header { visit(header) }
+            if let footer = section.footer { visit(footer) }
+        case let host as _BackgroundNode:
+            if let background = host.background { visit(background) }
+        case let masked as _AlphaMaskNode: visit(masked.mask)
+        case let painted as _PaintedTextNode: visit(painted.text)
+        default: break
+        }
     }
 
     /// Right to left: SwiftUI lays out in the leading-to-trailing direction, so in a right-to-left environment each
@@ -363,9 +371,7 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
         let rtl = spliced ? parentRTL : n.isRTL, w = spliced ? width : n.frame.width
         for c in n.children { mirrorRTL(c, rtl: rtl, width: w) }
         // what is not among its children
-        for c in extraNodes(n) {
-            if let c { mirrorRTL(c, rtl: rtl, width: w) }
-        }
+        forEachExtraNode(of: n) { mirrorRTL($0, rtl: rtl, width: w) }
         if let list = n as? _ListNode {
             for r in list.rows { mirrorRTL(r.node, rtl: rtl, width: r.rect.width) }
             for h in list.headers { mirrorRTL(h.node, rtl: rtl, width: list.banded(list.sections[h.section]) ? h.band.width : w) }
@@ -400,7 +406,8 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
     /// go right and down). Rows and scrolled content start on whole pixels. Whether something is on half a pixel depends on
     /// the last bits, so this adds and rounds in the order that gives a phone's results: a stack counts on from its own place
     /// on the screen, view by view (`at`).
-    func snapToPixels(_ n: _Node, exact: CGPoint, placed: CGPoint, at: [ObjectIdentifier: CGPoint] = [:], inRow: Bool = false) {
+    func snapToPixels(_ n: _Node, exact: CGPoint, placed: CGPoint, at: [ObjectIdentifier: CGPoint] = [:],
+                      inRow: Bool = false, glassSize: CGSize? = nil) {
         func origin(_ child: _Node, in parent: CGPoint) -> CGPoint {
             if let offset = child as? _OffsetNode { return offset.screenOrigin(in: parent) }
             return CGPoint(x: child.frame.minX + parent.x, y: child.frame.minY + parent.y)
@@ -450,8 +457,8 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
             let fixed = circle || symbol || fixedSymbol || n is _TextNode || n is _RichTextNode || (n as? _ImageNode)?.resizable == false
             func whole(_ v: CGFloat) -> Bool { fixed && abs(v * scale - (v * scale).rounded()) < 1e-6 }
             n.frame = CGRect(x: x - placed.x, y: y - placed.y,
-                             width: whole(f.width) ? f.width : far(f.minX, f.width) - x,
-                             height: whole(f.height) ? f.height : far(f.minY, f.height) - y)
+                             width: whole(f.width) ? f.width : glassSize?.width ?? (far(f.minX, f.width) - x),
+                             height: whole(f.height) ? f.height : glassSize?.height ?? (far(f.minY, f.height) - y))
         }
         let own = n is _ListNode || n is _ScrollNode
         // what is on glass is a layer of its own: it counts from the glass's edges on the screen
@@ -498,8 +505,26 @@ extension CGSize { subscript(axis: Axis) -> CGFloat { axis == .horizontal ? widt
                 at[ObjectIdentifier(child)] = p
             }
         }
-        for c in n.children { snapToPixels(c, exact: from, placed: to, at: at, inRow: inRow) }
-        for case let c? in extraNodes(n) { snapToPixels(c, exact: from, placed: to, inRow: inRow) }
+        // Carry the pane's snapped size through full-size wrappers to the fill.
+        // Inset content still rounds on the glass's local grid.
+        let carriesFill = (glass || glassSize != nil) && !own
+        func fillSize(_ c: _Node) -> CGSize? {
+            guard c.frame.origin == .zero, c.frame.size == f.size else { return nil }
+            return n.transparent ? glassSize : n.frame.size
+        }
+        if carriesFill {
+            for c in n.children {
+                snapToPixels(c, exact: from, placed: to, at: at, inRow: inRow, glassSize: fillSize(c))
+            }
+        } else {
+            for c in n.children { snapToPixels(c, exact: from, placed: to, at: at, inRow: inRow) }
+        }
+        forEachExtraNode(of: n) { c in
+            // A glass pane follows the snapped bounds of its host. Rounding
+            // its original size again at zero can move the rim by a pixel.
+            if c is _GlassNode { c.place(CGRect(origin: .zero, size: n.frame.size)) }
+            else { snapToPixels(c, exact: from, placed: to, inRow: inRow, glassSize: carriesFill ? fillSize(c) : nil) }
+        }
         if let list = n as? _ListNode {                      // its rows, which are not its children
             for row in list.rows { snapToPixels(row.node, exact: .zero, placed: .zero, inRow: true) }
             for footer in list.footers { snapToPixels(footer.0, exact: .zero, placed: .zero, inRow: true) }
@@ -847,27 +872,51 @@ final class _GroupNode: _Node {
     }
     // flexibility = max - min along the axis; least flexible first, higher layout priority first
     func prop(_ v: CGFloat) -> _Proposal { axis == .vertical ? _Proposal(width: p.width, height: v) : _Proposal(width: v, height: p.height) }
-    var order = (0..<n).filter { !nodes[$0].isSpacer }
-    let priorities = nodes.map { $0.layoutPriority.isNaN ? 0 : $0.layoutPriority }
+    var order: [Int] = []
+    order.reserveCapacity(n)
+    for i in nodes.indices where !nodes[i].isSpacer { order.append(i) }
+    // Keep one record per child, but preserve the separate minimum and flexibility probe passes.
+    struct Metrics {
+        let priority: Double
+        var minimum: CGFloat = 0
+        var flex: CGFloat = .infinity
+    }
+    var metrics = nodes.map { Metrics(priority: $0.layoutPriority.isNaN ? 0 : $0.layoutPriority) }
     // A squeezed label can be narrower than its ellipsis. The sibling with
     // higher priority gets the first offer and may leave only part of a glyph.
-    let minima = nodes.map { $0.isSpacer ? 0 : $0.sizeThatFits(prop(0))[axis] }
-    let flex = (0..<n).map { nodes[$0].isSpacer ? CGFloat.infinity : min(nodes[$0].sizeThatFits(prop(1e6))[axis], 1e6) - minima[$0] }
+    for i in nodes.indices { metrics[i].minimum = nodes[i].sizeThatFits(prop(0))[axis] }
+    for i in nodes.indices where !nodes[i].isSpacer {
+        metrics[i].flex = min(nodes[i].sizeThatFits(prop(1e6))[axis], 1e6) - metrics[i].minimum
+    }
     // like SwiftUI: spacers reserve their minimum length and take what the other views leave;
     // the other views are offered an equal share of the rest, least flexible first
-    let spacerIdx = (0..<n).filter { nodes[$0].isSpacer }
-    let spacerMin = spacerIdx.reduce(CGFloat(0)) { $0 + ((nodes[$1] as? _SpacerNode)?.minLength ?? 8) }
-    order.sort { (priorities[$0], -flex[$0]) > (priorities[$1], -flex[$1]) }
+    var spacerIdx = (0..<n).filter { nodes[$0].isSpacer }
+    let spacerMin = spacerIdx.reduce(CGFloat(0)) { $0 + metrics[$1].minimum }
+    // Fit the largest minima first so an earlier spacer cannot spend a later one's minimum.
+    // Sizes are stored by index, preserving the original placement order.
+    if spacerIdx.count > 1 { spacerIdx.sort { metrics[$0].minimum > metrics[$1].minimum } }
+    if order.count > 1 {
+        order.sort { (metrics[$0].priority, -metrics[$0].flex) > (metrics[$1].priority, -metrics[$1].flex) }
+    }
     var remaining = max(0, total - gaps.reduce(0, +) - spacerMin)
     var sizes = [CGSize](repeating: .zero, count: n)
     // Each priority shares what is left after the minimum lengths of the lower ones, so a view of a higher
     // priority shrinks only once they are at theirs.
-    var reserved = [CGFloat](repeating: 0, count: order.count + 1)         // the minima from each view of `order` on
-    for k in order.indices.reversed() { reserved[k] = reserved[k + 1] + minima[order[k]] }
-    var end = 0
+    // With a single priority the whole order shares the offer, with no lower minima to reserve.
+    var end = order.count
+    var held: CGFloat = 0
+    var reserved: [CGFloat] = []
+    if let first = order.first, let last = order.last, metrics[first].priority != metrics[last].priority {
+        end = 0
+        reserved = [CGFloat](repeating: 0, count: order.count + 1)
+        for k in order.indices.reversed() { reserved[k] = reserved[k + 1] + metrics[order[k]].minimum }
+    }
     for k in order.indices {
-        if k == end { repeat { end += 1 } while end < order.count && priorities[order[end]] == priorities[order[k]] }
-        let i = order[k], s = measure(nodes[i], prop(max(0, remaining - reserved[end]) / CGFloat(end - k)))
+        if k == end {
+            repeat { end += 1 } while end < order.count && metrics[order[end]].priority == metrics[order[k]].priority
+            held = reserved[end]
+        }
+        let i = order[k], s = measure(nodes[i], prop(max(0, remaining - held) / CGFloat(end - k)))
         sizes[i] = s
         remaining = max(0, remaining - s[axis])
     }

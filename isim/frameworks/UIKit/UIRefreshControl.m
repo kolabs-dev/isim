@@ -10,9 +10,10 @@
 #define RC_HEIGHT 60.0
 #define RC_THRESHOLD 80.0
 
+static char kRefreshControl;
 @implementation UIRefreshControl {
     __weak UIScrollView *_scroll;
-    BOOL _insetApplied;
+    BOOL _insetApplied, _triggeredThisDrag;
     CGFloat _pull;
     CADisplayLink *_spin;
     UIColor *_ownTint;
@@ -35,17 +36,37 @@
 
 /* attached to / detached from a scroll view */
 - (void)_isim_attach:(UIScrollView *)sv {
-    if (_scroll) { [NSNotificationCenter.defaultCenter removeObserver:self]; [_scroll.panGestureRecognizer removeTarget:self action:@selector(_isim_rcPan:)]; }
+    UIScrollView *old = _scroll;
+    if (old) {
+        [NSNotificationCenter.defaultCenter removeObserver:self name:@"_IsimScrollViewDidScroll" object:old];
+        [old.panGestureRecognizer removeTarget:self action:@selector(_isim_rcPan:)];
+        objc_setAssociatedObject(old, &kRefreshControl, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (_insetApplied) {
+            UIEdgeInsets i = old.contentInset; i.top -= RC_HEIGHT; old.contentInset = i;
+        }
+    }
+    /* The refresh can outlive its scroll view. The inset and spinner cannot. */
+    _insetApplied = NO;
+    [_spin invalidate]; _spin = nil;
     _scroll = sv;
+    _triggeredThisDrag = NO;
     if (!sv) return;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(_isim_rcScrolled:) name:@"_IsimScrollViewDidScroll" object:sv];
     [sv.panGestureRecognizer addTarget:self action:@selector(_isim_rcPan:)];
+    if (_refreshing) [self _isim_startSpinning];
     [self _isim_rcUpdate];
+}
+- (void)willMoveToSuperview:(UIView *)view {
+    if (!view && _scroll) [self _isim_attach:nil];   /* direct removal or transfer to another scroll view */
+    [super willMoveToSuperview:view];
 }
 - (CGFloat)_isim_baseTop { return _scroll.adjustedContentInset.top - (_insetApplied ? RC_HEIGHT : 0); }
 - (void)_isim_rcScrolled:(NSNotification *)n { [self _isim_rcUpdate]; }
 - (void)_isim_rcPan:(UIPanGestureRecognizer *)g {
-    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) [self _isim_applyInsetIfNeeded];
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        _triggeredThisDrag = NO;
+        [self _isim_applyInsetIfNeeded];
+    }
 }
 - (void)_isim_rcUpdate {
     UIScrollView *sv = _scroll;
@@ -55,7 +76,8 @@
     CGFloat W = sv.bounds.size.width;
     [UIView performWithoutAnimation:^{ self.frame = CGRectMake(0, -pull, W, pull); }];
     self.hidden = pull < 1 && !_refreshing;
-    if (sv.isDragging && !_refreshing && pull >= RC_THRESHOLD) {
+    if (sv.isDragging && !_refreshing && !_triggeredThisDrag && pull >= RC_THRESHOLD) {
+        _triggeredThisDrag = YES;   /* endRefreshing in the action can reenter this update before release */
         _refreshing = YES;
         [self _isim_startSpinning];
         NSLog(@"isim: refresh control began refreshing");
@@ -92,11 +114,14 @@
     [self _isim_rcUpdate];
 }
 - (void)_isim_startSpinning {
-    if (_spin) return;
+    if (_spin || !_scroll) return;
     _spin = [CADisplayLink _isim_displayLinkWithWeakTarget:self selector:@selector(_isim_spinTick:)];
     [_spin addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
-- (void)_isim_spinTick:(CADisplayLink *)l { if (self.window && !self.hidden) isim_ui_set_needs_display(); }
+- (void)_isim_spinTick:(CADisplayLink *)l {
+    if (!_scroll) { [self _isim_attach:nil]; return; }   /* the weak owner was released */
+    if (self.window && !self.hidden) isim_ui_set_needs_display();
+}
 
 /* the spinner: 8 ticks that appear one by one while pulling, then rotate while refreshing */
 - (void)_isim_drawContent {
@@ -125,7 +150,6 @@
 }
 @end
 
-static char kRefreshControl;
 @implementation UIScrollView (UIRefreshControl)
 - (UIRefreshControl *)refreshControl { return objc_getAssociatedObject(self, &kRefreshControl); }
 - (void)setRefreshControl:(UIRefreshControl *)rc {

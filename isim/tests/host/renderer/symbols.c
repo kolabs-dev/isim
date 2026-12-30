@@ -204,6 +204,46 @@ static int check_ink_inside(int id, int style, int density, int cols, int rows) 
 }
 
 static void check_fitted_bounds(void) {
+    /* A wider or taller destination only adds empty space around a circle.
+       Check the ink as well as the bounds so clipping cannot hide an oversized ring. */
+    const char *round_marks[] = { "circle", "clock", "checkmark.circle.fill", "ellipsis.circle", "ellipsis.circle.fill" };
+    for (size_t i = 0; i < sizeof round_marks / sizeof *round_marks; ++i) {
+        double w, h;
+        int id = isim_image_symbol(round_marks[i], &w, &h);
+        int style = 4 | (2 << 8) | (17 * 32 << 10);
+        assert(id);
+        int square = check_ink_inside(id, style, 2, 48, 48);
+        int wide = check_ink_inside(id, style, 2, 96, 48);
+        int tall = check_ink_inside(id, style, 2, 48, 96);
+        assert(abs(wide - square) < 255 && abs(tall - square) < 255);
+        check_ink_inside(id, style, 2, 96, 6);
+        check_ink_inside(id, style, 2, 6, 96);
+        isim_image_free(id);
+    }
+    /* These use measured, non-square boxes, even when the rounded width
+       and height happen to agree at a particular point size or weight. */
+    const char *resized[] = { "ellipsis", "minus", "gift", "heart.fill", "bolt" };
+    for (size_t i = 0; i < sizeof resized / sizeof *resized; ++i) {
+        double w, h;
+        int id = isim_image_symbol(resized[i], &w, &h);
+        int style = 4 | (2 << 8) | (17 * 32 << 10);
+        assert(id);
+        check_ink_inside(id, style, 2, 48, 48);
+        check_ink_inside(id, style, 2, 96, 6);
+        check_ink_inside(id, style, 2, 6, 96);
+        isim_image_free(id);
+    }
+    /* At 3x the 1 pt gear rounds up to four pixels. Enlarging that image
+       fourteenfold should draw the same ink as the native 14 pt gear. */
+    double gw, gh;
+    int gear = isim_image_symbol("gearshape", &gw, &gh);
+    int regular = 4 | (2 << 8);
+    assert(gear);
+    int tiny = check_ink_inside(gear, regular | (1 * 32 << 10), 3, 56, 56);
+    int native = check_ink_inside(gear, regular | (14 * 32 << 10), 3, 52, 52);
+    assert(abs(tiny - native) < 255);
+    isim_image_free(gear);
+
     const char *marks[] = { "thermometer.medium", "car.side", "capsule", "figure.walk",
                             "arrow.up", "iphone", "exclamationmark.triangle.fill", "ticket", "ticket.fill",
                             "location.fill", "lightbulb", "tv.fill", "seal", "tag", "music.note", "wind", "cloud.sun" };
