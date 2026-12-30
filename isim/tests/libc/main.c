@@ -1,5 +1,6 @@
 // The C library and POSIX headers apps and packages compile against (issue #220): one check per header. Prints
 // PASS/FAIL per check, then "libc test: N/M passed"; the exit code is the number of failures.
+#include <Availability.h>
 #include <dispatch/dispatch.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -320,6 +321,7 @@ static void test_notify(void) {
 }
 
 int main(void) {
+    CHECK(__IPHONE_2_0 == 20000 && __IPHONE_11_0 == 110000 && __IPHONE_13_0 == 130000 && __IPHONE_16_7 == 160700);
     snprintf(tmpdir, sizeof tmpdir, "%s", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     size_t l = strlen(tmpdir); if (l > 1 && tmpdir[l - 1] == '/') tmpdir[l - 1] = 0;
     test_mman();
