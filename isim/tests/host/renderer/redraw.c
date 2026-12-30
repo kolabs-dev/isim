@@ -145,8 +145,7 @@ int main(void) {
     const char *samples[] = {
         "<span font_family=\"system-ui\" size=\"18432\">Pacific <span weight=\"600\">08:45</span></span>",
         "<span font_family=\"system-ui\" size=\"17408\">123\tCafé</span>",
-        "<span font_family=\"system-ui\" size=\"16384\">A retained, wrapping line with accented letters — "
-        "42.</span>",
+        "<span font_family=\"system-ui\" size=\"16384\">A retained, wrapping line with accented letters — 42.</span>",
         "<span font_family=\"system-ui\" size=\"16384\">Café 世界 طَريق 45  ☕</span>",
         "<span font_family=\"system-ui\" size=\"22528\">مساء الخير</span>",
         "<span font_family=\"system-ui\" size=\"19456\">𝄞 2026 e\314\201</span>",
@@ -154,7 +153,7 @@ int main(void) {
     };
     check_translation(samples[0]);
     for (int scale = 1; scale <= 3; scale++)
-        for (int i = 0; i < sizeof(samples) / sizeof(*samples); i++)
+        for (size_t i = 0; i < sizeof(samples) / sizeof(*samples); i++)
             for (int align = 0; align <= 2; align++)
                 check_text(scale, samples[i], align);
     printf("Retained layouts: %u draws, %u differences\n", trials, errors);

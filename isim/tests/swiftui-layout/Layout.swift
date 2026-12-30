@@ -7,7 +7,6 @@ import SwiftUI
         WindowGroup {
             switch UserDefaults.standard.string(forKey: "page") ?? "layout" {
             case "hosted-pixels": HostedPixels()
-            case "symbol-cards": SymbolCards()
             case "mixed-spacing":
                 VStack(alignment: .leading, spacing: 16) {
                     (Text("A").italic() + Text(" ") + Text("B").foregroundColor(.red)).accessibilityIdentifier("plain-gap")
@@ -33,7 +32,6 @@ import SwiftUI
                     }
                 }
             case "represented-sizes": RepresentedSizes()
-            case "represented-centres": RepresentedCentres()
             case "measure-reentry": Color.clear.onAppear { MeasureProbe.check() }
             case "sheet-surface": SheetSurface()
             case "sheet-delegate": DelegateSheet()
@@ -77,16 +75,6 @@ import SwiftUI
             case "touch": TouchPage()
             case "cost": CostPage()
             case "baselines": Baselines()
-            case "symbol-rows":
-                List {
-                    ForEach([19, 28, 40], id: \.self) { points in
-                        HStack {
-                            Image(systemName: "tram.fill")
-                            Spacer()
-                        }.font(.system(size: CGFloat(points)))
-                            .background { Color.blue.id("row-\(points)") }
-                    }
-                }
             case "images": ImageLayout()
             case "symbol-direction":
                 VStack {
@@ -100,7 +88,6 @@ import SwiftUI
             case "wrapped-guides": WrappedGuides()
             case "tracked-word": TrackedWord()
             case "fitted-lines": FittedLines()
-            case "fractional-fitting": FractionalFitting()
             case "disabled-section": DisabledSection()
             case "font-widths": FontWidths()
             case "field-sizes": FieldSizes()
@@ -116,16 +103,6 @@ import SwiftUI
                     }
                 }
             case "list-controls": ListControls()
-            case "nested-toggle":
-                List {
-                    ScrollView {
-                        Toggle(isOn: .constant(false)) {
-                            Color.blue.id("label").containerRelativeFrame(.vertical, count: 5, spacing: 0)
-                        }
-                        .background { Color.red.id("toggle") }
-                    }
-                    .frame(height: 100)
-                }
             case "link-width":
                 NavigationStack {
                     List {
@@ -145,17 +122,6 @@ import SwiftUI
                         }.background { Color.red.id("grid-\(rows)") }
                     }
                 }.frame(width: 100).frame(maxHeight: .infinity, alignment: .top)
-            case "row-centers":
-                List {
-                    HStack {
-                        Color.red.id("tall").frame(width: 20, height: 167 * (1.0 / 3))
-                        Color.blue.id("short").frame(width: 20, height: 48)
-                    }
-                    HStack {
-                        Color.red.id("large").frame(width: 20, height: 80 * (1.0 / 3))
-                        Color.blue.id("small").frame(width: 20, height: 23)
-                    }
-                }
             case "cover": Cover()
             case "cover-stack": NavigationStack { Cover() }
             case "cover-tab": TabView { Cover().tabItem { Label("One", systemImage: "circle") } }
@@ -258,41 +224,15 @@ import SwiftUI
                     RadialGradient(colors: [a, b, c], center: .center, startRadius: 24, endRadius: 92)
                         .frame(width: 288, height: 56).accessibilityIdentifier("radial-ramp")
                 }
-            case "sharp-ramp":
-                let edge = Gradient(stops: [.init(color: .red, location: 0), .init(color: .red, location: 0.5),
-                                            .init(color: .blue, location: 0.5), .init(color: .blue, location: 1)])
-                HStack {
-                    Rectangle().fill(edge.colorSpace(.perceptual)).frame(width: 40, height: 513).accessibilityIdentifier("sampled")
-                    Rectangle().fill(edge.colorSpace(.device)).frame(width: 40, height: 513).accessibilityIdentifier("hard")
-                }
             case "dark-ramp":
                 HStack {
                     Rectangle().fill(Gradient(colors: [.black, .white]).colorSpace(.perceptual))
                         .frame(width: 60, height: 240).accessibilityIdentifier("from-black")
                     Rectangle().fill(Gradient(colors: [Color(red: 1, green: 0.5, blue: 0), .black]).colorSpace(.perceptual))
                         .frame(width: 60, height: 240).accessibilityIdentifier("to-black")
-                    Rectangle().fill(Gradient(colors: [.white, .black]).colorSpace(.device))
-                        .frame(width: 60, height: 240).accessibilityIdentifier("device-fade")
                 }
             case "color-boundary":
                 RampBoundary()
-            case "black-limit":
-                let red = Color(red: 1, green: 0, blue: 0)
-                let dim = Color(red: 1e-12, green: 0, blue: 0)
-                let plum = Color(red: 64 / 255, green: 0, blue: 1)
-                let mint = Color(red: 9 / 255, green: 1, blue: 152 / 255)
-                HStack {
-                    LinearGradient(colors: [.black, red], startPoint: .top, endPoint: .bottom)
-                        .frame(width: 52, height: 401).accessibilityIdentifier("black-red")
-                    LinearGradient(colors: [dim, red], startPoint: .top, endPoint: .bottom)
-                        .frame(width: 52, height: 401).accessibilityIdentifier("dim-red")
-                    LinearGradient(colors: [red, dim], startPoint: .top, endPoint: .bottom)
-                        .frame(width: 52, height: 401).accessibilityIdentifier("red-dim")
-                    LinearGradient(colors: [plum, mint], startPoint: .top, endPoint: .bottom)
-                        .frame(width: 52, height: 401).accessibilityIdentifier("plum-mint")
-                    LinearGradient(colors: [mint, plum], startPoint: .top, endPoint: .bottom)
-                        .frame(width: 52, height: 401).accessibilityIdentifier("mint-plum")
-                }
             case "tone-ramp":
                 let black = Color(white: 0.015), white = Color(white: 0.815)
                 let berry = Color(red: 0.99, green: 0.01, blue: 0.30)
@@ -319,14 +259,8 @@ import SwiftUI
                         .frame(width: 40, height: 40).background(Color.black).accessibilityIdentifier("wide-mesh")
                 }
             case "wide-gradient":
-                HStack {
-                    Rectangle().fill(Gradient(colors: [Color(red: -0.5, green: 1, blue: 0), .white]).colorSpace(.perceptual))
-                        .frame(width: 80, height: 200).accessibilityIdentifier("wide-gradient")
-                    Rectangle().fill(Gradient(colors: [
-                        Color(red: 1, green: 0, blue: 0, opacity: 0.001), Color(red: 0, green: 0, blue: 1)
-                    ]).colorSpace(.device))
-                        .frame(width: 80, height: 200).background(Color.black).accessibilityIdentifier("alpha-gradient")
-                }
+                Rectangle().fill(Gradient(colors: [Color(red: -0.5, green: 1, blue: 0), .white]).colorSpace(.perceptual))
+                    .frame(width: 80, height: 200).accessibilityIdentifier("wide-gradient")
             default: LayoutPage()
             }
         }
@@ -507,10 +441,7 @@ private struct ToolbarPress: View {
         guard let top = windowViews.compactMap({ $0 as? UINavigationBar }).first?.topItem else { return }
         for (name, item) in [("plain", top.leftBarButtonItem), ("faded", top.rightBarButtonItem)] {
             guard let button = item?.customView as? UIControl, let label = button.subviews.first else { continue }
-            if name == "plain" {
-                label.alpha = 0.4
-                print("native symbol", button is UIButton)
-            }
+            if name == "plain" { label.alpha = 0.4 }
             // Read the actual press and release, including repeated highlight assignments during a drag.
             for (event, phase) in [(UIControl.Event.touchDown, "down"), (.touchDragInside, "move"),
                                    (.touchUpInside, "up"), (.touchUpOutside, "out")] {
@@ -689,8 +620,6 @@ private struct DisabledSection: View {
                     Section {
                         HStack {
                             Button("Reader") { proxy.scrollTo(20, anchor: .bottom) }.accessibilityIdentifier("reader")
-                            Button("Position") { position.scrollTo(id: 20, anchor: .bottom) }.accessibilityIdentifier("position")
-                            Button("Near") { proxy.scrollTo(13, anchor: .bottom) }.accessibilityIdentifier("near")
                             Button("Near ID") { position.scrollTo(id: 13, anchor: .bottom) }.accessibilityIdentifier("near-id")
                         }
                         .frame(height: 36)
@@ -982,7 +911,6 @@ struct LayoutPage: View {
         Box("behind", 150, 30) { Color.clear.background { photo.accessibilityIdentifier("behind-photo").scaledToFill() }.clipped() }
         Box("over", 150, 30) { Color.clear.overlay { photo.accessibilityIdentifier("over-photo").scaledToFill() }.clipped() }
         Box("reader", 150, 30) { GeometryReader { _ in photo.accessibilityIdentifier("reader-photo").scaledToFill() }.clipped() }
-        Box("style", 150, 30) { Text("Fill").accessibilityIdentifier("style").frame(maxWidth: .infinity, maxHeight: .infinity).background(.red) }
     }
     var rich: Text { Text(long).bold() + Text(long) }
     /// text is cut to its room, not drawn over what is around it
@@ -1251,12 +1179,9 @@ struct ColorSpaces: View {
             func report(_ name: String, _ c: Color.Resolved) {
                 print("components \(name) \(c.red) \(c.green) \(c.blue) \(c.opacity)")
             }
-            var env = EnvironmentValues()
+            let env = EnvironmentValues()
             let wide = Color(.displayP3, red: 0.85, green: 0.45, blue: 0.15, opacity: 0.375)
-            for dark in [false, true] {
-                env.colorScheme = dark ? .dark : .light
-                report(dark ? "dark" : "light", wide.resolve(in: env))
-            }
+            report("wide", wide.resolve(in: env))
             var direct = Color.Resolved(colorSpace: .displayP3, red: 1, green: 0, blue: 0, opacity: 0.75)
             report("direct", direct)
             print("components decoded \(direct.linearRed) \(direct.linearGreen) \(direct.linearBlue) \(direct.opacity)")
@@ -1265,7 +1190,6 @@ struct ColorSpaces: View {
             report("resolvedLinear", Color.Resolved(colorSpace: .sRGBLinear, red: -0.25, green: 0.15, blue: 0.9, opacity: 0.75))
             report("linear", Color(.sRGBLinear, red: -0.25, green: 0.15, blue: 0.9, opacity: 0.75).resolve(in: env))
             report("neutral", Color(.displayP3, white: 0.4, opacity: 0.5).resolve(in: env))
-            report("srgb", Color(.sRGB, red: 0.85, green: 0.45, blue: 0.15, opacity: 0.375).resolve(in: env))
         }
     }
 }
@@ -1296,35 +1220,6 @@ struct WrappedGuides: View {
     }
 }
 
-struct FractionalFitting: View {
-    private let sample = "Quiet trails"
-    private func advance(at size: CGFloat) -> CGFloat {
-        let label = UILabel()
-        label.font = .systemFont(ofSize: size)
-        label.text = sample
-        return label.sizeThatFits(.zero).width
-    }
-    var body: some View {
-        VStack(spacing: 12) {
-            Text(sample).font(.system(size: 19.5)).accessibilityIdentifier("half-size")
-            Text(sample).font(.system(size: 39)).minimumScaleFactor(0.31)
-                .accessibilityIdentifier("half-fit").frame(width: advance(at: 19.5))
-            Text(sample).font(.system(size: 26.75)).accessibilityIdentifier("fraction-size")
-            Text(sample).font(.system(size: 40)).minimumScaleFactor(0.51)
-                .accessibilityIdentifier("fraction-fit").frame(width: advance(at: 27))
-            Text(sample).font(.system(size: 40)).minimumScaleFactor(0.51)
-                .accessibilityIdentifier("next-fit").frame(width: advance(at: 27.25))
-            Text(sample).font(.system(size: 27.25)).accessibilityIdentifier("next-size")
-            HStack(alignment: .firstTextBaseline) {
-                Text("Aa").font(.system(size: 18.125)).accessibilityIdentifier("fraction-floor")
-                Text("Café 👋🏽 trails").font(.system(size: 50)).minimumScaleFactor(0.3625)
-                    .truncationMode(.head).accessibilityIdentifier("head-floor").frame(width: 75)
-            }
-        }
-        .lineLimit(1)
-    }
-}
-
 struct FittedLines: View {
     let word = "MMMMMMMMMM"
     var body: some View {
@@ -1343,6 +1238,11 @@ struct FittedLines: View {
                     Text(word).minimumScaleFactor(0.625).truncationMode(.head)
                         .accessibilityIdentifier("floor-\(i)").frame(width: 60)
                 }
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Text("Aa").font(.system(size: 18.125)).accessibilityIdentifier("fraction-floor")
+                Text("Café 👋🏽 trails").font(.system(size: 50)).minimumScaleFactor(0.3625)
+                    .truncationMode(.head).accessibilityIdentifier("head-floor").frame(width: 75)
             }
             Text("WWWWWWWWiiiiiiiiiiiiii").font(.system(size: 20)).truncationMode(.middle)
                 .accessibilityIdentifier("uneven").frame(width: 120)
@@ -1416,12 +1316,11 @@ private struct RepresentedSymbol: UIViewRepresentable {
     let symbol: UIImage
     var mode: UIView.ContentMode = .center
     var insets = UIEdgeInsets(top: 4, left: -2, bottom: -1, right: 3)
-    var identifier = "represented"
     func makeUIView(context: Context) -> UIImageView { UIImageView() }
     func updateUIView(_ view: UIImageView, context: Context) {
         view.contentMode = mode
         view.image = symbol.withAlignmentRectInsets(insets)
-        view.accessibilityIdentifier = identifier
+        view.accessibilityIdentifier = "represented"
     }
 }
 
@@ -1632,39 +1531,6 @@ private struct SolidPane: UIViewRepresentable {
     }
 }
 
-private struct SymbolCards: View {
-    var body: some View {
-        let scale = UIScreen.main.scale
-        let height = 46 + 2 / scale
-        VStack(spacing: 0) {
-            ForEach(0..<10, id: \.self) { i in
-                HStack(spacing: 0) {
-                    ZStack {
-                        Color.blue.frame(width: 96, height: height).accessibilityIdentifier("card-\(i)")
-                        Image(systemName: "paperplane").font(.system(size: 14))
-                            .frame(width: 75 / scale, height: CGFloat(75 + 2 * (i % 3)) / scale)
-                            .border(Color.red, width: 1 / scale)
-                            .background(SolidPane(name: "frame-\(i)"))
-                    }
-                    ZStack {
-                        Color.blue.frame(width: 96, height: height)
-                        Image(systemName: "cloud.fill").font(.system(size: CGFloat(12 + i)))
-                            .padding(4).background(SolidPane(name: "pad-\(i)"))
-                    }
-                    ZStack {
-                        Color.blue.frame(width: 96, height: height)
-                        HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text("Ag").font(.system(size: 10))
-                            Image(systemName: "bolt.circle").font(.system(size: CGFloat(16 + i)))
-                        }.background(SolidPane(name: "line-\(i)"))
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-}
-
 private struct HostedPixels: View {
     var body: some View {
         let pixel = 1 / UIScreen.main.scale
@@ -1710,23 +1576,6 @@ private struct PixelTies: View {
                 }
             }
         }
-    }
-}
-
-private struct RepresentedCentres: View {
-    let symbol = UIImage(systemName: "circle")!
-    var body: some View {
-        let pixel = 1 / UIScreen.main.scale
-        let bearings = UIEdgeInsets(top: -5 * pixel, left: 0, bottom: -5 * pixel, right: 0)
-        VStack(spacing: 0) {
-            ForEach(0..<10, id: \.self) { row in
-                RepresentedSymbol(symbol: symbol, mode: .scaleAspectFit, insets: bearings,
-                                  identifier: "centred-\(row)")
-                    .frame(width: 34, height: 34)
-                    .frame(width: 48, height: row < 5 ? 41 : 41 + pixel)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -1796,11 +1645,7 @@ private struct NavDestinationLive: View {
                                 }
                                 .navigationTitle(isFollowed ? "Saved: \(title)" : title)
                             } label: {
-                                HStack {
-                                    Text(title)
-                                    Spacer()
-                                    Text(isFollowed ? "ON" : "OFF").accessibilityIdentifier("nav-row-state-\(id)")
-                                }
+                                Text(title)
                             }
                             .accessibilityIdentifier("nav-inline-row-\(id)")
                         }

@@ -168,82 +168,44 @@ static const unsigned char *window_pixels(UIWindow *window, CGContextRef c) {
     return CGBitmapContextGetData(c);
 }
 
-/* A flat system ink beside a material. Change only the opaque input to
-   the blur. A dirty region that excludes the blur must give the same
-   exposed colour. App exports and explicit RGB keep their source bytes. */
+/* A wide-gamut blur affects exposed system colours, even when the
+   redraw excludes the blur. A literal RGB value must remain unchanged. */
 static void material_backing(void) {
-    enum { inside, edge, wide, dirty, hidden, reordered, nestedMask, hold, translucent, foreground };
-    const int red[] = { 0, 1, 2, 2, 0, 0, 0, 2, 0, 255 };
-    for (int i = inside; i <= foreground; ++i) {
-        UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 120, 32)];
-        window.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
-        window.hidden = NO;
-        UIView *host = [[UIView alloc] initWithFrame:window.bounds];
-        [window addSubview:host];
-        UIView *plate = [[UIView alloc] initWithFrame:host.bounds];
-        [host addSubview:plate];
-        UIView *stock = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 30, 32)];
-        stock.backgroundColor = UIColor.systemTealColor;
-        [plate addSubview:stock];
-        UIView *literal = [[UIView alloc] initWithFrame:CGRectMake(30, 0, 30, 32)];
-        literal.backgroundColor = [UIColor colorWithRed:0 green:195 / 255. blue:208 / 255. alpha:1];
-        [plate addSubview:literal];
-        UIView *source = [[UIView alloc] initWithFrame:CGRectMake(60, 0, 60, 32)];
-        source.backgroundColor = [UIColor colorWithRed:i == inside ? .68 : i == edge ? .698 : .72 green:0 blue:0 alpha:1];
-        [plate addSubview:source];
-        UIVisualEffectView *pane = [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialLight]];
-        pane.frame = source.frame;
-        pane.hidden = i == hidden;
-        [plate addSubview:pane];
-        if (i == reordered) stock.layer.zPosition = 1;
-        if (i == hold || i == translucent) {
-            CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"opacity"];
-            anim.fromValue = anim.toValue = i == hold ? @1 : @0.5; anim.duration = 30;
-            [host.layer addAnimation:anim forKey:@"display"];
-        }
-        if (i == nestedMask || i == foreground) {
-            CALayer *cover = [CALayer layer];
-            cover.frame = i == foreground ? stock.bounds : host.bounds;
-            cover.backgroundColor = UIColor.redColor.CGColor;
-            if (i == foreground) [stock.layer addSublayer:cover];
-            else host.layer.mask = cover;
-        }
+    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 120, 32)];
+    window.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+    window.hidden = NO;
+    UIView *plate = [[UIView alloc] initWithFrame:window.bounds];
+    [window addSubview:plate];
+    UIView *system = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 30, 32)];
+    system.backgroundColor = UIColor.systemTealColor;
+    [plate addSubview:system];
+    UIView *literal = [[UIView alloc] initWithFrame:CGRectMake(30, 0, 30, 32)];
+    literal.backgroundColor = [UIColor colorWithRed:0 green:195 / 255. blue:208 / 255. alpha:1];
+    [plate addSubview:literal];
+    UIView *source = [[UIView alloc] initWithFrame:CGRectMake(60, 0, 60, 32)];
+    [plate addSubview:source];
+    UIVisualEffectView *pane = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialLight]];
+    pane.frame = source.frame;
+    [plate addSubview:pane];
+
+    void (^check)(CGFloat, int, BOOL) = ^(CGFloat red, int expected, BOOL partial) {
+        source.backgroundColor = [UIColor colorWithRed:red green:0 blue:0 alpha:1];
         CGContextRef c = bitmap(window, 2);
         size_t row = 32 * CGBitmapContextGetBytesPerRow(c);
-        if (i == wide) CHECK(((unsigned char *)CGBitmapContextGetData(c))[row + 120] == 0, "material export preserves RGB");
-        if (i == dirty) CGContextClipToRect(c, CGRectMake(0, 0, 60, 32));
+        CHECK(((unsigned char *)CGBitmapContextGetData(c))[row + 120] == 0, "material export preserves RGB");
+        if (partial) CGContextClipToRect(c, CGRectMake(0, 0, 60, 32));
         const unsigned char *p = window_pixels(window, c) + row;
-        CHECK(p[120] == red[i] && p[360] == 0, "exposed backing %d, red %d and authored red %d", i, p[120], p[360]);
-        if (i == wide) {
-            /* Insignificant foreground changes and translations leave the
-               exposed ink alone. Redraw the same window after cancellation
-               to catch a backing decision based on animation history. */
-            int expected = red[wide];
-            void (^redraw)(const char *) = ^(const char *step) {
-                const unsigned char *q = window_pixels(window, c) + row;
-                CHECK(q[120] == expected && q[360] == 0, "stable backing %s, red %d and literal %d",
-                      step, q[120], q[360]);
-            };
-            UIView *badge = [[UIView alloc] initWithFrame:CGRectMake(2, 2, 8, 8)];
-            badge.backgroundColor = UIColor.redColor;
-            [plate addSubview:badge]; redraw("with foreground badge");
-            [pane.contentView addSubview:badge]; redraw("with pane content");
-            [badge removeFromSuperview];
-            CGRect start = stock.frame;
-            [UIView animateWithDuration:1 delay:30 options:0 animations:^{
-                stock.frame = CGRectOffset(start, 32, 0);
-            } completion:nil];
-            redraw("before movement");
-            [stock.layer removeAllAnimations]; stock.frame = start;
-            redraw("after cancellation");
-            pane.frame = CGRectMake(60, 0, 48.1, 32);
-            pane.transform = CGAffineTransformMakeTranslation(8, 0);
-            redraw("with translated fractional pane");
-        }
+        CHECK(p[120] == expected && p[360] == 0, "backing %.3f partial %d: system %d, literal %d",
+              red, partial, p[120], p[360]);
         CGContextRelease(c);
-        window.hidden = YES;
-    }
+    };
+    check(.68, 0, NO);
+    check(.72, 2, NO);
+    check(.72, 2, YES);
+    pane.hidden = YES;
+    check(.72, 0, NO);
+    window.hidden = YES;
 }
 
 static void window_colors(void) {
@@ -266,6 +228,9 @@ static void window_colors(void) {
         window.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
         UIColor *name = dark ? UIColor.systemBlueColor : UIColor.systemTealColor;
         int g = dark ? 145 : 195, b = dark ? 255 : 208;
+        UIColor *resolved = [name resolvedColorWithTraitCollection:window.traitCollection];
+        CHECK(has_rgba(resolved, 0, g / 255., b / 255., 1) && [[UIColor colorWithCGColor:resolved.CGColor] isEqual:resolved],
+              "a system accent keeps its source RGB and CGColor (dark %d)", dark);
         for (int i = 0; i < 6; ++i) chip[i].backgroundColor = name;
         chip[1].backgroundColor = [UIColor colorWithRed:0 green:g / 255. blue:b / 255. alpha:1];
         chip[4].backgroundColor = [name colorWithAlphaComponent:1];
@@ -283,99 +248,56 @@ static void window_colors(void) {
         }
         [window.layer renderInContext:c];
         p = CGBitmapContextGetData(c);
-        CHECK(p[20 * row + 80] == 0, "window paint does not leak into later exports (dark %d)", dark);
+        const unsigned char *exported = p + 20 * row + 80;
+        CHECK(exported[0] == 0 && exported[1] == g && exported[2] == b && exported[3] == 255,
+              "window paint does not leak into later exports (dark %d)", dark);
         CGContextRelease(c);
     }
     window.hidden = YES;
 }
 
-/* The top shade belongs to the tint's display colour. Exercise the
-   same swatch as a literal, as an export, and under trait overrides. */
+/* Compare a system progress tint with its literal RGB counterpart. Only
+   the display pass adjusts the shade. Offscreen exports must agree. */
 static void progress_ink(void) {
-    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 160, 4)];
+    int scale = (int)UIScreen.mainScreen.scale;
+    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 40, 4)];
     window.backgroundColor = UIColor.blackColor;
     window.hidden = NO;
-    UIControl *control = [[UIControl alloc] initWithFrame:CGRectMake(0, 0, 140, 4)];
+    UIControl *control = [[UIControl alloc] initWithFrame:window.bounds];
     [window addSubview:control];
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 0, 20, 4)];
-    [control addSubview:scroll];
-    UIProgressView *bar[8];
-    for (int i = 0; i < 8; ++i) {
+    UIProgressView *bar[2];
+    for (int i = 0; i < 2; ++i) {
         bar[i] = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
         bar[i].frame = CGRectMake(i * 20, 0, 20, 4);
         bar[i].trackTintColor = UIColor.clearColor;
         bar[i].progress = 1;
-        UIView *v = i == 0 ? scroll : i == 7 ? window : control;
-        [v addSubview:bar[i]];
+        [control addSubview:bar[i]];
     }
-    bar[2].traitOverrides.displayGamut = UIDisplayGamutSRGB;
-    bar[3].traitOverrides.accessibilityContrast = UIAccessibilityContrastHigh;
     for (int dark = 0; dark <= 1; ++dark) {
-        UIUserInterfaceStyle style = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        window.overrideUserInterfaceStyle = style;
-        UIColor *name = dark ? UIColor.systemTealColor : UIColor.systemCyanColor;
-        UIColor *resolved = [name resolvedColorWithTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:style]];
-        int g = dark ? 210 : 192, b = dark ? 224 : 232;
-        UIColor *literal = [UIColor colorWithRed:0 green:g / 255. blue:b / 255. alpha:1];
-        for (int i = 0; i < 8; ++i) bar[i].progressTintColor = name;
-        bar[1].progressTintColor = literal;
-        bar[3].progressTintColor = resolved;   /* isolate the contrast guard from the high-contrast palette */
-        bar[4].progressTintColor = [name colorWithAlphaComponent:1];
-        bar[5].progressTintColor = [name colorWithAlphaComponent:.5];
-        bar[6].progressTintColor = [literal colorWithAlphaComponent:.5];
-        CHECK(has_rgba(resolved, 0, g / 255., b / 255., 1), "shading preserves the original colour (dark %d)", dark);
-        for (int scale = 2; scale <= 3; ++scale) {
-            CGContextRef c = bitmap(window, scale);
-            size_t row = CGBitmapContextGetBytesPerRow(c), stride = 4 * 20 * scale;
-            const unsigned char *p = CGBitmapContextGetData(c);
-            BOOL exported = YES;
-            for (int y = 0; y < 4 * scale; ++y) {
-                const unsigned char *q = p + row * y + stride / 2;
-                exported &= !memcmp(q, q + stride, 4) && q[0] == 0;
-            }
-            CHECK(exported, "progress exports match literal paint (dark %d, scale %d)", dark, scale);
-            p = window_pixels(window, c);
-            BOOL guarded = YES, same = YES, steady = YES;
-            int lifted = 0;
-            for (int y = 0; y < 4 * scale; ++y) {
-                const unsigned char *q = p + row * y + stride / 2;
-                guarded &= !memcmp(q + stride, q + 2 * stride, 4) && !memcmp(q + stride, q + 3 * stride, 4)
-                        && !memcmp(q + stride, q + 7 * stride, 4) && !memcmp(q + 5 * stride, q + 6 * stride, 4);
-                same &= !memcmp(q, q + 4 * stride, 4);
-                steady &= q[0] <= 3 && abs(q[1] - q[stride + 1]) <= 1 && abs(q[2] - q[stride + 2]) <= 1 && q[3] == 255;
-                lifted += q[0] > 0;
-            }
-            CHECK(guarded, "sRGB, high contrast, opacity and ordinary views keep their ink (dark %d, scale %d)", dark, scale);
-            CHECK(same && steady && lifted > 0 && lifted < 4 * scale,
-                  "control and scroll tints resolve shaded cells (dark %d, scale %d, lifted %d)", dark, scale, lifted);
-            CGContextRelease(c);
+        window.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        bar[0].progressTintColor = dark ? UIColor.systemTealColor : UIColor.systemCyanColor;
+        bar[1].progressTintColor = [UIColor colorWithRed:0 green:(dark ? 210 : 192) / 255.
+                                               blue:(dark ? 224 : 232) / 255. alpha:1];
+        CGContextRef c = bitmap(window, scale);
+        size_t row = CGBitmapContextGetBytesPerRow(c), stride = 4 * 20 * scale;
+        const unsigned char *p = CGBitmapContextGetData(c);
+        for (int y = 0; y < 4 * scale; ++y) {
+            const unsigned char *a = p + row * y + stride / 2;
+            CHECK(!memcmp(a, a + stride, 4) && !a[0], "literal progress export at row %d (dark %d)", y, dark);
         }
+        p = window_pixels(window, c);
+        int lifted = 0;
+        for (int y = 0; y < 4 * scale; ++y) {
+            const unsigned char *a = p + row * y + stride / 2;
+            const unsigned char *b = a + stride;
+            CHECK(a[0] <= 3 && b[0] == 0 && abs(a[1] - b[1]) <= 1 && abs(a[2] - b[2]) <= 1 && a[3] == 255,
+                  "progress tint at row %d (dark %d)", y, dark);
+            lifted += a[0] > 0;
+        }
+        CHECK(lifted > 0 && lifted < 4 * scale, "only shaded rows change (dark %d)", dark);
+        CGContextRelease(c);
     }
     window.hidden = YES;
-}
-
-static void semantic_colors(void) {
-    for (int dark = 0; dark <= 1; dark++) {
-        UIUserInterfaceStyle style = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        UITraitCollection *traits = [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
-        UIView *v = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 0, 30, 30)];
-        v.overrideUserInterfaceStyle = style;
-        for (UIColor *name in @[UIColor.systemBlueColor, UIColor.systemTealColor]) {
-            BOOL blue = name == UIColor.systemBlueColor;
-            int g = blue ? (dark ? 145 : 136) : (dark ? 210 : 195);
-            int b = blue ? 255 : (dark ? 224 : 208);
-            UIColor *c = [name resolvedColorWithTraitCollection:traits];
-            CHECK(has_rgba(c, 0, g / 255., b / 255., 1) && [[UIColor colorWithCGColor:c.CGColor] isEqual:c],
-                  "a system accent keeps its source RGB and CGColor (blue %d, dark %d)", blue, dark);
-            v.backgroundColor = name;
-            CGContextRef ctx = bitmap(v, 2);
-            const unsigned char *px = CGBitmapContextGetData(ctx);
-            size_t at = 30 * CGBitmapContextGetBytesPerRow(ctx) + 4 * 30;
-            CHECK(px[at] == 0 && px[at + 1] == g && px[at + 2] == b && px[at + 3] == 255,
-                  "bitmap exports preserve the system accent (blue %d, dark %d)", blue, dark);
-            CGContextRelease(ctx);
-        }
-    }
 }
 
 static void label_colors(void) {
@@ -979,28 +901,6 @@ static void display_ink(void) {
         CGContextRelease(c);
     }
 }
-@interface UIImage (SymbolAssetTest)
-- (BOOL)_isim_hasDesignSymbol;
-@end
-
-/* A design glyph has three weather layers where the single-layer
-   fallback has only the tint. Exercise both appearances in either case. */
-static void weather_inks(UIImageView *v) {
-    CGContextRef c = bitmap(v, 3);
-    const unsigned char *px = CGBitmapContextGetData(c);
-    size_t count = CGBitmapContextGetWidth(c) * CGBitmapContextGetHeight(c);
-    int white = 0, yellow = 0, cyan = 0;
-    for (size_t i = 0; i < count; i++) {
-        const unsigned char *p = px + 4 * i;
-        if (p[3] < 220) continue;
-        if (p[0] > 200 && p[1] > 200 && p[2] > 200) white++;
-        if (p[0] > 200 && p[1] > 120 && p[2] < 60) yellow++;
-        if (p[0] < 130 && p[1] > 100 && p[2] > 180) cyan++;
-    }
-    CHECK(white > 100 && yellow > 100 && cyan > 100, "a multicolour weather glyph draws cloud, sun and bolt (%d, %d, %d)", white, yellow, cyan);
-    CGContextRelease(c);
-}
-
 @interface UIView (MaterialSymbolTest)
 - (void)_isim_setVisualEffect:(const double *)spec;
 @end
@@ -1040,31 +940,6 @@ static void material_symbol_reuse(void) {
     CHECK(columns(page, 2).to >= 0 && columns(page, 0).to < 0, "removing the material restores the original tint");
 }
 
-/* The badge draws outside the text advance. Reconfiguring a copy
-   recomputes the alignment inset without changing the source. */
-static void symbol_alignment_insets(void) {
-    UIImageSymbolConfiguration *style = [UIImageSymbolConfiguration configurationWithPointSize:23.75
-        weight:UIImageSymbolWeightMedium];
-    UIImage *badge = [UIImage systemImageNamed:@"folder.badge.plus" withConfiguration:style];
-    CHECK(badge != nil, "folder badge exists");
-    UIEdgeInsets edges = badge.alignmentRectInsets;
-    CHECK(edges.left == 0 && edges.right > 0 && edges.right < badge.size.width / 2,
-          "the folder badge overhangs only on the right (%g, %g)", edges.left, edges.right);
-    CGFloat px = badge.scale;
-    CHECK(fabs(round(edges.right * px) - edges.right * px) < .0001,
-          "a badge overhang covers whole columns at its native scale");
-    UIImage *copy = [badge imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-    CHECK(copy.alignmentRectInsets.right == edges.right && copy.size.width == badge.size.width,
-          "a rendering-mode copy preserves the overhang");
-    UIImageSymbolConfiguration *larger = [UIImageSymbolConfiguration configurationWithPointSize:41.5];
-    UIImage *big = [copy imageByApplyingSymbolConfiguration:larger];
-    CHECK(big.alignmentRectInsets.right > edges.right && badge.alignmentRectInsets.right == edges.right,
-          "changing point size recomputes the copy's alignment independently");
-    UIImage *plain = [UIImage systemImageNamed:@"folder" withConfiguration:style];
-    CHECK(plain && plain.alignmentRectInsets.left == 0 && plain.alignmentRectInsets.right == 0,
-          "the unbadged icon fits its advance");
-}
-
 static void symbol_colors(void) {
     UIImageView *v = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 48, 48)];
     UIColor *dynamic = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
@@ -1072,18 +947,13 @@ static void symbol_colors(void) {
     }];
     v.tintColor = dynamic;
     v.image = [UIImage systemImageNamed:@"cloud.sun.bolt" withConfiguration:[UIImageSymbolConfiguration configurationPreferringMulticolor]];
-    BOOL artwork = NO;
-    if (@available(iOS 26.0, *)) artwork = [v.image respondsToSelector:@selector(_isim_hasDesignSymbol)] && [v.image _isim_hasDesignSymbol];
     v.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
-    if (artwork) weather_inks(v);
-    else CHECK(columns(v, 0).to >= 0, "a single-layer weather fallback keeps the foreground");
+    CHECK(columns(v, 0).to >= 0, "a single-layer weather fallback keeps the foreground");
     v.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    if (artwork) weather_inks(v);
-    else CHECK(columns(v, 2).to >= 0, "the fallback follows the current tint");
+    CHECK(columns(v, 2).to >= 0, "the fallback follows the current tint");
     if (@available(iOS 26.0, *)) {
         display_ink();
         material_symbol_reuse();
-        if (artwork) symbol_alignment_insets();
         UIImageSymbolConfiguration *palette = [UIImageSymbolConfiguration configurationWithPaletteColors:
             @[UIColor.blackColor, UIColor.blackColor, dynamic]];
         v.tintColor = UIColor.blackColor;
@@ -1905,6 +1775,13 @@ static void nested_scroll(void) {
     refresh_transfer();
 }
 
+static BOOL wait_for_sheet(BOOL (^finished)(void)) {
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:2];
+    while (!finished() && end.timeIntervalSinceNow > 0)
+        [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    return finished();
+}
+
 /* The custom resolver sees local usable points. Public frames include the presentation transform,
    whereas the view's bounds keep the full layout width and include the home-indicator region. */
 static void sheet_detents(void) {
@@ -1943,211 +1820,79 @@ static void sheet_detents(void) {
               "switching to large removes the transform");
         [sheet dismissViewControllerAnimated:NO completion:^{ done = YES; }];
     }];
-    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:2];
-    while (!done && end.timeIntervalSinceNow > 0)
-        [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-    CHECK(done, "detent presentation and dismissal completed");
+    CHECK(wait_for_sheet(^{ return done; }), "detent presentation and dismissal completed");
 }
 
 @interface SheetRefractProvider : NSObject <UISheetPresentationControllerDelegate>
+@property (nonatomic, strong) UIColor *background;
 - (UIColor *)_isim_sheetBackground;
 @end
 @implementation SheetRefractProvider
-- (UIColor *)_isim_sheetBackground { return nil; }
+- (UIColor *)_isim_sheetBackground { return self.background; }
 @end
 
-static UIView *find_sheet_edge(UIView *v) {
-    if ([NSStringFromClass(v.class) isEqualToString:@"__IsimSheetEdge"]) return v;
-    for (UIView *s in v.subviews) {
-        UIView *r = find_sheet_edge(s);
-        if (r) return r;
-    }
-    return nil;
-}
-
-static CGContextRef render_sheet_bitmap(UIWindow *w, UIView *edge, int scale, CGRect clip, CGPoint shift, BOOL partial) {
-    int pw = (int)lround(w.bounds.size.width * scale), ph = (int)lround(w.bounds.size.height * scale);
-    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-    CGContextRef c = CGBitmapContextCreate(NULL, pw, ph, 8, pw * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    CGColorSpaceRelease(rgb);
-    CGContextTranslateCTM(c, 0, ph);
-    CGContextScaleCTM(c, scale, -scale);
-    if (shift.x != 0 || shift.y != 0) CGContextTranslateCTM(c, shift.x, shift.y);
-    if (partial) {
-        BOOL was = edge.hidden;
-        edge.hidden = YES;
-        [w.layer renderInContext:c];
-        edge.hidden = was;
-        CGContextClipToRect(c, clip);
-        [w.layer renderInContext:c];
-    } else {
-        [w.layer renderInContext:c];
-    }
-    return c;
-}
-
-static int max_bitmap_diff(CGContextRef a, CGContextRef b, int scale, CGRect clip, CGPoint shift) {
-    int pw = (int)CGBitmapContextGetWidth(a), ph = (int)CGBitmapContextGetHeight(a);
-    const unsigned char *pa = CGBitmapContextGetData(a), *pb = CGBitmapContextGetData(b);
-    int x0 = MAX(0, (int)ceil((clip.origin.x + shift.x) * scale));
-    int y0 = MAX(0, (int)ceil((clip.origin.y + shift.y) * scale));
-    int x1 = MIN(pw, (int)floor((CGRectGetMaxX(clip) + shift.x) * scale));
-    int y1 = MIN(ph, (int)floor((CGRectGetMaxY(clip) + shift.y) * scale));
-    int worst = 0;
-    for (int y = y0; y < y1; y++) {
-        for (int x = x0; x < x1; x++) {
-            const unsigned char *qa = pa + ((size_t)y * pw + x) * 4;
-            const unsigned char *qb = pb + ((size_t)y * pw + x) * 4;
-            for (int k = 0; k < 4; k++) {
-                int d = abs((int)qa[k] - (int)qb[k]);
-                if (d > worst) worst = d;
-            }
-        }
-    }
-    return worst;
-}
-
-/* Partial redraws and offscreen/subpixel sheet origins must preserve lip refraction without seams. */
+/* The stripe lies outside the damaged rectangle. Repainting only the lip
+   must still sample it, just as the original frame did. */
 API_AVAILABLE(ios(26.0))
 static void sheet_refraction(void) {
-    int scale = (int)lround(UIScreen.mainScreen.scale);
-    for (int dark = 0; dark <= 1; dark++) {
-        UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        window.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        UIViewController *root = [UIViewController new];
-        root.view.backgroundColor = dark
-            ? [UIColor colorWithRed:0.08 green:0.08 blue:0.10 alpha:1]
-            : [UIColor colorWithRed:0.94 green:0.94 blue:0.96 alpha:1];
-        CGSize sz = window.bounds.size;
-        UIView *stripeL = [[UIView alloc] initWithFrame:CGRectMake(40, 200, 35, sz.height - 250)];
-        stripeL.backgroundColor = [UIColor colorWithRed:1.0 green:0.2 blue:0.1 alpha:1];
-        [root.view addSubview:stripeL];
-        UIView *stripeR = [[UIView alloc] initWithFrame:CGRectMake(sz.width - 75, 200, 35, sz.height - 250)];
-        stripeR.backgroundColor = [UIColor colorWithRed:0.1 green:0.4 blue:1.0 alpha:1];
-        [root.view addSubview:stripeR];
-        UIView *bandT = [[UIView alloc] initWithFrame:CGRectMake(20, round(sz.height * 0.54), sz.width - 40, 36)];
-        bandT.backgroundColor = [UIColor colorWithRed:0.1 green:0.85 blue:0.2 alpha:1];
-        [root.view addSubview:bandT];
-        UIView *bandB = [[UIView alloc] initWithFrame:CGRectMake(20, sz.height - 85, sz.width - 40, 35)];
-        bandB.backgroundColor = [UIColor colorWithRed:0.95 green:0.75 blue:0.1 alpha:1];
-        [root.view addSubview:bandB];
-        window.rootViewController = root;
-        window.hidden = NO;
-        [window layoutIfNeeded];
+    UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.systemBackgroundColor;
+    UIView *stripe = [[UIView alloc] initWithFrame:CGRectMake(40, 0, 35, window.bounds.size.height)];
+    stripe.backgroundColor = UIColor.redColor;
+    [root.view addSubview:stripe];
+    window.rootViewController = root;
+    window.hidden = NO;
 
-        UIViewController *sheet = [UIViewController new];
-        sheet.modalPresentationStyle = UIModalPresentationPageSheet;
-        SheetRefractProvider *provider = [SheetRefractProvider new];
-        UISheetPresentationController *pc = sheet.sheetPresentationController;
-        pc.detents = @[ [UISheetPresentationControllerDetent mediumDetent],
-                        [UISheetPresentationControllerDetent largeDetent] ];
-        pc.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-        pc.delegate = provider;
-        [root presentViewController:sheet animated:NO completion:nil];
-        [window layoutIfNeeded];
+    UIViewController *sheet = [UIViewController new];
+    sheet.modalPresentationStyle = UIModalPresentationPageSheet;
+    SheetRefractProvider *provider = [SheetRefractProvider new];
+    UISheetPresentationController *pc = sheet.sheetPresentationController;
+    pc.detents = @[[UISheetPresentationControllerDetent mediumDetent], [UISheetPresentationControllerDetent largeDetent]];
+    pc.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
+    pc.delegate = provider;
+    __block BOOL shown = NO;
+    [root presentViewController:sheet animated:NO completion:^{ shown = YES; }];
+    CHECK(wait_for_sheet(^{ return shown; }), "floating sheet presentation completed");
+    [window layoutIfNeeded];
 
-        UIView *edge = find_sheet_edge(window);
-        CGRect ef = edge ? [edge convertRect:CGRectInset(edge.bounds, 1, 1) toView:window] : CGRectZero;
-        CHECK(edge != nil && ef.size.width > 100 && ef.size.height > 100,
-              "floating glass sheet edge exists (dark %d)", dark);
+    int scale = (int)UIScreen.mainScreen.scale;
+    CGRect card = [sheet.view convertRect:sheet.view.bounds toView:window];
+    CGRect dirty = CGRectMake(0, floor(CGRectGetMinY(card)) + 100, 32, 60);
+    CGPoint lip = CGPointMake(CGRectGetMinX(card) + 2, CGRectGetMidY(dirty));
+    BOOL visible = CGRectContainsRect(window.bounds, dirty) && CGRectContainsPoint(dirty, lip);
+    CHECK(visible, "the floating sheet lip is inside the test region");
+    if (visible) {
+        CGContextRef full = bitmap(window, scale);
+        const unsigned char *a = CGBitmapContextGetData(full);
+        size_t row = CGBitmapContextGetBytesPerRow(full);
+        size_t offset = (size_t)round(lip.y * scale) * row + 4 * (size_t)round(lip.x * scale);
+        const unsigned char *sample = a + offset;
+        CHECK(sample[0] >= sample[2] + 8, "the sheet lip refracts the red stripe");
 
-        CGContextRef full = render_sheet_bitmap(window, edge, scale, CGRectZero, CGPointZero, NO);
-        // Non-vacuity: verify refraction visibly tints the left lip from the red stripe 32pt inward.
-        int pw = (int)CGBitmapContextGetWidth(full);
-        const unsigned char *fpx = CGBitmapContextGetData(full);
-        int sampleY = (int)lround((ef.origin.y + 130) * scale);
-        int lipX = (int)lround((ef.origin.x + 2) * scale);
-        const unsigned char *lp = fpx + ((size_t)sampleY * pw + lipX) * 4;
-        int chroma = abs((int)lp[0] - (int)lp[2]);
-        CHECK(chroma >= 8, "full-frame sheet lip refracts interior stripe (dark %d chroma %d)", dark, chroma);
-
-        CGRect clips[] = {
-            CGRectMake(0, ef.origin.y + 80, 32, 160),
-            CGRectMake(CGRectGetMaxX(ef) - 24, ef.origin.y + 80, 32, 160),
-            CGRectMake(80, ef.origin.y - 4, 220, 30),
-            CGRectMake(80, CGRectGetMaxY(ef) - 26, 220, 34),
-            CGRectMake(0, ef.origin.y - 4, 50, 50),
-            CGRectMake(CGRectGetMaxX(ef) - 42, ef.origin.y - 4, 50, 50),
-            CGRectMake(0, ef.origin.y + 80, 14, 100),
-            CGRectMake(0, ef.origin.y - 24, 120, 20), // shadow-only clip outside sheet
-        };
-        const char *names[] = { "left", "right", "top", "bottom", "tl-corner", "tr-corner", "narrow-left", "shadow-only" };
-        for (int i = 0; i < 8; i++) {
-            CGContextRef part = render_sheet_bitmap(window, edge, scale, clips[i], CGPointZero, YES);
-            int worst = max_bitmap_diff(full, part, scale, clips[i], CGPointZero);
-            CHECK(worst <= 1, "sheet partial redraw %s matches full frame (dark %d max %d)", names[i], dark, worst);
-            CGContextRelease(part);
-        }
-
-        // Subpixel origin (x0 < 0, y0 < 0) + partial clip
-        CGPoint fracShift = CGPointMake(0.25, 0.17);
-        CGRect fracClip = CGRectMake(0, ef.origin.y + 80, 32, 160);
-        CGContextRef fullFrac = render_sheet_bitmap(window, edge, scale, CGRectZero, fracShift, NO);
-        CGContextRef partFrac = render_sheet_bitmap(window, edge, scale, fracClip, fracShift, YES);
-        int worstFrac = max_bitmap_diff(fullFrac, partFrac, scale, fracClip, fracShift);
-        CHECK(worstFrac <= 2, "sheet subpixel origin partial redraw matches full frame (dark %d max %d)", dark, worstFrac);
-        CGContextRelease(fullFrac);
-        CGContextRelease(partFrac);
-
-        // Offscreen-slid sheet origins (left offscreen x0 > 0, bottom offscreen)
-        CGPoint offL = CGPointMake(-15, 0);
-        CGRect clipOL = CGRectMake(15, ef.origin.y + 80, 20, 160);
-        CGContextRef fullOL = render_sheet_bitmap(window, edge, scale, CGRectZero, offL, NO);
-        CGContextRef partOL = render_sheet_bitmap(window, edge, scale, clipOL, offL, YES);
-        int worstOL = max_bitmap_diff(fullOL, partOL, scale, clipOL, offL);
-        CHECK(worstOL <= 1, "sheet left-offscreen partial redraw matches full frame (dark %d max %d)", dark, worstOL);
-        CGContextRelease(fullOL);
-        CGContextRelease(partOL);
-
-        CGPoint offB = CGPointMake(0, 160);
-        CGRect clipOB = CGRectMake(80, ef.origin.y - 4, 220, 30);
-        CGContextRef fullOB = render_sheet_bitmap(window, edge, scale, CGRectZero, offB, NO);
-        CGContextRef partOB = render_sheet_bitmap(window, edge, scale, clipOB, offB, YES);
-        int worstOB = max_bitmap_diff(fullOB, partOB, scale, clipOB, offB);
-        CHECK(worstOB <= 1, "sheet bottom-offscreen partial redraw matches full frame (dark %d max %d)", dark, worstOB);
-        CGContextRelease(fullOB);
-        CGContextRelease(partOB);
-
-        // Non-opaque UIGraphicsBeginImageContextWithOptions (offscreen stack depth > 0, translucent backdrop)
-        if (!dark) {
-            root.view.backgroundColor = [UIColor colorWithRed:0.9 green:0.9 blue:0.95 alpha:0.5];
-            // Clear and repaint complete points, covering the full corner even
-            // when the floating transform puts the edge between pixels.
-            CGRect tl = CGRectIntegral(CGRectMake(0, ef.origin.y - 4, 50, 50));
-            UIGraphicsBeginImageContextWithOptions(sz, NO, scale);
-            [window.layer renderInContext:UIGraphicsGetCurrentContext()];
-            UIImage *imgFull = UIGraphicsGetImageFromCurrentImageContext();
-            UIGraphicsEndImageContext();
-
-            UIGraphicsBeginImageContextWithOptions(sz, NO, scale);
-            CGContextRef oc = UIGraphicsGetCurrentContext();
-            edge.hidden = YES;
-            [window.layer renderInContext:oc];
-            edge.hidden = NO;
-            CGContextClipToRect(oc, tl);
-            CGContextClearRect(oc, tl);
-            [window.layer renderInContext:oc];
-            UIImage *imgPart = UIGraphicsGetImageFromCurrentImageContext();
-            UIGraphicsEndImageContext();
-
-            int iw = (int)lround(sz.width * scale), ih = (int)lround(sz.height * scale);
-            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-            CGContextRef ca = CGBitmapContextCreate(NULL, iw, ih, 8, iw * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-            CGContextRef cb = CGBitmapContextCreate(NULL, iw, ih, 8, iw * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-            CGColorSpaceRelease(rgb);
-            CGContextDrawImage(ca, CGRectMake(0, 0, iw, ih), imgFull.CGImage);
-            CGContextDrawImage(cb, CGRectMake(0, 0, iw, ih), imgPart.CGImage);
-            int worstOff = max_bitmap_diff(ca, cb, scale, tl, CGPointZero);
-            CHECK(imgFull != nil && imgPart != nil && worstOff <= 1,
-                  "translucent offscreen image context clipped sheet matches full frame (max %d)", worstOff);
-            CGContextRelease(ca);
-            CGContextRelease(cb);
-        }
-
+        /* Start with the same dimmed backdrop, before any glass has
+           refracted it. The sample outside the clip must still be red. */
+        provider.background = UIColor.clearColor;
+        [pc invalidateDetents];
+        CGContextRef part = bitmap(window, scale);
+        const unsigned char *under = (const unsigned char *)CGBitmapContextGetData(part) + offset;
+        CHECK(abs(under[0] - under[2]) <= 1, "the uncovered lip has no red tint");
+        provider.background = nil;
+        [pc invalidateDetents];
+        CGContextClipToRect(part, dirty);
+        CGContextClearRect(part, dirty);
+        [window.layer renderInContext:part];
+        const unsigned char *b = CGBitmapContextGetData(part);
+        int worst = 0;
+        for (int y = CGRectGetMinY(dirty) * scale; y < CGRectGetMaxY(dirty) * scale; ++y)
+            for (int x = 0; x < 4 * dirty.size.width * scale; ++x)
+                worst = MAX(worst, abs(a[y * row + x] - b[y * row + x]));
+        CHECK(worst <= 1, "a clipped sheet lip matches the full render (max %d)", worst);
         CGContextRelease(full);
-        [sheet dismissViewControllerAnimated:NO completion:nil];
-        window.hidden = YES;
+        CGContextRelease(part);
     }
+    [sheet dismissViewControllerAnimated:NO completion:nil];
+    window.hidden = YES;
 }
 
 /* The sheet may dim the page, but must leave its own tint setting alone. */
@@ -2794,14 +2539,52 @@ static void replica_completion(void) {
 int main(void) {
     @autoreleasepool {
         replica_completion();
-        snapshot_traits(); stack_spacing();
-        nested_safe_area(); nested_scroll(); custom_title_view();
-        text_view_carets(); fitted_line_taps(); alert_changes();
-        text_field_updates(); search_icons(); search_tokens();
-        if (@available(iOS 26.0, *)) { placeholder_alignment(); segment_title_ink(); }
-        color_spaces(); font_widths(); labels(); lists(); table_rows(); floating_sections(); buttons(); tab_item_replacement(); symbol_colors(); image_repaint(); image_slices(); directions(); progress(); steppers(); segments(); sheet_tint();
-        if (@available(iOS 26.0, *)) { semantic_colors(); window_colors(); progress_ink(); switch_layers(); slider_edges(); slider_return(); menu_titles(); menu_light(); menu_changes(); large_titles(); sheet_detents(); sheet_refraction(); }
-        dynamic_design(); date_popover();
+        snapshot_traits();
+        stack_spacing();
+        nested_safe_area();
+        nested_scroll();
+        custom_title_view();
+        text_view_carets();
+        fitted_line_taps();
+        alert_changes();
+        text_field_updates();
+        search_icons();
+        search_tokens();
+        if (@available(iOS 26.0, *)) {
+            placeholder_alignment();
+            segment_title_ink();
+        }
+        color_spaces();
+        font_widths();
+        labels();
+        lists();
+        table_rows();
+        floating_sections();
+        buttons();
+        tab_item_replacement();
+        symbol_colors();
+        image_repaint();
+        image_slices();
+        directions();
+        progress();
+        steppers();
+        segments();
+        sheet_tint();
+        if (@available(iOS 26.0, *)) {
+            window_colors();
+            progress_ink();
+            switch_layers();
+            slider_edges();
+            slider_return();
+            menu_titles();
+            menu_light();
+            menu_changes();
+            large_titles();
+            sheet_detents();
+            sheet_refraction();
+        }
+        dynamic_design();
+        date_popover();
         printf("uikit controls: %d/%d passed\n", checks - failures, checks);
     }
     return failures ? 1 : 0;

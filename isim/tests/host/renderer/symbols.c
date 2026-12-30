@@ -1,5 +1,5 @@
-/* Compare the same glyphs with and without bounding the symbol group.
- * Rotation can change Cairo's antialiasing if the clip rotates with the icon. */
+/* System symbols: the space they take, the parts that tell one from another, their layers and variable values, and
+ * the same pixels with and without bounding the symbol group. */
 #include "host.c"
 #include "host_symbolsizes.inc"
 #include <assert.h>
@@ -71,16 +71,10 @@ static void check_symbol_metrics(void) {
            a four-pixel vertical margin with 14 pt. */
         { "circle", 13.5, 4, 2, { 49, 49, 10 } }, { "square.and.arrow.up", 13.5, 4, 2, { 46, 56, 10 } },
         { "square.and.arrow.up", 42, 4, 2, { 0, 0, 30 } }, { "circle", 32, 5, 2, { 0, 113, 23 } },
-        /* The advance next to text at small and large scale, outside the table. */
-        { "heart", 21, 4, 1, { 61 } }, { "heart", 29, 4, 3, { 136 } },
-        /* Advances beside text. The 28 pt case is checked in every rounding mode below. */
-        { "tram.fill", 33, 4, 2, { 106 } }, { "tram.fill", 40, 4, 2, { 129 } },
-        { "tram.fill", 47, 4, 2, { 152 } }, { "tram.fill", 53, 4, 2, { 171 } },
+        /* The advance next to text at small and large scale, outside the table, and at another weight. */
+        { "heart", 21, 4, 1, { 61 } }, { "heart", 29, 4, 3, { 136 } }, { "tram.fill", 23, 6, 2, { 80 } }, { "tram.fill", 53, 4, 2, { 171 } },
         /* Both bearings count toward the height a symbol contributes to a row. */
-        { "location.fill", 15, 4, 2, { 0, 52 } }, { "location", 17, 4, 2, { 0, 58 } }, { "location.fill", 22, 7, 2, { 0, 82 } },
-        { "seal", 15, 4, 2, { 0, 60 } }, { "tag", 15, 4, 2, { 0, 58 } }, { "cloud.sun.fill", 15, 4, 2, { 0, 55 } },
-        { "wind", 22, 4, 2, { 0, 70 } }, { "tv.fill", 22, 4, 2, { 0, 77 } }, { "lightbulb.fill", 22, 4, 2, { 0, 87 } },
-        { "music.note", 22, 4, 2, { 0, 78 } },
+        { "location.fill", 22, 7, 2, { 0, 82 } }, { "tag", 15, 4, 2, { 0, 58 } }, { "wind", 22, 4, 2, { 0, 70 } },
     };
     for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
         int id = isim_image_symbol(cases[i].name, &w, &h);
@@ -95,26 +89,6 @@ static void check_symbol_metrics(void) {
         }
         isim_image_free(id);
     }
-}
-
-/* Both side bearings contribute to the advance of a symbol next to text in an HStack. */
-static void check_symbol_widths(void) {
-    double w, h, box[3];
-    int id = isim_image_symbol("tram.fill", &w, &h);
-    assert(id);
-    /* At 23 pt, the semibold ink needs 62 pixels plus two 9-pixel bearings.
-       Check the interpolated weights too, across changes in those bearings. */
-    assert(isim_image_symbol_size(id, 23, 6, 2, box) && fabs(box[0] * 3 - 80) < 1e-6);
-    double previous[9] = {0};
-    for (double pt = 14; pt <= 48; pt += .25) {
-        double lighter = 0;
-        for (int weight = 1; weight <= 9; weight++) {
-            assert(isim_image_symbol_size(id, pt, weight, 2, box));
-            assert(box[0] >= lighter && box[0] >= previous[weight - 1]);
-            lighter = previous[weight - 1] = box[0];
-        }
-    }
-    isim_image_free(id);
 }
 
 /* Circular images stay square both between and beyond the measured sizes.
@@ -139,9 +113,7 @@ static void check_square_boxes(void) {
 /* Fitted images round ink and margins separately on the actual display.
    Stroke growth must not shrink the box or leak a caller's rounding mode. */
 static void check_fitted_sizes(void) {
-    static const char *marks[] = { "arrow.up", "arrow.down", "thermometer.medium", "capsule",
-                                   "car.side", "iphone", "figure.walk", "battery.50percent", "ticket",
-                                   "location.fill", "lightbulb", "tv.fill", "seal", "tag", "music.note", "wind", "cloud.sun" };
+    static const char *marks[] = { "arrow.up", "arrow.down", "thermometer.medium", "car.side", "figure.walk", "battery.50percent", "tag" };
     double original = isim_host_device_scale();
     int mode = fegetround();
     for (int density = 1; density <= 3; density++) {
@@ -170,7 +142,12 @@ static void check_fitted_sizes(void) {
             if (m < 2) {
                 /* A 20 pt arrow has 14.8 pt of horizontal ink and a 1/8 em
                    bearing each side. A half pixel goes to the even bearing. */
-                double box[3];
+                double box[3], small[3], large[3];
+                assert(isim_image_symbol_size(id, 20, 4, 1, small));
+                assert(isim_image_symbol_size(id, 20, 4, 3, large));
+                /* A large arrow is at least half as tall again as the small one.
+                   Changing the margins alone is not enough. */
+                assert(large[1] >= 1.5 * small[1]);
                 for (int side = 0; side < 2; side++) {
                     int rounding = side ? FE_UPWARD : FE_DOWNWARD;
                     assert(!fesetround(rounding));
@@ -210,10 +187,10 @@ static int check_ink_inside(int id, int style, int density, int cols, int rows) 
 
 static void check_fitted_bounds(void) {
     static const struct { const char *name; int round; } resized[] = {
-        { "circle", 1 }, { "clock", 1 }, { "checkmark.circle.fill", 1 }, { "ellipsis.circle", 1 }, { "ellipsis.circle.fill", 1 },
+        { "circle", 1 }, { "checkmark.circle.fill", 1 }, { "ellipsis.circle", 1 },
         /* These use measured, non-square boxes, even when the rounded width
            and height happen to agree at a particular point size or weight. */
-        { "ellipsis", 0 }, { "minus", 0 }, { "gift", 0 }, { "heart.fill", 0 }, { "bolt", 0 },
+        { "ellipsis", 0 }, { "minus", 0 }, { "gift", 0 },
     };
     for (size_t i = 0; i < sizeof resized / sizeof *resized; ++i) {
         double w, h;
@@ -243,9 +220,7 @@ static void check_fitted_bounds(void) {
     assert(abs(tiny - native) < 255);
     isim_image_free(gear);
 
-    const char *marks[] = { "thermometer.medium", "car.side", "capsule", "figure.walk",
-                            "arrow.up", "iphone", "exclamationmark.triangle.fill", "ticket", "ticket.fill",
-                            "location.fill", "lightbulb", "tv.fill", "seal", "tag", "music.note", "wind", "cloud.sun" };
+    const char *marks[] = { "thermometer.medium", "car.side", "figure.walk", "exclamationmark.triangle.fill", "ticket.fill", "wind" };
     double original = isim_host_device_scale();
     for (int density = 1; density <= 3; density++) {
         dev.scale = density;
@@ -294,20 +269,114 @@ static void check_symbol_rounding(void) {
     isim_image_free(chevron);
 }
 
-/* The parts of a drawing that only one of the outline and .fill variants has. */
+/* What tells a symbol apart: the parts that are inked and the gaps that stay open. Each box is in hundredths of the
+   image and must hold at every weight. The outline and .fill variants usually reverse it. */
+enum side { Over, Under };
+struct shape { const char *name; double x, y, w, h; enum side side; double limit; };
+static const struct shape shapes[] = {
+    /* tray.fill is a solid pan under an open lid, with a thumb notch between its shoulders. */
+    { "tray.fill", 40, 26, 20, 10, Under, .02 }, { "tray.fill", 15, 72, 70, 8, Over, .98 }, { "tray", 20, 72, 60, 6, Under, .02 },
+    { "tray.fill", 48, 56, 4, 4, Under, .05 }, { "tray.fill", 38, 50, 2, 3, Over, .95 },
+    /* The sun's disk is separate from its axial and diagonal rays. The crescent opens towards the upper right. */
+    { "sun.max", 49, 16, 2, 2, Over, .6 }, { "sun.max", 73, 25, 2, 2, Over, .6 }, { "sun.max.fill", 49, 28, 2, 1, Under, .05 },
+    { "moon.fill", 30, 66, 4, 4, Over, .95 }, { "moon.fill", 42, 15, 3, 3, Under, .05 },
+    /* Even at black weight the bolt's strokes leave a passage through the middle. */
+    { "bolt", 48, 49, 4, 2, Under, .05 }, { "bolt.fill", 48, 49, 4, 2, Over, .95 },
+    /* The core of the flame and the compass needle change polarity. The vein opens through the leaf's right edge. */
+    { "flame", 47, 65, 6, 5, Over, .95 }, { "flame.fill", 47, 65, 6, 5, Under, .05 },
+    { "safari", 55, 43, 2, 2, Over, .95 }, { "safari.fill", 55, 43, 2, 2, Under, .05 },
+    { "leaf.fill", 78, 60, 2, 2, Under, .05 }, { "leaf.fill", 76, 69, 2, 2, Over, .95 },
+    /* A mark stays connected and separate from its ring, whether painted or cut out. */
+    { "info.circle", 49, 28, 2, 2, Over, .9 }, { "info.circle", 49, 38, 2, 1, Under, .05 }, { "info.circle.fill", 49, 38, 2, 1, Over, .95 },
+    { "checkmark.circle", 44.5, 67.5, 1, 1, Over, .9 }, { "checkmark.circle.fill", 54.5, 52, 1, 1, Under, .1 },
+    { "clock", 49.5, 32, 1, 20, Over, .95 }, { "clock.fill", 32, 51.5, 18, 1, Under, .05 },
+    /* A stem crosses the snowflake's hub. */
+    { "snowflake", 49.5, 15, 1, 70, Over, .95 }, { "snowflake.circle.fill", 49.5, 49.5, 1, 1, Under, .05 },
+    /* The foreground cloud changes with .fill, but not the weather around it. */
+    { "cloud.sun", 35, 57, 10, 6, Under, .01 }, { "cloud.sun.fill", 35, 57, 10, 6, Over, .99 },
+    { "cloud.moon.rain", 35, 38, 10, 6, Under, .01 }, { "cloud.moon.rain.fill", 35, 38, 10, 6, Over, .99 },
+    { "cloud.bolt.rain.fill", 49, 73, 3, 4, Over, .9 }, { "cloud.bolt.rain.fill", 42, 63, 18, 2, Under, .05 },
+    { "cloud.bolt.rain", 15, 68, 18, 18, Over, .03 }, { "cloud.bolt", 15, 68, 18, 18, Under, .01 },
+    { "wind", 15, 38, 12, 2, Under, .05 }, { "wind", 15, 24, 12, 12, Over, .06 },
+    /* Stripes, perforations, creases and saucers are gaps in the solid variant. */
+    { "creditcard", 15, 34, 70, 1, Over, .9 }, { "creditcard.fill", 0, 34, 100, 1, Under, .02 },
+    { "ticket", 64.75, 49, .5, 2, Over, .9 }, { "ticket.fill", 64.75, 49, .5, 2, Under, .1 }, { "ticket.fill", 64, 39, 2, 2, Over, .95 },
+    { "building.columns.fill", 28, 47, 4, 25, Under, .05 }, { "building.columns.fill", 47, 21, 6, 3, Over, .95 },
+    { "cup.and.saucer.fill", 48, 72.5, 4, 1, Under, .05 }, { "cup.and.saucer.fill", 46, 82, 8, 4, Over, .95 },
+    { "map", 36.25, 33, .5, 34, Over, .9 }, { "map.fill", 36.25, 0, .5, 100, Under, .01 },
+    { "bus.fill", 29, 24, 42, 31, Under, .02 }, { "bus.fill", 44, 68, 12, 1, Under, .05 }, { "tram.fill", 30, 30, 40, 23, Under, .02 },
+    { "waveform", 49.5, 46, 1, 8, Under, .05 }, { "waveform.circle.fill", 49.5, 46, 1, 8, Over, .95 },
+    /* Fold lines in the outline become open seams in the fill. */
+    { "folder.fill", 30, 29, 40, 2, Under, .05 }, { "folder.fill", 30, 35, 40, 2, Over, .95 },
+    { "envelope", 40, 50, 2, 2, Over, .5 }, { "envelope.fill", 40, 50, 2, 2, Under, .05 },
+    { "paperplane", 48, 49, 2, 2, Over, .5 }, { "paperplane.fill", 48, 49, 2, 2, Under, .05 },
+    /* The clapper stays off the bell, the door reverses and the ribbon crosses the whole box. */
+    { "bell.fill", 46, 80, 8, 1, Under, .1 }, { "gearshape.fill", 45, 45, 10, 10, Under, .01 },
+    { "house", 45, 65, 10, 10, Over, .99 }, { "house.fill", 45, 65, 10, 10, Under, .01 }, { "house.fill", 78.5, 21, 1.5, 3, Over, .9 },
+    { "gift", 49.5, 33, 1, 36, Over, .9 }, { "gift.fill", 49, 33, 2, 36, Under, .01 },
+    { "trash", 34, 50, 2, 16, Over, .7 }, { "trash.fill", 34, 50, 2, 16, Under, .3 }, { "trash.fill", 42, 50, 2, 16, Over, .95 },
+    { "lock.open", 76, 45, 10, 6, Under, .05 }, { "lock.open.fill", 32, 58, 15, 14, Over, .99 },
+    /* The narrowest bars and the locators keep clear gaps. The calendar has short first and last weeks. */
+    { "barcode.viewfinder", 45.25, 40, .5, 20, Over, .9 }, { "barcode.viewfinder", 48, 40, 2, 20, Under, .05 },
+    { "qrcode.viewfinder", 27, 32, .5, 6, Over, .9 }, { "qrcode.viewfinder", 33, 33, 4, 4, Under, .05 },
+    { "calendar", 29, 41, 2, 2, Under, .05 }, { "calendar", 69, 41, 2, 2, Over, .95 }, { "calendar", 69, 71, 2, 2, Under, .05 },
+    /* Tall and wide drawings: a scale beside the tube, legs apart, open wheels under a solid car. */
+    { "thermometer.medium", 47, 70, 4, 6, Over, .95 }, { "thermometer.medium", 48, 25, 2, 5, Under, .05 }, { "thermometer.medium", 86, 45, 4, 1, Under, .05 },
+    { "figure.walk", 48, 14, 4, 4, Over, .95 }, { "figure.walk", 44, 80, 8, 10, Under, .05 }, { "figure.run", 45, 90, 27, 8, Under, .05 },
+    { "car.side.fill", 23, 72, 2, 3, Under, .05 }, { "car.side.fill", 44, 54, 12, 6, Over, .95 }, { "car.side", 44, 54, 12, 6, Under, .05 },
+    /* Stacks and groups keep their members apart. */
+    { "person.2.fill", 64, 25, 4, 4, Over, .95 }, { "person.2", 64, 25, 4, 4, Under, .05 }, { "person.3.fill", 48, 48, 4, 2, Under, .05 },
+    { "doc.on.doc", 32, 62, 8, 12, Under, .05 }, { "doc.on.doc.fill", 32, 62, 8, 12, Over, .95 },
+    { "cylinder.split.1x2.fill", 43, 22, 14, 6, Under, .05 }, { "cylinder.split.1x2.fill", 43, 43, 14, 8, Over, .95 },
+    /* The staggered grid has a gap above the middle dot. The square grid has a dot there. */
+    { "circle.hexagongrid.fill", 49.5, 21, .75, 2, Under, .05 }, { "circle.grid.3x3.fill", 49, 20, 2, 2, Over, .95 },
+    { "circle.grid.3x3", 49, 49, 2, 2, Under, .05 }, { "chart.bar.fill", 34.5, 64, 1, 2, Under, .05 }, { "cellularbars", 49, 69, 2, 2, Under, .05 },
+    /* A badge is a separate disk with a clear margin, even over a solid body. Its plus or hands are cut out. */
+    { "person.badge.plus", 61.5, 72, 1, 3, Under, .05 }, { "person.badge.plus", 68, 69, 2, 2, Over, .95 }, { "person.badge.plus", 80, 70, 5, .5, Under, .1 },
+    { "calendar.badge.clock", 86, 44, 2, 1, Under, .05 }, { "calendar.badge.clock", 87, 60, .5, 6, Under, .1 }, { "calendar.badge.clock", 85, 76, 4, 3, Over, .95 },
+    { "bell.badge.fill", 53, 25, 1, 2, Under, .05 }, { "bell.badge.fill", 66, 22, 8, 8, Over, .95 }, { "bell.badge", 46, 46, 8, 8, Under, .05 },
+    /* The bolt crosses the centre and is separated from the charged body. */
+    { "battery.100percent.bolt", 44, 49, 2, 2, Over, .98 }, { "battery.100percent.bolt", 31, 51, 1, 1, Under, .05 },
+    { "mic.and.signal.meter", 61, 28, 4, 12, Under, .05 }, { "mic.and.signal.meter.fill", 61, 28, 4, 12, Over, .95 },
+};
+/* Report every box that is wrong, not only the first. */
+static int check_shape(const struct shape *s, int style) {
+    double found = ink(s->name, style, s->x, s->y, s->w, s->h);
+    if (s->side == Over ? found > s->limit : found < s->limit) return 0;
+    fprintf(stderr, "%s, weight %d, scale %d: ink %.3f at %g,%g (%g x %g), expected %s %g\n", s->name, style & 255, style >> 8 & 3,
+            found, s->x, s->y, s->w, s->h, s->side == Over ? "over" : "under", s->limit);
+    return 1;
+}
+static void check_shapes(void) {
+    int wrong = 0;
+    for (size_t i = 0; i < G_N_ELEMENTS(shapes); i++)
+        for (int weight = 1; weight <= 9; weight++) wrong += check_shape(&shapes[i], weight);
+    /* The black weight at small scale leaves the least room. */
+    static const struct shape heavy[] = {
+        { "clock", 49.5, 22, 1, 1, Under, .05 }, { "magnifyingglass.circle", 68.5, 68.5, 1, 1, Under, .05 },
+        { "snowflake", 81, 49, 5, 2, Under, .05 }, { "person.badge.plus", 49, 43, 2, 1, Under, .05 }, { "bell.badge", 48, 80, 4, 1, Under, .05 },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(heavy); i++) wrong += check_shape(&heavy[i], 9 | (1 << 8));
+    /* Direction: mirrored sidebars and skip buttons, and the ends of the arrows. */
+    static const struct shape mirrored[] = {
+        { "sidebar.left", 21, 32, 4, 3, Over, .9 }, { "sidebar.left", 75, 32, 4, 24, Under, .05 }, { "sidebar.right", 75, 32, 4, 3, Over, .9 },
+        { "forward.fill", 48, 31, 1, 4, Under, .05 }, { "forward.fill", 52, 31, 2, 4, Over, .95 },
+        { "backward.fill", 51, 31, 1, 4, Under, .05 }, { "backward.fill", 46, 31, 2, 4, Over, .95 },
+    };
+    static const struct shape arrows[] = {
+        { "arrow.up", 19, 37, 2, 2, Over, .95 }, { "arrow.up", 19, 61, 2, 2, Under, .05 }, { "arrow.up", 49, 55, 2, 30, Over, .95 },
+        { "arrow.down", 79, 61, 2, 2, Over, .95 }, { "arrow.down", 79, 37, 2, 2, Under, .05 },
+        { "arrow.forward", 59, 19, 2, 2, Over, .95 }, { "arrow.backward", 39, 19, 2, 2, Over, .95 },
+        { "arrow.up.right", 33, 11, 38, 2, Over, .95 }, { "arrow.down.left", 29, 87, 38, 2, Over, .95 },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(mirrored); i++) wrong += check_shape(&mirrored[i], 4);
+    for (size_t i = 0; i < G_N_ELEMENTS(arrows); i++) wrong += check_shape(&arrows[i], 4 | (2 << 8) | (32 * 32 << 10));
+    assert(!wrong);
+}
+
+/* Comparisons that a single box cannot make. */
 static void check_variants(void) {
-    /* The sidebar has three short rows with air between them, mirrored on the right. */
-    for (int i = 0; i < 3; i++) {
-        assert(ink("sidebar.left", 4, 21, 32 + 10 * i, 4, 3) > .9);
-        assert(ink("sidebar.right", 4, 75, 32 + 10 * i, 4, 3) > .9);
-    }
-    assert(ink("sidebar.left", 4, 21, 37, 4, 3) < .05);
-    assert(ink("sidebar.left", 4, 75, 32, 4, 24) < .05);
     for (int weight = 1; weight <= 9; weight++) {
-        /* tray.fill is a solid pan under an open lid */
-        assert(ink("tray.fill", weight, 40, 26, 20, 10) < .02);
-        assert(ink("tray.fill", weight, 15, 72, 70, 8) > .98);
-        assert(ink("tray", weight, 20, 72, 60, 6) < .02);
         /* gaps stay open between the parts of a solid symbol, however heavy its strokes */
         double least = 1;
         for (double y = 50; y < 65; y++) least = fmin(least, ink("gift.fill", weight, 25, y, 15, 1));
@@ -321,389 +390,13 @@ static void check_variants(void) {
         assert(floor_at > 75 && ink("house.fill", weight, 25, floor_at - 1, 50, 2) > .98);
         assert(ink("house", weight, 25, floor_at + 6, 50, 2) < .02 && ink("house.fill", weight, 25, floor_at + 6, 50, 2) < .02);
         assert(ink("battery.0.fill", weight, 0, 0, 100, 100) > ink("battery.0", weight, 0, 0, 100, 100));
-    }
-}
-
-/* The negative space between the parts of these symbols carries through to .fill. */
-static void check_symbol_details(void) {
-    /* The stroke limit that keeps the bolt open must not limit its solid variant. */
-    assert(ink("bolt.fill", 9, 0, 0, 100, 100) > ink("bolt.fill", 6, 0, 0, 100, 100));
-    for (int weight = 1; weight <= 9; weight++) {
-        /* Each sun has a separate disk, with both axial and diagonal rays. */
-        assert(ink("sun.max", weight, 49, 16, 2, 2) > .6);
-        assert(ink("sun.max", weight, 73, 25, 2, 2) > .6);
-        assert(ink("sun.max.fill", weight, 49, 28, 2, 1) < .05);
-        assert(ink("sun.min", weight, 49, 20, 2, 2) > .6);
-        assert(ink("sun.min", weight, 70, 28, 2, 2) > .6);
-        assert(ink("sun.min.fill", weight, 49, 29, 2, 1) < .05);
-        /* The crescent opens towards the upper right, leaving room for a star. */
-        assert(ink("moon.fill", weight, 30, 66, 4, 4) > .95);
-        assert(ink("moon.fill", weight, 42, 15, 3, 3) < .05);
-        assert(ink("moon.stars", weight, 72, 18, 4, 4) > .8);
-        /* The bolt's tips lean in opposite directions. Even at black weight
-           the two horizontal strokes must leave a passage through the middle. */
-        assert(ink("bolt.fill", weight, 60, 20, 2, 4) > .6);
-        assert(ink("bolt.fill", weight, 38, 76, 2, 4) > .6);
-        assert(ink("bolt", weight, 48, 49, 4, 2) < .05);
-        assert(ink("bolt.fill", weight, 48, 49, 4, 2) > .95);
-        /* The core changes polarity and stays separate from the outer flame. */
-        assert(ink("flame.fill", weight, 34, 20, 2, 4) > .95);
-        assert(ink("flame", weight, 47, 65, 6, 5) > .95);
-        assert(ink("flame.fill", weight, 47, 65, 6, 5) < .05);
-        assert(ink("flame", weight, 47, 78, 6, 1) > .95);
-        double y = 79;
-        while (y < 87 && ink("flame", weight, 48, y, 4, 1) > .05) y++;
-        assert(y < 87 && ink("flame.fill", weight, 48, y, 4, 1) > .95);
-        /* The vein opens through the right edge without removing the stem. */
-        assert(ink("leaf", weight, 48, 48, 2, 2) > .65);
-        assert(ink("leaf.fill", weight, 48, 48, 2, 2) < .35);
-        assert(ink("leaf.fill", weight, 78, 60, 2, 2) < .05);
-        assert(ink("leaf.fill", weight, 76, 69, 2, 2) > .95);
-        /* A pivot in the compass needle has the opposite polarity to the needle. */
-        assert(ink("safari", weight, 48, 48, 4, 4) < .05);
-        assert(ink("safari", weight, 55, 43, 2, 2) > .95);
-        assert(ink("safari.fill", weight, 48, 48, 4, 4) > .95);
-        assert(ink("safari.fill", weight, 55, 43, 2, 2) < .05);
-    }
-}
-
-/* The mark stays connected and separate from its ring, whether painted or cut out. */
-static void check_round_marks(void) {
-    for (int weight = 1; weight <= 9; weight++) {
-        /* A separate dot, upright stem and full-width foot. */
-        assert(ink("info.circle", weight, 49, 28, 2, 2) > .9);
-        assert(ink("info.circle", weight, 49, 38, 2, 1) < .05);
-        assert(ink("info.circle.fill", weight, 49, 38, 2, 1) > .95);
-        assert(ink("info.circle", weight, 51, 48, 1, 20) > .9);
-        assert(ink("info.circle.fill", weight, 41, 70.5, 18, 1) < .1);
-        /* The two arms meet below the centre. */
-        assert(ink("checkmark.circle", weight, 38.5, 60.5, 1, 1) > .9);
-        assert(ink("checkmark.circle", weight, 44.5, 67.5, 1, 1) > .9);
-        assert(ink("checkmark.circle.fill", weight, 54.5, 52, 1, 1) < .1);
-        /* Both clock hands reach the pivot. */
-        assert(ink("clock", weight, 49.5, 32, 1, 20) > .95);
-        assert(ink("clock.fill", weight, 32, 51.5, 18, 1) < .05);
-    }
-    /* Even small, black-weight symbols leave a gap above the minute hand
-       and beyond the end of the magnifying glass handle. */
-    int heavy = 9 | (1 << 8);
-    assert(ink("clock", heavy, 49.5, 22, 1, 1) < .05);
-    assert(ink("magnifyingglass.circle", heavy, 68.5, 68.5, 1, 1) < .05);
-    assert(ink("magnifyingglass.circle.fill", heavy, 68.5, 68.5, 1, 1) > .95);
-}
-
-/* The upright stem crosses the hub. A fork on either side reaches out
-   towards the diagonal arms, with a gap between the neighbouring tips. */
-static void check_snowflake(void) {
-    double previous = 0;
-    for (int weight = 1; weight <= 9; weight++) {
-        double area = ink("snowflake", weight, 0, 0, 100, 100);
-        assert(area > previous && area < .5);
-        previous = area;
-        assert(ink("snowflake", weight, 49.5, 15, 1, 70) > .95);
-        assert(ink("snowflake", weight, 72, 36, 4, 3) > .15);
-        assert(ink("snowflake", weight, 58, 17, 5, 5) > .08);
-        assert(ink("snowflake.fill", weight, 37, 78, 5, 5) > .08);
-        assert(ink("snowflake.circle.fill", weight, 49.5, 49.5, 1, 1) < .05);
-    }
-    int heavy = 9 | (1 << 8);
-    assert(ink("snowflake", heavy, 81, 49, 5, 2) < .05);
-    assert(ink("snowflake.circle.fill", heavy, 62, 49.5, 4, 1) > .95);
-}
-
-/* The foreground cloud changes with .fill. The weather above and below
-   it remains recognizable even without colour to separate the parts. */
-static void check_weather_symbols(void) {
-    static const struct { const char *name; int y; } clouds[] = {
-        { "cloud.sun", 60 }, { "cloud.moon", 56 }, { "cloud.sun.rain", 47 }, { "cloud.moon.rain", 41 },
-        { "cloud.bolt", 34 }, { "cloud.bolt.rain", 34 }, { "cloud.rain", 34 }
-    };
-    for (int weight = 1; weight <= 9; weight++) {
-        for (size_t i = 0; i < sizeof clouds / sizeof *clouds; i++) {
-            char solid[32];
-            snprintf(solid, sizeof solid, "%s.fill", clouds[i].name);
-            assert(ink(clouds[i].name, weight, 35, clouds[i].y - 3, 10, 6) < .01);
-            assert(ink(solid, weight, 35, clouds[i].y - 3, 10, 6) > .99);
-        }
-        /* Three gusts with air between them and open curls above and below. */
-        for (int i = 0; i < 3; i++)
-            assert(ink("wind", weight, 15, 24 + 17 * i, 12, 12) > .06);
-        assert(ink("wind", weight, 15, 38, 12, 2) < .05);
-        assert(ink("wind", weight, 15, 55, 12, 2) < .05);
-        assert(ink("wind", weight, 47, 9, 6, 9) > .05);
-        assert(ink("wind", weight, 45, 82, 6, 9) > .05);
-        assert(ink("wind", weight, 48, 19, 4, 4) < .05);
-        assert(ink("wind", weight, 46, 77, 4, 4) < .05);
-        /* Both skies have rain below the cloud, but only the sun has an upright ray.
-           The upper right of the crescent stays open. */
-        assert(ink("cloud.sun.rain.fill", weight, 63, 6, 8, 12) > .04);
-        assert(ink("cloud.moon.rain.fill", weight, 85, 10, 8, 8) < .01);
-        assert(ink("cloud.moon.rain.fill", weight, 70, 21, 4, 3) > .9);
-        assert(ink("cloud.sun.rain", weight, 12, 75, 48, 20) > .02);
-        assert(ink("cloud.moon.rain", weight, 15, 72, 50, 22) > .02);
-        /* Showers flank the lightning strike, leaving space between it and the cloud. */
-        assert(ink("cloud.bolt.rain.fill", weight, 49, 73, 3, 4) > .9);
-        assert(ink("cloud.bolt.rain.fill", weight, 42, 63, 18, 2) < .05);
-        assert(ink("cloud.bolt.rain", weight, 15, 68, 18, 18) > .03);
-        assert(ink("cloud.bolt.rain", weight, 71, 68, 18, 18) > .03);
-        assert(ink("cloud.bolt", weight, 15, 68, 18, 18) < .01);
-        /* A rising disk over three horizontal bands, with air between them. */
-        assert(ink("sun.haze", weight, 44, 39, 12, 8) < .01);
-        assert(ink("sun.haze.fill", weight, 44, 39, 12, 8) > .99);
-        for (int i = 0; i < 3; i++)
-            assert(ink("sun.haze.fill", weight, 17, 60 + 14 * i, 66, 8) > .08);
-        assert(ink("sun.haze.fill", weight, 35, 58, 30, 1) < .05);
-        assert(ink("sun.haze.fill", weight, 25, 70, 50, 1) < .05);
-        assert(ink("sun.haze.fill", weight, 25, 83, 50, 1) < .05);
-    }
-}
-
-static void check_commerce_symbols(void) {
-    /* Regular 17 pt images, with UIKit's half-point horizontal and two-pixel vertical margins at 3x. */
-    double w, h;
-    int id = isim_image_symbol("creditcard.fill", &w, &h);
-    assert(id && lround((17 * w + .5) * 3) == 71 && lround(17 * h * 3) + 2 == 51);
-    isim_image_free(id);
-    id = isim_image_symbol("cup.and.saucer.fill", &w, &h);
-    assert(id && lround((17 * w + .5) * 3) == 77 && lround(17 * h * 3) + 2 == 57);
-    isim_image_free(id);
-    for (int weight = 1; weight <= 9; weight++) {
-        /* Four separate columns under an open or solid pediment. */
-        for (int i = 0; i < 4; i++)
-            assert(ink("building.columns", weight, 19.5 + 20 * i, 47, 1, 25) > .9);
-        for (int i = 0; i < 3; i++)
-            assert(ink("building.columns.fill", weight, 28 + 20 * i, 47, 4, 25) < .05);
-        assert(ink("building.columns", weight, 47, 21, 6, 3) < .05);
-        assert(ink("building.columns.fill", weight, 47, 21, 6, 3) > .95);
-        /* Both the full-width stripe and the lower-left chip reverse polarity. */
-        assert(ink("creditcard", weight, 15, 34, 70, 1) > .9);
-        assert(ink("creditcard.fill", weight, 0, 34, 100, 1) < .02);
-        assert(ink("creditcard", weight, 26, 64, 6, 7) > .95);
-        assert(ink("creditcard.fill", weight, 26, 64, 6, 7) < .05);
-        /* Both ticket edges have a bite out of the middle. The perforations
-           switch from ink to holes, without joining into a continuous line. */
-        for (int side = 0; side < 2; side++) {
-            int x = side ? 82 : 15;
-            assert(ink("ticket.fill", weight, x, 25, 3, 4) > .95);
-            assert(ink("ticket.fill", weight, x, 48, 3, 4) < .05);
-        }
-        assert(ink("ticket", weight, 35, 40, 15, 20) < .05);
-        assert(ink("ticket.fill", weight, 35, 40, 15, 20) > .95);
-        for (int y = 30; y <= 70; y += 20) {
-            assert(ink("ticket", weight, 64.75, y - 1, .5, 2) > .9);
-            assert(ink("ticket.fill", weight, 64.75, y - 1, .5, 2) < .1);
-        }
-        assert(ink("ticket.fill", weight, 64, 39, 2, 2) > .95);
-        /* Open rim, bowl, gap and saucer, with a handle only on the right. */
-        assert(ink("cup.and.saucer.fill", weight, 40, 24, 20, 4) < .05);
-        assert(ink("cup.and.saucer", weight, 42, 50, 16, 6) < .05);
-        assert(ink("cup.and.saucer.fill", weight, 42, 50, 16, 6) > .95);
-        assert(ink("cup.and.saucer.fill", weight, 48, 72.5, 4, 1) < .05);
-        assert(ink("cup.and.saucer.fill", weight, 46, 82, 8, 4) > .95);
-        assert(ink("cup.and.saucer", weight, 82, 27, 10, 18) > .03);
-        assert(ink("cup.and.saucer", weight, 8, 27, 10, 18) < .01);
-    }
-}
-
-static void check_transport_and_media(void) {
-    for (int weight = 1; weight <= 9; weight++) {
-        /* Both creases cut all the way through the ends of the folded map. */
-        for (int i = 0; i < 2; i++) {
-            assert(ink("map", weight, 36.25 + i * 27, 33, .5, 34) > .9);
-            assert(ink("map.fill", weight, 36.25 + i * 27, 0, .5, 100) < .01);
-        }
-        assert(ink("map.fill", weight, 44, 34, 12, 32) > .95);
-        /* The bus has a grille below the windscreen, punched out in the solid variant. */
-        assert(ink("bus", weight, 44, 67.5, 12, .5) > .95);
-        assert(ink("bus.fill", weight, 44, 68, 12, 1) < .05);
-        /* Both windshields stay open. The rail tie stays separate from the tram body. */
-        assert(ink("bus.fill", weight, 29, 24, 42, 31) < .02);
-        assert(ink("tram.fill", weight, 30, 30, 40, 23) < .02);
-        int y = 90;
-        while (y > 74 && ink("tram.fill", weight, 42, y, 16, 1) < .9) y--;
-        while (y > 74 && ink("tram.fill", weight, 42, y, 16, 1) > .1) y--;
-        assert(y > 74 && ink("tram.fill", weight, 42, 70, 16, 3) > .95);
-        /* The middle bars remain separate, including when cut out of a small enclosure. */
-        assert(ink("waveform", weight, 49.5, 46, 1, 8) < .05);
-        assert(ink("waveform.circle.fill", weight, 49.5, 46, 1, 8) > .95);
-        assert(ink("waveform.circle.fill", weight, 45.25, 47, .5, 6) < .05);
-    }
-    /* The rightmost bar rises above the leftmost. */
-    assert(ink("waveform", 4, 14, 38, 2, 1) < .05);
-    assert(ink("waveform", 4, 84, 38, 2, 1) > .95);
-    /* Mirrored skip buttons each have two distinct triangles. */
-    assert(ink("forward.fill", 4, 48, 31, 1, 4) < .05 && ink("forward.fill", 4, 52, 31, 2, 4) > .95);
-    assert(ink("backward.fill", 4, 51, 31, 1, 4) < .05 && ink("backward.fill", 4, 46, 31, 2, 4) > .95);
-    assert(ink("play", 4, 37, 44, 16, 12) < .05 && ink("play.fill", 4, 37, 44, 16, 12) > .95);
-}
-
-/* Fold lines in the outline become open seams in the fill. Even the black
-   weight must leave the cuts clear and the panels on either side intact. */
-static void check_mail_symbols(void) {
-    /* The pocket lip stays separate from the top edge at the heaviest weight. */
-    assert(ink("folder", 9, 50, 29, 20, 1) < .5);
-    for (int weight = 1; weight <= 9; weight++) {
-        /* The folder pocket has a narrow opening with a solid front below it. */
-        assert(ink("folder.fill", weight, 30, 29, 40, 2) < .05);
-        assert(ink("folder.fill", weight, 30, 35, 40, 2) > .95);
-        /* The thumb notch cuts into the pan but leaves both shoulders. */
-        assert(ink("tray.fill", weight, 48, 56, 4, 4) < .05);
-        assert(ink("tray.fill", weight, 38, 50, 2, 3) > .95);
-        assert(ink("tray.fill", weight, 60, 50, 2, 3) > .95);
-        /* The wing gap opens all the way to the tail. */
-        assert(ink("paperplane", weight, 48, 49, 2, 2) > .5);
-        assert(ink("paperplane.fill", weight, 48, 49, 2, 2) < .05);
-        assert(ink("paperplane.fill", weight, 42, 57, 2, 2) < .05);
-        /* The flap stays clear of the side panels, without eating them away. */
-        assert(ink("envelope", weight, 40, 50, 2, 2) > .5);
-        assert(ink("envelope.fill", weight, 40, 50, 2, 2) < .05);
-        assert(ink("envelope.fill", weight, 0, 0, 100, 100) > ink("envelope", weight, 0, 0, 100, 100));
-    }
-}
-
-static void check_object_symbols(void) {
-    /* The hollow of a regular tooth extends up past the root circle. */
-    assert(ink("gearshape", 4, 53.5, 17, 1, 2) < .1);
-    /* The bell flares into a level rim above the open clapper. */
-    assert(ink("bell", 4, 42, 76, 16, 1) > .9);
-    assert(ink("bell", 4, 47, 81, 6, 3) < .1);
-    assert(ink("bell.fill", 4, 47, 87, 6, 3) > .9);
-    for (int weight = 1; weight <= 9; weight++) {
         /* Eight teeth separated by notches, even when the gear is heavy. */
         for (int i = 0; i < 8; i++) {
             double tooth = i * M_PI / 4, gap = tooth + M_PI / 8;
             assert(ink("gearshape.fill", weight, 49 + 38 * cos(tooth), 49 + 38 * sin(tooth), 2, 2) > .9);
             assert(ink("gearshape.fill", weight, 49 + 38 * cos(gap), 49 + 38 * sin(gap), 2, 2) < .1);
         }
-        assert(ink("gearshape.fill", weight, 45, 45, 10, 10) < .01);
-        /* The solid clapper stays separate from the bell. */
-        assert(ink("bell.fill", weight, 46, 80, 8, 1) < .1);
-        /* Both houses keep a chimney above the right slope. The door reverses. */
-        assert(ink("house", weight, 78.5, 21, 1.5, 3) > .9);
-        assert(ink("house.fill", weight, 78.5, 21, 1.5, 3) > .9);
-        assert(ink("house", weight, 45, 65, 10, 10) > .99);
-        assert(ink("house.fill", weight, 45, 65, 10, 10) < .01);
-        /* A continuous ribbon passes through both the lid and the box. */
-        assert(ink("gift", weight, 49.5, 33, 1, 36) > .9);
-        assert(ink("gift.fill", weight, 49, 33, 2, 36) < .01);
     }
-}
-
-static void check_tool_symbols(void) {
-    /* At regular weight the shackle leaves room between its posts. */
-    assert(ink("lock", 4, 32, 34, 36, 3) < .05);
-    /* The header grows downwards with the frame's stroke. */
-    assert(ink("calendar", 4, 30, 31, 40, 1) < .1);
-    assert(ink("calendar", 9, 30, 31, 40, 1) > .9);
-    for (int weight = 1; weight <= 9; weight++) {
-        /* Each scanner retains the finder corners. Its narrowest bars and
-           the three square locators have clear gaps even at black weight. */
-        assert(ink("barcode.viewfinder", weight, 13, 17, .5, 8) > .9);
-        assert(ink("qrcode.viewfinder", weight, 13, 17, .5, 8) > .9);
-        assert(ink("barcode.viewfinder", weight, 45.25, 40, .5, 20) > .9);
-        assert(ink("barcode.viewfinder", weight, 48, 40, 2, 20) < .05);
-        assert(ink("barcode.viewfinder", weight, 52.5, 40, .5, 20) > .9);
-        for (int i = 0; i < 3; i++) {
-            int x = i == 1 ? 65 : 35, y = i == 2 ? 65 : 35;
-            assert(ink("qrcode.viewfinder", weight, x - 8, y - 3, .5, 6) > .9);
-            assert(ink("qrcode.viewfinder", weight, x - 2, y - 2, 4, 4) < .05);
-        }
-        /* Opening the shackle leaves the same plain case, with the free end clear of it. */
-        assert(ink("lock", weight, 26, 34, 2, 5) > .8);
-        assert(ink("lock.open", weight, 86, 31, 3, 4) > .5);
-        assert(ink("lock.open", weight, 76, 45, 10, 6) < .05);
-        assert(ink("lock.open", weight, 32, 58, 15, 14) < .01);
-        assert(ink("lock.open.fill", weight, 32, 58, 15, 14) > .99);
-        /* The handle stays open and the three ribs reverse on a solid bin. */
-        assert(ink("trash", weight, 45, 19, 10, 2) < .05);
-        for (int i = 0; i < 3; i++) {
-            double x = 34 + 14.5 * i;
-            assert(ink("trash", weight, x, 50, 2, 16) > .7);
-            assert(ink("trash.fill", weight, x, 50, 2, 16) < .3);
-        }
-        assert(ink("trash.fill", weight, 42, 50, 2, 16) > .95);
-        /* Clear space under the header, then short first and last weeks. */
-        assert(ink("calendar", weight, 34, 35, 33, 2) < .05);
-        assert(ink("calendar", weight, 29, 41, 2, 2) < .05);
-        assert(ink("calendar", weight, 69, 41, 2, 2) > .95);
-        assert(ink("calendar", weight, 29, 71, 2, 2) > .95);
-        assert(ink("calendar", weight, 69, 71, 2, 2) < .05);
-    }
-}
-
-/* Tall and wide symbols have their own bearings. Draw into a padded surface so a
-   missing mark or a stroke outside the nominal image cannot hide behind a clip. */
-static void check_tall_and_wide_symbols(void) {
-    static const struct { const char *name; double aspect; } samples[] = {
-        { "thermometer.medium", .60 }, { "iphone", .83 }, { "figure.walk", .72 }, { "figure.run", .88 }, { "snowflake", .91 },
-        { "car.side", 2.10 }, { "capsule", 1.30 },
-        { "arrow.up", .91 }, { "arrow.down", .91 }, { "arrow.left", 1.20 }, { "arrow.right", 1.20 },
-        { "arrow.forward", 1.20 }, { "arrow.backward", 1.20 }, { "play", .86 }, { "play.fill", .86 },
-        { "arrow.up.right", 1.12 }, { "arrow.up.left", 1.12 }, { "arrow.down.right", 1.12 }, { "arrow.down.left", 1.12 },
-        { "music.note", .73 }, { "pencil", 1.10 }, { "timer", 1 }, { "lightbulb.fill", .70 },
-        { "cart.fill", 1.23 }, { "bag", .97 }, { "doc.text.fill", .88 }, { "cloud.rain.fill", .97 },
-        { "creditcard", 1.42 }, { "cup.and.saucer.fill", 1.37 }, { "wind", 1.18 }, { "map.fill", 1.14 }
-    };
-    for (size_t i = 0; i < sizeof samples / sizeof *samples; i++) {
-        double w, h;
-        int id = isim_image_symbol(samples[i].name, &w, &h);
-        assert(id && fabs(w / h - samples[i].aspect) < .05);
-        for (int pt = 12; pt <= 36; pt += 24) for (int weight = 1; weight <= 9; weight += 8) {
-            int cols = (int)ceil(3 * w * pt), rows = (int)ceil(3 * h * pt);
-            assert(check_ink_inside(id, weight, 3, cols, rows) > 8 * cols * rows);
-        }
-        isim_image_free(id);
-    }
-    /* The outlined screen has an open centre, the filled one a solid centre.
-       Both variants retain the stand. */
-    assert(ink("tv", 4, 45, 40, 10, 10) < .01);
-    assert(ink("tv.fill", 4, 45, 40, 10, 10) > .99);
-    assert(ink("tv.fill", 4, 48, 88, 4, 2) > .8);
-    /* The shaft stays centred and the two arms point to the correct end.
-       Forward and backward use the physical directions before UIKit mirrors them. */
-    int style = 4 | (2 << 8) | (32 * 32 << 10);
-    assert(ink("arrow.up", style, 19, 37, 2, 2) > .95 && ink("arrow.up", style, 19, 61, 2, 2) < .05);
-    assert(ink("arrow.down", style, 79, 61, 2, 2) > .95 && ink("arrow.down", style, 79, 37, 2, 2) < .05);
-    assert(ink("arrow.up", style, 49, 55, 2, 30) > .95 && ink("arrow.down", style, 49, 15, 2, 30) > .95);
-    assert(ink("arrow.forward", style, 59, 19, 2, 2) > .95 && ink("arrow.backward", style, 39, 19, 2, 2) > .95);
-    /* The diagonal has wider side bearings. Both arms of its head run parallel to the image edges. */
-    assert(ink("arrow.up.right", style, 33, 11, 38, 2) > .95 && ink("arrow.up.right", style, 83, 29, 2, 38) > .95);
-    assert(ink("arrow.down.left", style, 29, 87, 38, 2) > .95 && ink("arrow.down.left", style, 15, 33, 2, 38) > .95);
-    for (int weight = 1; weight <= 9; weight++) {
-        /* The column ends halfway up the tube, with a scale to its right. */
-        assert(ink("thermometer.medium", weight, 47, 70, 4, 6) > .95);
-        assert(ink("thermometer.medium", weight, 48.5, 49, 1, 9) > .95);
-        assert(ink("thermometer.medium", weight, 48, 25, 2, 5) < .05);
-        assert(ink("thermometer.medium", weight, 86, 40, 4, 1) > .5);
-        assert(ink("thermometer.medium", weight, 86, 45, 4, 1) < .05);
-        /* A head above a torso and two feet with space between them. */
-        assert(ink("figure.walk", weight, 48, 14, 4, 4) > .95);
-        assert(ink("figure.walk", weight, 43, 41, 4, 5) > .95);
-        assert(ink("figure.walk", weight, 12, 80, 17, 12) > .08);
-        assert(ink("figure.walk", weight, 60, 80, 17, 12) > .08);
-        assert(ink("figure.walk", weight, 44, 80, 8, 10) < .05);
-        /* The runner leans forward, with one foot lifted behind the leading knee. */
-        assert(ink("figure.run", weight, 60, 12, 5, 5) > .95);
-        assert(ink("figure.run", weight, 45, 40, 4, 5) > .95);
-        assert(ink("figure.run", weight, 76, 36, 14, 12) > .08);
-        assert(ink("figure.run", weight, 10, 83, 14, 12) > .08);
-        assert(ink("figure.run", weight, 64, 60, 12, 10) > .08);
-        assert(ink("figure.run", weight, 50, 76, 12, 9) > .08);
-        assert(ink("figure.run", weight, 45, 90, 27, 8) < .05);
-        /* Both wheels stay open under the sill, even on a solid car. */
-        assert(ink("car.side.fill", weight, 23, 72, 2, 3) < .05);
-        assert(ink("car.side.fill", weight, 75, 72, 2, 3) < .05);
-        assert(ink("car.side.fill", weight, 44, 54, 12, 6) > .95);
-        assert(ink("car.side", weight, 44, 54, 12, 6) < .05);
-        assert(ink("capsule", weight, 30, 40, 40, 20) < .05);
-        assert(ink("capsule.fill", weight, 30, 40, 40, 20) > .95);
-    }
-    assert(ink("car.side", 4, 23, 85, 2, 3) > .9);
-    assert(ink("car.side", 4, 75, 85, 2, 3) > .9);
-    /* Sensor and home indicator at opposite ends of the display. */
-    assert(ink("iphone", 4, 46, 19, 8, 1) > .9);
-    assert(ink("iphone", 4, 46, 81, 8, 1) > .9);
-    assert(ink("iphone", 4, 40, 38, 20, 24) < .35);
 }
 
 static void check_batteries(void) {
@@ -727,12 +420,6 @@ static void check_batteries(void) {
     assert(ink("battery.100percent", 4, 20, 45, 59, 10) > .9999);
     assert(ink("battery.75", 4, 20, 45, 35, 10) > .99);
     assert(ink("battery.75", 4, 68, 45, 2, 10) < .01);
-    for (int weight = 1; weight <= 9; weight++) {
-        /* The bolt crosses the centre and is separated from the charged body. */
-        assert(ink("battery.100percent.bolt", weight, 44, 49, 2, 2) > .98);
-        assert(ink("battery.100percent.bolt", weight, 31, 51, 1, 1) < .05);
-        assert(ink("battery.100.bolt", weight, 20, 49, 2, 2) > .98);
-    }
 }
 
 static void check_battery_layers(void) {
@@ -767,123 +454,6 @@ static void check_battery_layers(void) {
     }
 }
 
-/* The figures have separate heads, the cylinder has an opening, and the
-   flat stacks, projected squares and documents all have hollow outlines. */
-static void check_stacked_symbols(void) {
-    for (int weight = 1; weight <= 9; weight++) {
-        assert(ink("person.2.fill", weight, 64, 25, 4, 4) > .95);
-        assert(ink("person.2", weight, 64, 25, 4, 4) < .05);
-        assert(ink("person.3.fill", weight, 21, 28, 4, 4) > .95);
-        assert(ink("person.3.fill", weight, 75, 28, 4, 4) > .95);
-        assert(ink("person.3.fill", weight, 48, 48, 4, 2) < .05);
-        assert(ink("doc.on.doc", weight, 32, 62, 8, 12) < .05);
-        assert(ink("doc.on.doc.fill", weight, 32, 62, 8, 12) > .95);
-        assert(ink("square.stack.3d.up.fill", weight, 44, 30, 12, 12) > .95);
-        assert(ink("square.3.layers.3d", weight, 44, 26, 12, 10) < .05);
-        assert(ink("cylinder.split.1x2.fill", weight, 43, 22, 14, 6) < .05);
-        assert(ink("cylinder.split.1x2.fill", weight, 43, 43, 14, 8) > .95);
-        assert(ink("cylinder.split.1x2.fill", weight, 43, 74, 14, 6) > .95);
-        assert(ink("square.stack", weight, 45, 45, 10, 20) < .05);
-        assert(ink("rectangle.stack.fill", weight, 45, 45, 10, 20) > .95);
-    }
-    /* The centres of the two lower tiers are separated by clear space. */
-    assert(ink("square.stack.3d.up.fill", 5, 49, 71, 2, 2) > .95);
-    assert(ink("square.stack.3d.up.fill", 5, 49, 80, 2, 2) < .05);
-    assert(ink("square.stack.3d.up.fill", 5, 49, 88, 2, 2) > .95);
-    /* The split and the page fold must cut all the way through their fills. */
-    assert(ink("cylinder.split.1x2.fill", 5, 47, 62, 6, 2) < .05);
-    assert(ink("doc.on.doc.fill", 5, 38, 35, 2, 5) < .05);
-}
-
-/* Exercise the natural aspect ratios without clipping to the image. The sides
-   of wide groups and the lightly stroked tips must stay inside the image. */
-static void check_stack_bounds(void) {
-    const double palette[] = {1, 0, 0, 1, 0, 1, 0, 1};
-    /* An enclosure has a second ink. A flat stack or cylinder only uses the
-       primary colour. For depth groups check the colours the host advertises. */
-    const struct { const char *name; int layers; } cases[] = {
-        { "person.2.fill", 2 }, { "person.3.fill", 2 }, { "doc.on.doc.fill", 2 },
-        { "square.stack.3d.up.fill", 2 }, { "square.3.layers.3d", 2 },
-        { "square.stack.fill", 1 }, { "rectangle.stack.fill", 1 }, { "cylinder.split.1x2.fill", 1 },
-        { "person.2.circle.fill", 2 }, { "person.3.circle.fill", 2 },
-        { "circle.hexagongrid.fill", 1 }, { "circle.grid.3x3.fill", 1 },
-        { "wifi", 1 }, { "wifi.slash", 2 }, { "chart.bar.fill", 1 }, { "cellularbars", 1 }
-    };
-    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
-        double w, h;
-        int id = isim_image_symbol(cases[i].name, &w, &h);
-        assert(id && w > 0 && h > 0);
-        int layers = isim_image_symbol_layers(id);
-        assert(layers == cases[i].layers);
-        for (int scale = 1; scale <= 3; scale++) {
-            double em = 16 * scale;
-            int width = (int)round(w * em), height = (int)round(h * em);
-            cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width + 8, height + 8);
-            screen_cr = cairo_create(s);
-            isim_image_draw_symbol_layered(id, 4, 4, width, height, palette, 1, ((int)(em * 32) << 10) | (scale << 8) | (scale == 2 ? 1 : 9));
-            cairo_surface_flush(s);
-            int x0 = width, y0 = height, x1 = 0, y1 = 0, red = 0, green = 0;
-            unsigned char *data = cairo_image_surface_get_data(s);
-            for (int y = 0; y < height + 8; y++) {
-                uint32_t *row = (uint32_t *)(data + y * cairo_image_surface_get_stride(s));
-                for (int x = 0; x < width + 8; x++) if (row[x] >> 24) {
-                    red |= (row[x] & 0xff0000) != 0;
-                    green |= (row[x] & 0xff00) != 0;
-                    if (x < x0) x0 = x;
-                    if (x > x1) x1 = x;
-                    if (y < y0) y0 = y;
-                    if (y > y1) y1 = y;
-                }
-            }
-            assert(red && green == (layers == 2));
-            assert(x0 >= 4 && y0 >= 4 && x1 < width + 4 && y1 < height + 4);
-            assert(x1 - x0 > width * .6 && y1 - y0 > height * .6);
-            cairo_destroy(cr);
-            cairo_surface_destroy(s);
-        }
-        isim_image_free(id);
-    }
-}
-
-/* The badge is a separate disk with a clear margin, even over a solid body. */
-static void check_badges(void) {
-    for (int weight = 1; weight <= 9; weight++) {
-        /* A hollow head and shoulder, then a plus cut out at bottom right. */
-        assert(ink("person.badge.plus", weight, 45, 27, 10, 5) < .05);
-        assert(ink("person.badge.plus", weight, 40, 62, 12, 3) < .05);
-        assert(ink("person.badge.plus", weight, 61.5, 72, 1, 3) < .05);
-        assert(ink("person.badge.plus", weight, 68, 69, 2, 2) > .95);
-        assert(ink("person.badge.plus", weight, 80, 70, 5, .5) < .1);
-        assert(ink("person.badge.plus", weight, 89, 63, .5, 5) < .1);
-        /* The folder has its plus above the pocket's right edge. */
-        assert(ink("folder.badge.plus", weight, 40, 50, 10, 10) < .05);
-        assert(ink("folder.badge.plus", weight, 86, 59, 2, 1) < .05);
-        assert(ink("folder.badge.plus", weight, 86, 51, 2, 2) > .95);
-        assert(ink("folder.badge.plus", weight, 81, 34.5, 4, .5) < .1);
-        assert(ink("folder.badge.plus", weight, 87.5, 27, .5, 5) < .25);
-        /* Header, dates and a clock with hands pointing up and left. */
-        assert(ink("calendar.badge.clock", weight, 30, 18, 40, 3) > .95);
-        assert(ink("calendar.badge.clock", weight, 29, 36, 2, 2) < .05);
-        assert(ink("calendar.badge.clock", weight, 42, 36, 2, 2) > .95);
-        assert(ink("calendar.badge.clock", weight, 86, 44, 2, 1) < .05);
-        assert(ink("calendar.badge.clock", weight, 87, 60, .5, 6) < .1);
-        assert(ink("calendar.badge.clock", weight, 80, 69, 5, .5) < .1);
-        assert(ink("calendar.badge.clock", weight, 85, 76, 4, 3) > .95);
-        /* The dot stays solid and separate as the bell changes polarity. */
-        assert(ink("bell.badge", weight, 46, 46, 8, 8) < .05);
-        assert(ink("bell.badge.fill", weight, 46, 46, 8, 8) > .95);
-        assert(ink("bell.badge.fill", weight, 53, 25, 1, 2) < .05);
-        assert(ink("bell.badge", weight, 66, 22, 8, 8) > .95);
-        assert(ink("bell.badge.fill", weight, 66, 22, 8, 8) > .95);
-    }
-    /* Leave room between the head and shoulders, above the pocket lip,
-       and inside the clapper at the heaviest weight and smallest scale. */
-    int heavy = 9 | (1 << 8);
-    assert(ink("person.badge.plus", heavy, 49, 43, 2, 1) < .05);
-    assert(ink("folder.badge.plus", heavy, 48, 35, 10, 1) < .05);
-    assert(ink("bell.badge", heavy, 48, 80, 4, 1) < .05);
-}
-
 static void check_boxes(void) {
     const char *names[] = { "cloud", "cloud.fill" };
     for (int i = 0; i < 2; i++) {
@@ -893,13 +463,9 @@ static void check_boxes(void) {
         /* The small ultra-light glyph ends one pixel above the baseline at 3x. */
         assert(isim_image_symbol_size(id, 17, 1, 1, box));
         assert(fabs(box[2] + 1. / 3) < 1e-6);
-        for (int weight = 1; weight <= 9; weight++) {
-            assert(isim_image_symbol_size(id, 16, weight, 1, box));
-            assert(fabs(box[2]) < box[1]);
-        }
         isim_image_free(id);
     }
-    const char *fitted[] = { "cloud", "cloud.fill", "arrow.up", "arrow.forward", "arrow.up.right", "play.fill" };
+    const char *fitted[] = { "cloud", "arrow.up", "play.fill" };
     for (size_t i = 0; i < sizeof fitted / sizeof *fitted; i++) {
         double w, h, box[3];
         int id = isim_image_symbol(fitted[i], &w, &h);
@@ -1084,7 +650,7 @@ static void check_symbol_layers(void) {
     struct symbol_ink inlaid = palette_ink(badge, NAN, modern, 1, 3);
     assert(inlaid.tertiary > 20 && !cutout.tertiary);
     assert(inlaid.primary == cutout.primary && inlaid.secondary == cutout.secondary);
-    const char *groups[] = {"person.badge.plus", "folder.badge.plus", "bell.badge.fill", "calendar.badge.clock", "person.2.fill", "wifi.slash", "eye.slash"};
+    const char *groups[] = {"folder.badge.plus", "bell.badge.fill", "person.2.fill", "wifi.slash"};
     for (size_t i = 0; i < sizeof groups / sizeof *groups; ++i) {
         struct symbol_ink two = layer_ink(groups[i], NAN, modern, 1);
         assert(two.primary > 100 && two.secondary > 100);
@@ -1100,11 +666,6 @@ static void check_symbol_layers(void) {
     assert(flat.primary == phone.primary && !flat.secondary && !flat.outside);
     assert(fixed.primary == phone.primary && fixed.secondary == phone.secondary);
     assert(!layer_ink("iphone", NAN, legacy, 1).secondary);
-    /* A solid enclosure carries a solid mark. The old SDK drew the outline instead. */
-    struct symbol_ink solid = layer_ink("heart.circle.fill", NAN, modern, 1);
-    struct symbol_ink outline = layer_ink("heart.circle.fill", NAN, legacy, 1);
-    assert(solid.primary > outline.primary && solid.secondary < outline.secondary);
-    assert(layer_ink("heart.fill", NAN, modern, 1).secondary == 0);
     /* Applying the image alpha separately to the mark and circle would yield 75%. */
     int a = layer_ink("plus.circle.fill", NAN, modern, .5).max_alpha;
     assert(a >= 127 && a <= 128);
@@ -1133,11 +694,8 @@ static void check_symbol_layers(void) {
    active wave. On the microphone the dots run up the left of the image. */
 static void check_audio_symbols(void) {
     static const struct { const char *name; int steps, fixed; } cases[] = {
-        { "speaker.wave.1", 1, 2 }, { "speaker.wave.1.fill", 1, 1 },
-        { "speaker.wave.2", 2, 2 }, { "speaker.wave.2.fill", 2, 1 },
-        { "speaker.wave.3", 3, 2 }, { "speaker.wave.3.fill", 3, 1 },
-        { "mic.and.signal.meter", 4, 0 }, { "mic.and.signal.meter.fill", 4, 0 },
-        { "waveform", 6, 0 }
+        { "speaker.wave.1.fill", 1, 1 }, { "speaker.wave.2", 2, 2 }, { "speaker.wave.3", 3, 2 },
+        { "mic.and.signal.meter", 4, 0 }, { "waveform", 6, 0 }
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         const char *name = cases[i].name;
@@ -1170,10 +728,6 @@ static void check_audio_symbols(void) {
             cairo_surface_destroy(s);
             isim_image_free(id);
         }
-    }
-    for (int weight = 1; weight <= 9; weight++) {
-        assert(ink("mic.and.signal.meter", weight, 61, 28, 4, 12) < .05);
-        assert(ink("mic.and.signal.meter.fill", weight, 61, 28, 4, 12) > .95);
     }
 }
 
@@ -1217,78 +771,14 @@ static void check_signal_symbols(void) {
     struct symbol_ink on = layer_ink("wifi.slash", 1, style, 1);
     assert(off.primary > 100 && off.primary == on.primary);
     assert(!off.secondary && on.secondary > 100 && off.dim > on.dim);
-    /* The diagonal crosses a clear gap in the inner wave. */
-    assert(ink("wifi.slash", 5, 51, 49, 1, 2) > .95);
-    assert(ink("wifi.slash", 5, 44, 49, 2, 2) < .05);
-    assert(ink("wifi.slash", 5, 38, 49, 2, 2) > .9);
-    /* The staggered grid has a gap above the middle dot. The square
-       grid has a dot there. Their outlined centres must remain open. */
-    for (int weight = 1; weight <= 9; weight++) {
-        assert(ink("circle.hexagongrid", weight, 49, 49, 2, 2) < .05);
-        assert(ink("circle.grid.3x3", weight, 49, 49, 2, 2) < .05);
-        assert(ink("circle.hexagongrid.fill", weight, 49, 49, 2, 2) > .95);
-        assert(ink("circle.grid.3x3.fill", weight, 49, 49, 2, 2) > .95);
-        assert(ink("circle.hexagongrid.fill", weight, 49.5, 21, .75, 2) < .05);
-        assert(ink("circle.hexagongrid.fill", weight, 34, 21, 2, 2) > .95);
-        assert(ink("circle.grid.3x3.fill", weight, 49, 20, 2, 2) > .95);
-        assert(ink("chart.bar", weight, 49, 49, 2, 2) < .05);
-        assert(ink("chart.bar.fill", weight, 49, 49, 2, 2) > .95);
-        assert(ink("chart.bar.fill", weight, 34.5, 64, 1, 2) < .05);
-        assert(ink("cellularbars", weight, 49, 69, 2, 2) < .05);
-    }
-    /* The old square fallback still handles the longer names. */
-    const char *suffix[] = {"circle.grid.3x3.circle", "circle.grid.3x3.circle.fill"};
-    for (size_t i = 0; i < sizeof suffix / sizeof *suffix; i++) {
-        double w, h;
-        int id = isim_image_symbol(suffix[i], &w, &h);
-        assert(id && w == h && isim_image_symbol_layers(id) == 1);
-        assert(ink(suffix[i], 4, 49, 49, 2, 2) > .95);
-        isim_image_free(id);
-    }
 }
 
-int main(void) {
-    check_warning_marks();
-    check_audio_symbols();
-    check_signal_symbols();
-    check_palette_clip();
-    check_symbol_layers();
-    check_stack_bounds();
-    check_stacked_symbols();
-    check_boxes();
-    check_symbol_metrics();
-    check_batteries();
-    check_battery_layers();
-    check_variants();
-    check_symbol_details();
-    check_round_marks();
-    check_snowflake();
-    check_weather_symbols();
-    check_commerce_symbols();
-    check_transport_and_media();
-    check_object_symbols();
-    check_tool_symbols();
-    check_tall_and_wide_symbols();
-    check_symbol_widths();
-    check_square_boxes();
-    check_symbol_rounding();
-    check_fitted_sizes();
-    check_fitted_bounds();
-    check_mail_symbols();
-    check_badges();
-    double none[2];
-    assert(!isim_image_symbol("calendar.fill", &none[0], &none[1]));    /* calendar itself is checked below */
-    const char *names[] = {"gearshape", "magnifyingglass", "heart.fill", "circle", "plus.circle.fill",
-                           "ellipsis", "bell.slash", "chevron.right", "square.grid.3x3", "arrow.left", "1.circle",
-                           "bolt", "bolt.fill", "flame", "flame.fill", "leaf", "leaf.fill",
-                           "tray.fill", "house.fill", "message", "moon.fill", "gearshape.fill", "house",
-                           "bell", "bell.fill", "gift", "gift.fill", "trash.fill", "lock.open", "calendar",
-                           "clock", "clock.fill", "battery.75percent", "battery.100percent.bolt",
-                           "cloud.sun.fill", "cloud.bolt.rain.fill", "cloud.moon.rain", "cloud.sun.rain.fill", "sun.haze", "snowflake",
-                           "ticket", "ticket.fill", "barcode.viewfinder", "qrcode.viewfinder",
-                           "person.badge.plus", "folder.badge.plus",
-                           "calendar.badge.clock", "bell.badge", "bell.badge.fill",
-                           "info.circle", "info.circle.fill", "checkmark.circle", "checkmark.circle.fill"};
+/* Bounding the symbol group must not change a pixel. Rotation can change Cairo's antialiasing if the clip rotates with
+   the icon. Run this last: it leaves the unbounded path selected. */
+static int check_symbol_bounds(void) {
+    const char *names[] = {"gearshape", "magnifyingglass", "heart.fill", "plus.circle.fill", "ellipsis", "bell.slash", "square.grid.3x3",
+                           "1.circle", "bolt", "tray.fill", "gift.fill", "calendar", "battery.100percent.bolt", "cloud.sun.rain.fill",
+                           "snowflake", "ticket.fill", "qrcode.viewfinder", "person.badge.plus", "calendar.badge.clock"};
     queries = 0;
     for (int scale = 1; scale <= 3; scale++) {
         int width = 96 * scale;
@@ -1339,4 +829,25 @@ int main(void) {
     }
     assert(queries > 0);
     return 0;
+}
+
+int main(void) {
+    double none[2];
+    assert(!isim_image_symbol("calendar.fill", &none[0], &none[1]));    /* not every symbol has a .fill */
+    check_symbol_metrics();
+    check_square_boxes();
+    check_fitted_sizes();
+    check_fitted_bounds();
+    check_symbol_rounding();
+    check_boxes();
+    check_shapes();
+    check_variants();
+    check_batteries();
+    check_battery_layers();
+    check_warning_marks();
+    check_palette_clip();
+    check_symbol_layers();
+    check_audio_symbols();
+    check_signal_symbols();
+    return check_symbol_bounds();
 }

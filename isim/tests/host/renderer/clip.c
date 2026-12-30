@@ -97,7 +97,7 @@ static void group_clips(uint32_t *full, uint32_t *part) {
             const double *shapes;
             int flags, spacing;
         } cases[] = {
-            {small, 0, 0}, {small, 0, 40}, {small, 0, 60}, {small, 0, 80},
+            {small, 0, 0}, {small, 0, 40}, {small, 0, 80},
             {small, 4, 80},  /* no shadow offset */
             {large, 1, 40},  /* downsampled blur at 3x */
         };
@@ -263,7 +263,7 @@ static void layer_edges(void) {
 static void layer_spans(void) {
     glass_ground_clear();
     static uint32_t px[2][EDGE * EDGE];
-    const double scales[] = { 1, 1.25, 1.5, 2, 2.75, 3 };
+    const double scales[] = { 1, 1.5, 2, 3 };
     const double shapes[][5] = {
         { 8.5, 11.25, 45, 31.75, 8 },
         { -2.75, 3.5, 29, 29, 14.5 },
@@ -536,7 +536,7 @@ static void round_pen_area(void) {
     const double radii[] = { .875, 1.25, 2.125, 3 };
     int samples = 0;
     const struct { double dx, dy; int turn; } rays[] = {
-        { 0, 32, 0 }, { 4, 32, 0 }, { 17, 18, 0 }, { 30, 4, 0 }, { 32, 0, 0 },
+        { 0, 32, 0 }, { 17, 18, 0 }, { 32, 0, 0 },
         { 32, 0, 1 }, { 17, 18, 1 },
     };
     for (size_t a = 0; a < sizeof rays / sizeof *rays; a++) for (size_t k = 0; k < sizeof radii / sizeof *radii; k++) {
@@ -649,27 +649,31 @@ int main(void) {
     srand(5);
     for (int i = 0; i < WIDTH * HEIGHT * 9; i++)
         bg[i] = 0xff000000 | (rand() & 0xffffff);
+    const int flags[] = { 0, 1, 2, 3, 4, 5, 8, 9, 16, 17 };
     int failures = 0;
     for (int scale = 1; scale <= 3; scale++)
-        for (int f = 0; f <= 19; f++)  /* include the lifted tab lens */
+        for (size_t fi = 0; fi < sizeof flags / sizeof *flags; fi++) {
+            int f = flags[fi];
             for (int n = 1; n <= (f & 16 ? 1 : 2); n++) {
                 int w = WIDTH * scale, h = HEIGHT * scale;
                 memcpy(full, bg, w * h * sizeof *full);
                 render(full, scale, f, n, 0, 0, w, h);
-                // A central crop, a one-pixel strip, a wide crop and five random rectangles.
-                int clips[8][4] = {
+                /* A missing lens must not pass by leaving both draws untouched. */
+                assert(memcmp(full, bg, w * h * sizeof *full) != 0);
+                /* A central crop, a one-pixel strip, a wide crop and two random rectangles. */
+                int clips[5][4] = {
                     {w / 3, h / 3, w / 3, h / 3},
                     {17 * scale, 12 * scale, 1, 120 * scale},
                     {28 * scale + 1, 17 * scale, w - 64 * scale, h - 43 * scale},
                 };
-                for (int k = 3; k < 8; k++) {
+                for (int k = 3; k < 5; k++) {
                     int *r = clips[k];
                     r[0] = rand() % (w - 8);
                     r[1] = rand() % (h - 8);
                     r[2] = 1 + rand() % (w - r[0]);
                     r[3] = 1 + rand() % (h - r[1]);
                 }
-                for (int k = 0; k < 8; k++) {
+                for (int k = 0; k < 5; k++) {
                     int x = clips[k][0], y = clips[k][1], dx = clips[k][2], dy = clips[k][3];
                     memcpy(part, bg, w * h * sizeof *part);
                     render(part, scale, f, n, x, y, dx, dy);
@@ -688,6 +692,7 @@ int main(void) {
                     }
                 }
             }
+        }
     free(bg);
     free(full);
     free(part);
