@@ -38,13 +38,19 @@ def test_selection_disabled(launch):
 @pytest.mark.os_matrix
 def test_bookmark_during_flick(launch):
     app = launch("HelloSwiftUIScrolling", env={"PAGE": "reader"})
-    _, y, _, _ = screen_frames(app.wait_view(visible("page-strip")))["page-strip"]
+    x, y, width, height = screen_frames(app.wait_view(visible("page-strip")))["page-strip"]
     assert y > 0, "ignoring the keyboard must preserve the top safe area"
-    app.send("drag 335 115 80 115 0.3").tap_text("Go to bookmark")
+    # At rest, the button centres the red bookmark. Horizontal offsets aren't in the view dump.
+    app.tap_text("Go to bookmark")
     img = app.wait_shot_still()
-    # Horizontal offsets aren't in the view dump. Measure the highlighted page after the flick.
-    red = [x for x in range(img.width) if img.getpixel((x, int(y + 16)))[0] > 200]
+    row = int(y + 16)
+    red = [x for x in range(img.width) if img.getpixel((x, row))[0] > 200]
     assert len(red) == 100 and abs(red[0] + 50 - img.width / 2) <= 1, red
+
+    # During deceleration the strip keeps moving past page 7. The distance depends on the flick.
+    app.drag(x + width - 60, y + height / 2, x + 80, y + height / 2).tap_text("Go to bookmark")
+    app.wait_log(r"^jump to page 7$", count=2)
+    app.wait_shot(lambda im: im.getpixel((im.width // 2, row))[2] > 200, "blue page past the bookmark")
     app.tap_text("Remove bookmark")
     app.wait_view(r"text=Bookmarked on page 7")
     app.tap_text("Remove page 7")

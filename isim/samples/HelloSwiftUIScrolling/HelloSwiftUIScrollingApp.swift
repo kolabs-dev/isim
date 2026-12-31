@@ -63,7 +63,7 @@ struct SelectPage: View {
     }
 }
 
-// MARK: - Return to a bookmark, even while the strip is still scrolling
+// MARK: - Jump to a bookmark in a horizontal strip
 
 struct ReaderPage: View {
     @State private var bookmark: Int? = 7
@@ -82,7 +82,10 @@ struct ReaderPage: View {
                 }
                 .frame(height: 120).accessibilityIdentifier("page-strip")
                 if let bookmark {
-                    Button("Go to bookmark") { proxy.scrollTo(bookmark, anchor: .center) }
+                    Button("Go to bookmark") {
+                        proxy.scrollTo(bookmark, anchor: .center)
+                        print("jump to page \(bookmark)")
+                    }
                     Button("Remove bookmark") { asking = true }
                 }
                 Spacer()
