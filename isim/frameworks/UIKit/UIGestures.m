@@ -20,8 +20,10 @@
     return self;
 }
 /* discrete: recognized once the finger has travelled 40 pt along an allowed direction, mostly straight, within 0.6 s */
+- (CGPoint)locationInView:(UIView *)view { return [self.view.window convertPoint:self.lastPoint toView:view]; }
 - (void)_isim_touch:(UITouch *)touch phase:(UITouchPhase)phase event:(UIEvent *)event {
     CGPoint p = [touch locationInView:self.view.window];
+    if (phase == UITouchPhaseCancelled) { self.state = UIGestureRecognizerStateFailed; return; }
     if (phase == UITouchPhaseBegan) { self.startPoint = p; self.startTime = touch.timestamp; self.state = UIGestureRecognizerStatePossible; self.lastPoint = p; return; }
     if (self.state != UIGestureRecognizerStatePossible) { if (phase == UITouchPhaseEnded) self.state = UIGestureRecognizerStatePossible; return; }
     double dx = p.x - self.startPoint.x, dy = p.y - self.startPoint.y, dt = touch.timestamp - self.startTime;
@@ -288,7 +290,11 @@ BOOL isim_ui_hardware_key(int hid, int keycode, int hostmods, BOOL down) {
     if (down) {
         active_presses[@(hid)] = press;
         e.isimPresses = [NSSet setWithArray:active_presses.allValues];
-        if (!consumed) [start pressesBegan:[NSSet setWithObject:press] withEvent:e];
+        if (!consumed) {
+            [start pressesBegan:[NSSet setWithObject:press] withEvent:e];
+            /* SwiftUI handles Tab in pressesBegan: on iPhone. Don't type it into the next field. */
+            if (hid == 0x2B && start != isim_ui_first_responder()) consumed = YES;
+        }
     } else {
         [active_presses removeObjectForKey:@(hid)];
         e.isimPresses = [NSSet setWithObject:press];

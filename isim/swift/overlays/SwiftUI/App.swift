@@ -54,12 +54,36 @@ public struct SceneBuilder {
 
 /// the first WindowGroup of App.body (Scenes.swift collects every scene)
 @MainActor func _rootView<A: App>(_ app: A) -> AnyView {
-    let c = _collectScenes(app)
+    _SUIAppState.install(app)
+    let c = _SUIAppState.collectScenes(app)
     _SUIWindows.groups = c.groups
     _SUIWindows.collectedState = _currentScenePhase()
-    _SUIWindows.recollect = { _collectScenes(app).groups }
+    _SUIWindows.recollect = { _SUIAppState.collectScenes(app).groups }
     _SUIWindows.stack = [c.groups.first?.id ?? nil]
     return c.groups.first?.make() ?? AnyView(EmptyView())
+}
+
+/// The App struct's own dynamic properties (@State, @StateObject, @AppStorage, ...). They belong to the app, not to a
+/// window, so they live in a graph of their own that is never rendered: a change re-reads App.body and re-renders
+/// every window.
+@MainActor enum _SUIAppState {
+    static var graph: _Graph?
+    /// Once, when the first scene connects; values set before (App.init, a background launch) are kept.
+    static func install<A: App>(_ app: A) {
+        guard graph == nil else { return }
+        let g = _Graph(root: { EmptyView() }, observesApplication: false)
+        g.onInvalidate = { _SUIWindows.appStateChanged() }
+        graph = g
+        let ctx = _Context(graph: g, path: "app", environment: EnvironmentValues(), nav: nil)
+        for child in Mirror(reflecting: app).children {
+            // @Environment stays uninstalled: it reads the current system values (_uninstalledEnvironment)
+            if let d = child.value as? _DynamicProperty, !(d is _EnvironmentProperty) { d._install(ctx, label: child.label ?? "?") }
+        }
+    }
+    /// App.body's scenes; a change of an @Observable property it reads counts as a change of the app's state.
+    static func collectScenes<A: App>(_ app: A) -> _SceneCollector {
+        withObservationTracking { _collectScenes(app) } onChange: { [weak graph] in graph?.invalidate() }
+    }
 }
 
 final class _SUIAppRoot {
@@ -179,11 +203,16 @@ final class _SUIHostView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override func layoutSubviews() {
         super.layoutSubviews()
+        // updateUIView may force layoutIfNeeded() even during a fitting query.
+        // Keep this pass's state and run the requested layout after it unwinds.
+        if graph.rendering || graph.measuring { graph.pending = true; return }
         graph.render(bounds: bounds, safeArea: safeAreaInsets, traits: traitCollection)
         if intrinsicAsked {                                     // the content may have a new ideal size
-            let old = intrinsic
+            let old = intrinsicBeforeReplacement ?? intrinsic
+            intrinsicBeforeReplacement = nil
             intrinsic = nil
-            if autoInvalidatesIntrinsicSize, old != intrinsicContentSize { invalidateIntrinsicContentSize() }
+            // Notify Auto Layout without discarding the size we just measured.
+            if autoInvalidatesIntrinsicSize, old != intrinsicContentSize { super.invalidateIntrinsicContentSize() }
         }
         afterRender?()
     }
@@ -192,10 +221,23 @@ final class _SUIHostView: UIView {
     // sizing: the content's ideal size, like iOS's hosting view (Auto Layout, UIStackView, sizeToFit)
     private var intrinsic: CGSize?
     private var intrinsicAsked = false
+    private var intrinsicBeforeReplacement: CGSize?
+    fileprivate func rootViewDidChange() {
+        // A caller can read the new size before layout. Keep the old size for
+        // the next automatic comparison, even across multiple replacements.
+        if intrinsicBeforeReplacement == nil { intrinsicBeforeReplacement = intrinsic }
+        intrinsic = nil
+    }
     /// UIHostingController.sizingOptions contains .intrinsicContentSize: a new ideal size invalidates it
     var autoInvalidatesIntrinsicSize = false
     /// after each render (UIHostingController.sizingOptions .preferredContentSize)
     var afterRender: (() -> Void)?
+    override func invalidateIntrinsicContentSize() {
+        intrinsicAsked = false
+        intrinsicBeforeReplacement = nil
+        intrinsic = nil
+        super.invalidateIntrinsicContentSize()
+    }
     override var intrinsicContentSize: CGSize {
         intrinsicAsked = true
         if let s = intrinsic { return s }
@@ -240,7 +282,13 @@ public struct UIHostingControllerSizingOptions: OptionSet, Sendable {
 /// UIKit integration: hosts a SwiftUI view hierarchy in a view controller.
 open class UIHostingController<Content: View>: UIViewController {
     let graph: _Graph
-    public var rootView: Content { didSet { box.value = rootView; graph.invalidate() } }
+    public var rootView: Content {
+        didSet {
+            box.value = rootView
+            (graph.hostView as? _SUIHostView)?.rootViewDidChange()
+            graph.invalidate()
+        }
+    }
     let box: _RootBox<Content>
     /// What the controller keeps up to date from its content's ideal size: preferredContentSize (a popover or a
     /// child's container sizes to it) and its view's intrinsicContentSize (invalidated when the content changes).

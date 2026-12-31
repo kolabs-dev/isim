@@ -79,7 +79,11 @@ final class HomeViewController: UIViewController {
             if #available(iOS 26.0, *) { scroll.topEdgeEffect.style = .soft; log("top edge effect \(scroll.topEdgeEffect.style)") }
         }
         if #available(iOS 26.0, *) {
-            scroll.topEdgeEffect.style = .hard
+            if ProcessInfo.processInfo.arguments.contains("-automatic-edge") {
+                scroll.contentOffset = CGPoint(x: 0, y: 200)     // the red page under the default navigation bar
+            } else {
+                scroll.topEdgeEffect.style = .hard
+            }
             let mail = UIBarButtonItem(image: UIImage(systemName: "envelope"), style: .plain, target: nil, action: nil)
             mail.badge = .count(5); mail.accessibilityIdentifier = "mail"
             let bell = UIBarButtonItem(image: UIImage(systemName: "bell"), style: .plain, target: nil, action: nil)

@@ -207,7 +207,8 @@ extension View {
         if host.superview !== view { view.addSubview(host) } else { view.bringSubviewToFront(host) }
         host.frame = frame.insetBy(dx: 16, dy: 0)
         let s = acc.sizeThatFits(_Proposal(width: host.bounds.width, height: 48))
-        acc.place(CGRect(x: 0, y: (48 - min(s.height, 48)) / 2, width: min(s.width, host.bounds.width), height: min(s.height, 48)))
+        let size = CGSize(width: min(s.width, host.bounds.width), height: min(s.height, host.bounds.height))
+        acc.place(_align(size, in: host.bounds, .center))
         g.mount(acc, in: host, order: 0)
     }
     // iPad sidebarAdaptable: the sidebar button and the sidebar
@@ -222,11 +223,13 @@ extension View {
     let isz = icon.image?.size ?? CGSize(width: 22, height: 18)
     icon.frame = CGRect(x: (44 - isz.width) / 2, y: (44 - isz.height) / 2, width: isz.width, height: isz.height)
     btn.accessibilityIdentifier = "isim-tab-sidebar-toggle"
-    btn.action = node.toggleSidebar
+    btn.isEnabled = node.enabled
+    btn.action = node.enabled ? node.toggleSidebar : nil
     let sb = g.view(path + "|sidebar") { _SUITabSidebar(frame: .zero) }
     if sb.superview !== view { view.addSubview(sb) } else { view.bringSubviewToFront(sb) }
     view.bringSubviewToFront(btn)
     sb.isHidden = !node.sidebarShown
+    sb.isUserInteractionEnabled = node.enabled
     sb.frame = CGRect(x: 0, y: 0, width: node.sidebarWidth, height: view.bounds.height)
     // Edit (with tabViewCustomization): check circles hide tabs, handles move them within their section
     let ekey = path + "#tabedit"
@@ -291,7 +294,10 @@ final class _SUITabSidebar: UIView {
             l.frame = CGRect(x: 48, y: 0, width: row.bounds.width - 56, height: 44)
             row.addSubview(iv); row.addSubview(l)
             row.accessibilityIdentifier = "sidebar-" + (it.title.isEmpty ? "\(i)" : it.title)
-            row.action = { select(i) }
+            row.action = { [weak self] in
+                guard self?.isUserInteractionEnabled == true else { return }
+                select(i)
+            }
             addSubview(row); rows.append(row)
             if editing, let id = it.customID {
                 row.action = nil

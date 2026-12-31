@@ -57,9 +57,19 @@ struct SymbolsPage: View {
                 Image(systemName: "heart.circle").symbolRenderingMode(.monochrome).foregroundStyle(.blue).accessibilityIdentifier("mono")
                 Image(systemName: "heart.circle").symbolRenderingMode(.hierarchical).foregroundStyle(.blue).accessibilityIdentifier("hier")
                 Image(systemName: "heart.circle").symbolRenderingMode(.palette).foregroundStyle(.red, .green).accessibilityIdentifier("palette")
-                Image(systemName: "heart.fill").symbolRenderingMode(.multicolor).accessibilityIdentifier("multi")
+                Image(systemName: "heart.fill").symbolRenderingMode(.multicolor).foregroundStyle(.blue).accessibilityIdentifier("multi")
             }
             .font(.system(size: 60))
+            HStack(spacing: 24) {
+                Image(systemName: "heart.circle.fill").symbolRenderingMode(.palette)
+                    .foregroundStyle(.red, .green, .blue).accessibilityIdentifier("three-styles")
+                Image(systemName: "person.2.fill").foregroundStyle(.red, .green).accessibilityIdentifier("auto-palette")
+                Image(systemName: "person.2.fill").symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.red, .green).accessibilityIdentifier("explicit-mono")
+                Image(systemName: "bell.badge.fill").symbolRenderingMode(.multicolor)
+                    .foregroundStyle(.blue).accessibilityIdentifier("tinted-badge")
+            }
+            .font(.system(size: 38))
             HStack(spacing: 24) {
                 Image(systemName: "star").accessibilityIdentifier("star-plain")
                 Image(systemName: "star").symbolVariant(.fill).accessibilityIdentifier("star-fill")
@@ -70,7 +80,7 @@ struct SymbolsPage: View {
             .foregroundStyle(.orange)
             HStack(spacing: 24) {
                 Image(systemName: "bell").imageScale(.small).accessibilityIdentifier("bell-small")
-                Image(systemName: "bell").imageScale(.medium).accessibilityIdentifier("bell-medium")
+                Image(systemName: "bell").symbolRenderingMode(.multicolor).foregroundStyle(.blue).imageScale(.medium).accessibilityIdentifier("bell-medium")
                 Image(systemName: "bell").imageScale(.large).accessibilityIdentifier("bell-large")
             }
             .font(.title)
@@ -274,15 +284,19 @@ struct RichPage: View {
 
 struct EnvPage: View {
     @State var query = ""
+    @State var searching = false
     @State var sheet = false
     var body: some View {
         NavigationStack {
             List {
                 SearchState()
+                if searching {
+                    Button("End search") { query = ""; searching = false }.accessibilityIdentifier("end-search")
+                }
                 Button("Show sheet") { sheet = true }.accessibilityIdentifier("show-sheet")
                 ForEach(["Apple", "Banana", "Cherry"].filter { query.isEmpty || $0.contains(query) }, id: \.self) { Text($0) }
             }
-            .searchable(text: $query)
+            .searchable(text: $query, isPresented: $searching)
             .navigationTitle("Environment")
         }
         .sheet(isPresented: $sheet) { SheetContent() }

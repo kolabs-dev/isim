@@ -1,7 +1,7 @@
 /* UITableView (plain, grouped, inset grouped), UITableViewCell (styles, content configurations, accessories,
  * selection, swipe actions, editing), header/footer views, UIListContentConfiguration, NSIndexPath additions.
  * Cells are reused; rows self-size with Auto Layout (or the style's metrics) when rowHeight is automatic;
- * row inserts/deletes/moves animate; plain section headers stick to the top. iOS 17 metrics. */
+ * row inserts/deletes/moves animate; plain section headers and footers float. iOS 17 metrics. */
 #import "UIKitPrivate.h"
 #import <UIKit/UIConfigurationState.h>
 #import <objc/message.h>
@@ -170,6 +170,11 @@ NSNotificationName const UITableViewSelectionDidChangeNotification = @"UITableVi
 }
 - (void)setContentConfiguration:(id<UIContentConfiguration>)c {
     extern UIView *isim_ui_install_content_configuration(UIView *contentView, id cfg);      /* UICollectionView.m */
+    /* The style label can be measured before the next layout. Setting text also clears attributedText. */
+    if (_detail && [(id)_contentConfiguration isKindOfClass:UIListContentConfiguration.class] && ![(id)c isKindOfClass:UIListContentConfiguration.class]) {
+        _detail.text = nil;
+        _detail.hidden = YES;
+    }
     _contentConfiguration = [(id)c copy];
     isim_ui_install_content_configuration(self.contentView, _contentConfiguration);
     [self setNeedsLayout]; isim_ui_set_needs_display();
@@ -239,20 +244,23 @@ NSNotificationName const UITableViewSelectionDidChangeNotification = @"UITableVi
     if (img) x += imgW + 16;
     NSInteger tl = cfg ? cfg.textProperties.numberOfLines : (_text ? _text.numberOfLines : 1);
     CGFloat avail = fmax(10, right - x);
-    CGSize ts = isim_ui_list_measure(cfg.attributedText, text, tf, side && detail.length ? avail * 0.6 : avail, tl);
-    CGSize ds = isim_ui_list_measure(cfg.secondaryAttributedText, detail, df, side ? fmax(10, avail - ts.width - (cfg ? cfg.textToSecondaryTextHorizontalPadding : 8)) : avail, side ? 1 : 0);
+    CGSize ts = isim_ui_list_measure(cfg ? cfg.attributedText : _text._isim_ownAttributedText, text, tf, side && detail.length ? avail * 0.6 : avail, tl);
+    CGSize ds = isim_ui_list_measure(cfg ? cfg.secondaryAttributedText : _detail._isim_ownAttributedText, detail, df, side ? fmax(10, avail - ts.width - (cfg ? cfg.textToSecondaryTextHorizontalPadding : 8)) : avail, side ? 1 : 0);
     CGFloat h = side || !detail.length ? fmax(ts.height, ds.height) : ts.height + (detail.length ? (cfg ? cfg.textToSecondaryTextVerticalPadding : 3) + ds.height : 0);
     CGFloat height = fmax(44, h + 22);
     if (apply) {
         CGFloat H = self.contentView.bounds.size.height, y = (H - h) / 2;
         UILabel *tl2 = text.length || _usedText ? self.textLabel : nil;
-        tl2.text = text; tl2.font = tf; tl2.numberOfLines = tl;
-        if (cfg) { isim_ui_list_label(tl2, cfg.attributedText, text, cfg.textProperties); tl2.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment); }
+        tl2.numberOfLines = tl;                        /* (without a configuration the label has its text and font already) */
+        if (cfg) { tl2.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment); isim_ui_list_label(tl2, cfg.attributedText, text, cfg.textProperties); }
         else if (!tl2.textColor) tl2.textColor = UIColor.labelColor;
         tl2.frame = CGRectMake(x, side ? (H - ts.height) / 2 : y, ts.width, ts.height);
-        if (detail.length || _usedDetail) {
-            UILabel *dl = _cellStyle != UITableViewCellStyleDefault || cfg ? (_detail ?: ({ _detail = [UILabel new]; [_content addSubview:_detail]; _detail; })) : nil;
-            dl.text = detail; dl.font = df; dl.numberOfLines = side ? 1 : 0;
+        /* A configuration can create the subtitle without going through detailTextLabel.
+           Update that label even when the next row has no subtitle. */
+        if (detail.length || _detail) {
+            if (!_detail) { _detail = [UILabel new]; [_content addSubview:_detail]; }
+            UILabel *dl = _detail;
+            dl.numberOfLines = side ? 1 : 0;
             if (cfg) isim_ui_list_label(dl, cfg.secondaryAttributedText, detail, cfg.secondaryTextProperties);
             dl.frame = side ? CGRectMake(right - ds.width, (H - ds.height) / 2, ds.width, ds.height)
                             : CGRectMake(x, y + ts.height + (cfg ? cfg.textToSecondaryTextVerticalPadding : 3), ds.width, ds.height);
@@ -334,8 +342,13 @@ NSNotificationName const UITableViewSelectionDidChangeNotification = @"UITableVi
     if (![self _isim_shownAccessoryView] && at != UITableViewCellAccessoryNone) {
         if (at == UITableViewCellAccessoryDisclosureIndicator || at == UITableViewCellAccessoryDetailDisclosureButton) {
             UIImage *chev = [UIImage systemImageNamed:@"chevron.right"]; CGSize i = chev.size; double k = 13 / fmax(1, i.height);
+            CGRect at = CGRectMake(s.width - m - i.width * k + off, (s.height - 13) / 2, i.width * k, 13);
+            if (isim_ui_glass()) {                         /* iOS 26: a small semibold symbol 5/3 pt inside the margin, on whole pixels */
+                chev = [UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold scale:UIImageSymbolScaleSmall]];
+                i = chev.size; CGFloat u = isim_ui_device()->scale; at = CGRectMake(s.width - m - 5 / 3. - i.width + off, ceil((s.height - i.height) / 2 * u - .51) / u, i.width, i.height);
+            }
             if (rtl) chev = [chev imageWithHorizontallyFlippedOrientation];
-            [chev _isim_drawInRect:MX(CGRectMake(s.width - m - i.width * k + off, (s.height - 13) / 2, i.width * k, 13)) tint:UIColor.tertiaryLabelColor alpha:1];
+            [chev _isim_drawInRect:MX(at) tint:UIColor.tertiaryLabelColor alpha:1];
         }
         if (at == UITableViewCellAccessoryCheckmark) {
             UIImage *ck = [UIImage systemImageNamed:@"checkmark"]; CGSize i = ck.size; double k = 15 / fmax(1, i.height);
@@ -565,17 +578,56 @@ NSString *const UITableViewIndexSearch = @"{search}";
 @end
 
 /* ================= UITableView ================= */
-typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights; BOOL *measured; } tv_section;
+enum { TVRowBlock = 64 };
+typedef struct {
+    NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights; BOOL *measured;
+    CGFloat rowsTop, rowsEnd, rowsH; BOOL indexed;
+} tv_section;
+
+/* Store an absolute Y after each full block in the tail of heights. Accumulate
+   from both origins in row order: adding the total to rowsTop can round differently. */
+static void tv_indexRows(tv_section *sec) {
+    CGFloat y = sec->top + sec->headerH;
+    if (sec->indexed && sec->rowsTop == y) return;
+    sec->rowsTop = y;
+    CGFloat total = 0;
+    for (NSInteger r = 0; r < sec->rows; r++) {
+        CGFloat h = sec->heights[r];
+        y += h; total += h;
+        if ((r + 1) % TVRowBlock == 0) sec->heights[sec->rows + r / TVRowBlock] = y;
+    }
+    sec->rowsEnd = y;
+    sec->rowsH = total;
+    sec->indexed = YES;
+}
+
+/* Layout keeps rows touching the overscan edge. Hit tests and prefetch
+   exclude rows ending at the edge, even across whole zero-height blocks. */
+static NSInteger tv_startRow(tv_section *sec, CGFloat top, BOOL includeTouching, CGFloat *y) {
+    tv_indexRows(sec);
+    NSInteger lo = 0, hi = sec->rows / TVRowBlock;
+    while (lo < hi) {
+        NSInteger mid = lo + (hi - lo) / 2;
+        CGFloat end = sec->heights[sec->rows + mid];
+        if (includeTouching ? end < top : end <= top) lo = mid + 1;
+        else hi = mid;
+    }
+    *y = lo ? sec->heights[sec->rows + lo - 1] : sec->rowsTop;
+    return lo * TVRowBlock;
+}
 
 @implementation UITableView {
-    tv_section *_secs; NSInteger _nsecs;
+    tv_section *_secs; NSInteger _nsecs; NSUInteger _modelGeneration;
     NSMutableDictionary<NSIndexPath *, UITableViewCell *> *_visible;
     NSMutableDictionary<NSString *, NSMutableArray<UITableViewCell *> *> *_reuse;
     NSMutableDictionary<NSString *, Class> *_cellClasses, *_hfClasses;
     NSMutableDictionary<NSString *, NSMutableArray<UITableViewHeaderFooterView *> *> *_hfReuse;
     NSMutableDictionary<NSNumber *, UIView *> *_headers, *_footers, *_cards;
+    NSInteger _scrollSection;
+    UIView *_scrollHeader, *_scrollFooter;
     NSMutableSet<NSIndexPath *> *_selected;
     BOOL _loaded, _batching; NSInteger _updateDepth;
+    CGFloat _modelWidth; /* _positions may update contentSize before rows are resized. */
     NSMutableArray *_pendingDeletes, *_pendingInserts;
     _IsimTableIndexView *_index; NSArray<NSString *> *_indexTitles; BOOL _indexLoaded;
     NSMutableSet<NSIndexPath *> *_prefetched; CGFloat _lastPrefetchY;
@@ -604,24 +656,34 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
 - (void)_freeModel { for (NSInteger s = 0; s < _nsecs; s++) { free(_secs[s].heights); free(_secs[s].measured); } free(_secs); _secs = NULL; _nsecs = 0; }
 - (id<UITableViewDelegate>)delegate { return (id<UITableViewDelegate>)[super delegate]; }
 - (void)setDelegate:(id<UITableViewDelegate>)d { [super setDelegate:d]; [self setNeedsLayout]; extern void isim_ui_list_context_menus(UIScrollView *); isim_ui_list_context_menus(self); }
-- (void)setDataSource:(id<UITableViewDataSource>)d { _dataSource = d; _loaded = NO; [self setNeedsLayout]; }
+- (void)setDataSource:(id<UITableViewDataSource>)d {
+    if (d && _dataSource == d) return;
+    _dataSource = d;
+    _loaded = NO;
+    [self setNeedsLayout];
+}
 - (BOOL)_grouped { return _style != UITableViewStylePlain; }
 - (CGFloat)_inset { return _style == UITableViewStyleInsetGrouped ? (self.bounds.size.width > 400 ? 20 : 16) : 0; }
 
 /* ---- model ---- */
 - (CGFloat)_headerHeight:(NSInteger)s {
+    NSUInteger generation = _modelGeneration;
     id<UITableViewDelegate> d = self.delegate;
     if ([d respondsToSelector:@selector(tableView:heightForHeaderInSection:)]) { CGFloat h = [d tableView:self heightForHeaderInSection:s]; if (h >= 0) return h; }
+    if (!_loaded || generation != _modelGeneration) return 0;
     if (_sectionHeaderHeight >= 0) return _sectionHeaderHeight;
     BOOL hasView = [d respondsToSelector:@selector(tableView:viewForHeaderInSection:)] && [d tableView:self viewForHeaderInSection:s];
+    if (!_loaded || generation != _modelGeneration) return 0;
     NSString *t = [_dataSource respondsToSelector:@selector(tableView:titleForHeaderInSection:)] ? [_dataSource tableView:self titleForHeaderInSection:s] : nil;
     if (hasView) return 38;
     if (t.length) return [self _grouped] ? 38 : 28;
     return [self _grouped] ? (s == 0 ? 18 : 18) : 0;
 }
 - (CGFloat)_footerHeight:(NSInteger)s {
+    NSUInteger generation = _modelGeneration;
     id<UITableViewDelegate> d = self.delegate;
     if ([d respondsToSelector:@selector(tableView:heightForFooterInSection:)]) { CGFloat h = [d tableView:self heightForFooterInSection:s]; if (h >= 0) return h; }
+    if (!_loaded || generation != _modelGeneration) return 0;
     if (_sectionFooterHeight >= 0) return _sectionFooterHeight;
     NSString *t = [_dataSource respondsToSelector:@selector(tableView:titleForFooterInSection:)] ? [_dataSource tableView:self titleForFooterInSection:s] : nil;
     if (t.length) {
@@ -631,44 +693,69 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
     return [self _grouped] ? 18 : 0;
 }
 - (void)_rebuildModel {
+    _scrollHeader = _scrollFooter = nil;
+    NSUInteger generation = ++_modelGeneration;
     [self _freeModel];
+    /* Geometry queries during the initial load can read the partial model.
+       A nested reload or invalidation owns all subsequent model writes. */
+    _loaded = YES;
+    _modelWidth = self.bounds.size.width;
     id<UITableViewDataSource> ds = _dataSource;
-    _nsecs = !ds ? 0 : [ds respondsToSelector:@selector(numberOfSectionsInTableView:)] ? [ds numberOfSectionsInTableView:self] : 1;
+    NSInteger sections = !ds ? 0 : [ds respondsToSelector:@selector(numberOfSectionsInTableView:)] ? [ds numberOfSectionsInTableView:self] : 1;
+    if (!_loaded || generation != _modelGeneration) goto interrupted;
+    _nsecs = sections;
     _secs = calloc((size_t)MAX(_nsecs, 1), sizeof *_secs);
     for (NSInteger s = 0; s < _nsecs; s++) {
         NSInteger n = [ds tableView:self numberOfRowsInSection:s];
+        if (!_loaded || generation != _modelGeneration) goto interrupted;
         _secs[s].rows = n;
-        _secs[s].heights = calloc((size_t)MAX(n, 1), sizeof(CGFloat)); _secs[s].measured = calloc((size_t)MAX(n, 1), sizeof(BOOL));
-        _secs[s].headerH = [self _headerHeight:s]; _secs[s].footerH = [self _footerHeight:s];
-        for (NSInteger r = 0; r < n; r++) [self _setInitialHeight:s row:r];
+        _secs[s].heights = calloc((size_t)MAX(n, 1) + (size_t)MAX(n, 0) / TVRowBlock, sizeof(CGFloat));
+        _secs[s].measured = calloc((size_t)MAX(n, 1), sizeof(BOOL));
+        if (![self _isim_refreshSection:s footer:NO] || ![self _isim_refreshSection:s footer:YES]) goto interrupted;
+        for (NSInteger r = 0; r < n; r++) if (![self _setInitialHeight:s row:r]) goto interrupted;
     }
-    _loaded = YES;
     [self _positions];
+    return;
+interrupted:
+    /* A query that started the build must not see an invalidated prefix. */
+    if (generation == _modelGeneration) [self _freeModel];
 }
-- (void)_setInitialHeight:(NSInteger)s row:(NSInteger)r {
+- (BOOL)_setInitialHeight:(NSInteger)s row:(NSInteger)r {
+    NSUInteger generation = _modelGeneration;
     id<UITableViewDelegate> d = self.delegate;
     NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:s];
-    if ([d respondsToSelector:@selector(tableView:heightForRowAtIndexPath:)]) {
-        CGFloat h = [d tableView:self heightForRowAtIndexPath:ip];
-        if (h >= 0) { _secs[s].heights[r] = h; _secs[s].measured[r] = YES; return; }
+    CGFloat h = [d respondsToSelector:@selector(tableView:heightForRowAtIndexPath:)] ? [d tableView:self heightForRowAtIndexPath:ip] : UITableViewAutomaticDimension;
+    if (!_loaded || generation != _modelGeneration) return NO;
+    h = h >= 0 ? h : _rowHeight;
+    BOOL fixed = h >= 0;
+    if (!fixed) {
+        CGFloat est = [d respondsToSelector:@selector(tableView:estimatedHeightForRowAtIndexPath:)] ? [d tableView:self estimatedHeightForRowAtIndexPath:ip] : _estimatedRowHeight;
+        if (!_loaded || generation != _modelGeneration) return NO;
+        h = est > 0 ? est : 44;
     }
-    if (_rowHeight >= 0) { _secs[s].heights[r] = _rowHeight; _secs[s].measured[r] = YES; return; }
-    CGFloat est = [d respondsToSelector:@selector(tableView:estimatedHeightForRowAtIndexPath:)] ? [d tableView:self estimatedHeightForRowAtIndexPath:ip] : _estimatedRowHeight;
-    _secs[s].heights[r] = est > 0 ? est : 44; _secs[s].measured[r] = NO;
+    /* A delegate may have queried geometry partway through a rebuild. */
+    _secs[s].heights[r] = h; _secs[s].measured[r] = fixed; _secs[s].indexed = NO;
+    return YES;
 }
 - (void)_positions {
     CGFloat y = _tableHeaderView ? _tableHeaderView.bounds.size.height : 0;
     for (NSInteger s = 0; s < _nsecs; s++) {
         _secs[s].top = y;
-        y += _secs[s].headerH;
-        for (NSInteger r = 0; r < _secs[s].rows; r++) y += _secs[s].heights[r];
-        y += _secs[s].footerH;
+        tv_indexRows(&_secs[s]);
+        y = _secs[s].rowsEnd + _secs[s].footerH;
     }
     if (_tableFooterView) y += _tableFooterView.bounds.size.height;
     CGSize cs = CGSizeMake(self.bounds.size.width, y);
     if (!CGSizeEqualToSize(cs, self.contentSize)) self.contentSize = cs;
 }
-- (CGFloat)_rowY:(NSInteger)s row:(NSInteger)r { CGFloat y = _secs[s].top + _secs[s].headerH; for (NSInteger i = 0; i < r; i++) y += _secs[s].heights[i]; return y; }
+- (CGFloat)_rowY:(NSInteger)s row:(NSInteger)r {
+    tv_section *sec = &_secs[s];
+    CGFloat y = sec->top + sec->headerH;
+    NSInteger block = sec->indexed && sec->rowsTop == y ? r / TVRowBlock : 0;
+    if (block) y = sec->heights[sec->rows + block - 1];
+    for (NSInteger i = block * TVRowBlock; i < r; i++) y += sec->heights[i];
+    return y;
+}
 - (NSInteger)numberOfSections { if (!_loaded) [self _rebuildModel]; return _nsecs; }
 - (NSInteger)numberOfRowsInSection:(NSInteger)s { if (!_loaded) [self _rebuildModel]; return s >= 0 && s < _nsecs ? _secs[s].rows : 0; }
 - (CGRect)rectForRowAtIndexPath:(NSIndexPath *)ip {
@@ -728,23 +815,43 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
     return card;
 }
 
+/* Height callbacks can invalidate the model or reload it, even at the same address. */
+- (BOOL)_isim_refreshSection:(NSInteger)s footer:(BOOL)footer {
+    NSUInteger generation = _modelGeneration;
+    CGFloat height = footer ? [self _footerHeight:s] : [self _headerHeight:s];
+    if (!_loaded || generation != _modelGeneration) return NO;
+    if (footer) _secs[s].footerH = height;
+    else _secs[s].headerH = height;
+    return YES;
+}
 /* self-sizing rows measure again (new width, edit mode) */
-- (void)_invalidateHeights {
-    /* title headers and footers wrap to the width: measured before the first layout (width 0) they were far too tall */
-    for (NSInteger s = 0; s < _nsecs; s++) { _secs[s].headerH = [self _headerHeight:s]; _secs[s].footerH = [self _footerHeight:s]; }
+- (BOOL)_invalidateHeights {
+    if (!_loaded) return NO;
+    NSUInteger generation = _modelGeneration;
+    /* Title headers and footers wrap to the width. */
+    for (NSInteger s = 0; s < _nsecs; s++) {
+        if (![self _isim_refreshSection:s footer:NO] || ![self _isim_refreshSection:s footer:YES]) return NO;
+    }
     for (NSInteger s = 0; s < _nsecs; s++) for (NSInteger r = 0; r < _secs[s].rows; r++) {
         BOOL fixed = _secs[s].measured[r] && _rowHeight >= 0;
         /* a height from the delegate stays; UITableViewAutomaticDimension from it self-sizes like no delegate height */
         if (!fixed && [self.delegate respondsToSelector:@selector(tableView:heightForRowAtIndexPath:)])
             fixed = [self.delegate tableView:self heightForRowAtIndexPath:[NSIndexPath indexPathForRow:r inSection:s]] >= 0;
+        if (!_loaded || generation != _modelGeneration) return NO;
         if (!fixed) _secs[s].measured[r] = NO;
     }
+    return YES;
 }
 /* ---- layout: visible rows, headers/footers, section cards ---- */
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (!_loaded) [self _rebuildModel];
-    if (fabs(self.contentSize.width - self.bounds.size.width) > 0.5) { [self _invalidateHeights]; [self _positions]; }
+    CGFloat width = self.bounds.size.width;
+    if (fabs(_modelWidth - width) > 0.5 || fabs(self.contentSize.width - width) > 0.5) {
+        if (![self _invalidateHeights]) return;
+        _modelWidth = width;
+        [self _positions];
+    }
     for (int pass = 0; pass < 3; pass++) if (![self _layoutVisible]) break;   /* self-sizing may move rows: redo */
     [self _isim_layoutIndex];
     [self _isim_prefetch];
@@ -793,8 +900,8 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
     CGFloat from = dy < 0 ? top - H : bottom, to = dy < 0 ? top : bottom + H;
     NSMutableSet *window = [NSMutableSet set];
     for (NSInteger s = 0; s < _nsecs; s++) {
-        CGFloat y = _secs[s].top + _secs[s].headerH;
-        for (NSInteger r = 0; r < _secs[s].rows; r++) {
+        CGFloat y;
+        for (NSInteger r = tv_startRow(&_secs[s], from, NO, &y); r < _secs[s].rows; r++) {
             CGFloat h = _secs[s].heights[r];
             if (y + h > from && y < to) [window addObject:[NSIndexPath indexPathForRow:r inSection:s]];
             y += h;
@@ -813,14 +920,16 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
 - (UITableViewHeaderFooterView *)footerViewForSection:(NSInteger)s { id v = _footers[@(s)]; return [v isKindOfClass:[UITableViewHeaderFooterView class]] ? v : nil; }
 /* returns YES if measured heights changed the geometry */
 - (BOOL)_layoutVisible {
+    NSUInteger generation = _modelGeneration;
     CGRect b = self.bounds; CGFloat W = b.size.width, in = [self _inset];
     CGFloat top = b.origin.y - 100, bottom = CGRectGetMaxY(b) + 100;
     BOOL grouped = [self _grouped], changed = NO;
     NSMutableSet *keep = [NSMutableSet set];
     if (_tableHeaderView) { if (_tableHeaderView.superview != self) [self addSubview:_tableHeaderView]; _tableHeaderView.frame = CGRectMake(0, 0, W, _tableHeaderView.bounds.size.height); }
     for (NSInteger s = 0; s < _nsecs; s++) {
-        CGFloat rowsTop = _secs[s].top + _secs[s].headerH, y = rowsTop;
-        CGFloat rowsH = 0; for (NSInteger r = 0; r < _secs[s].rows; r++) rowsH += _secs[s].heights[r];
+        CGFloat y;
+        NSInteger first = tv_startRow(&_secs[s], top, YES, &y);
+        CGFloat rowsTop = _secs[s].rowsTop, rowsH = _secs[s].rowsH;
         BOOL secVisible = _secs[s].top < bottom && rowsTop + rowsH + _secs[s].footerH > top;
         /* inset grouped: the section's rows sit in a rounded card */
         UIView *card = nil;
@@ -831,29 +940,40 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
             card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
             card.hidden = !secVisible;
         }
-        for (NSInteger r = 0; r < _secs[s].rows; r++) {
+        /* Keep advancing by the pre-measurement height until the next pass. */
+        for (NSInteger r = first; r < _secs[s].rows && y <= bottom; r++) {
             CGFloat h = _secs[s].heights[r];
-            NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:s];
-            if (y + h >= top && y <= bottom) {
+            if (y + h >= top) {
+                NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:s];
                 UITableViewCell *c = _visible[ip];
                 BOOL fresh = !c;
-                if (fresh) { c = [self _cellFor:ip]; _visible[ip] = c; }
+                if (fresh) {
+                    c = [self _cellFor:ip];
+                    if (!_loaded || generation != _modelGeneration) return NO;
+                    _visible[ip] = c;
+                }
                 if (!_secs[s].measured[r]) {
                     CGFloat mh = ceil([c sizeThatFits:CGSizeMake(W - 2 * in, 0)].height);
+                    if (!_loaded || generation != _modelGeneration) return NO;
                     _secs[s].measured[r] = YES;
-                    if (fabs(mh - h) > 0.5) { _secs[s].heights[r] = mh; changed = YES; }
+                    if (fabs(mh - h) > 0.5) { _secs[s].heights[r] = mh; _secs[s].indexed = NO; changed = YES; }
                 }
                 UIView *host = card ?: self;
-                if (c.superview != host) [host addSubview:c];
+                if (c.superview != host) {
+                    [host addSubview:c];
+                    if (!_loaded || generation != _modelGeneration) return NO;
+                }
                 CGRect f = card ? CGRectMake(0, y - rowsTop, W - 2 * in, _secs[s].heights[r]) : CGRectMake(0, y, W, _secs[s].heights[r]);
                 if (!CGRectEqualToRect(c.frame, f)) c.frame = f;
                 c._isim_separator = _separatorStyle != UITableViewCellSeparatorStyleNone && (!grouped || r + 1 < _secs[s].rows);
                 if (fresh && [self.delegate respondsToSelector:@selector(tableView:willDisplayCell:forRowAtIndexPath:)]) [self.delegate tableView:self willDisplayCell:c forRowAtIndexPath:ip];
+                if (!_loaded || generation != _modelGeneration) return NO;
                 [keep addObject:ip];
             }
             y += h;
         }
         [self _layoutHeaderFooter:s visible:secVisible];
+        if (!_loaded || generation != _modelGeneration) return NO;
     }
     for (NSIndexPath *ip in [_visible allKeys]) if (![keep containsObject:ip]) { [self _recycle:_visible[ip] at:ip]; [_visible removeObjectForKey:ip]; }
     for (NSNumber *k in [_cards allKeys]) if (k.integerValue >= _nsecs) { [_cards[k] removeFromSuperview]; [_cards removeObjectForKey:k]; }
@@ -865,7 +985,9 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
     return changed;
 }
 - (void)_layoutHeaderFooter:(NSInteger)s visible:(BOOL)visible {
+    NSUInteger generation = _modelGeneration;
     for (int footer = 0; footer < 2; footer++) {
+        if (!_loaded || generation != _modelGeneration) return;
         NSMutableDictionary *map = footer ? _footers : _headers;
         CGFloat h = footer ? _secs[s].footerH : _secs[s].headerH;
         UIView *v = map[@(s)];
@@ -879,7 +1001,12 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
         if (!v) {
             id<UITableViewDelegate> d = self.delegate;
             SEL sel = footer ? @selector(tableView:viewForFooterInSection:) : @selector(tableView:viewForHeaderInSection:);
-            if ([d respondsToSelector:sel]) v = footer ? [d tableView:self viewForFooterInSection:s] : [d tableView:self viewForHeaderInSection:s];
+            if (s == _scrollSection) {
+                if (footer) { v = _scrollFooter; _scrollFooter = nil; }
+                else { v = _scrollHeader; _scrollHeader = nil; }
+            }
+            if (!v && [d respondsToSelector:sel]) v = footer ? [d tableView:self viewForFooterInSection:s] : [d tableView:self viewForHeaderInSection:s];
+            if (!_loaded || generation != _modelGeneration) return;
             if (!v) {
                 SEL tsel = footer ? @selector(tableView:titleForFooterInSection:) : @selector(tableView:titleForHeaderInSection:);
                 NSString *t = [_dataSource respondsToSelector:tsel] ? (footer ? [_dataSource tableView:self titleForFooterInSection:s] : [_dataSource tableView:self titleForHeaderInSection:s]) : nil;
@@ -887,21 +1014,43 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
                     UITableViewHeaderFooterView *hv = [[UITableViewHeaderFooterView alloc] initWithReuseIdentifier:nil];
                     hv._isim_kind = (_style == UITableViewStyleInsetGrouped ? 1 : 0) | (footer ? 2 : 0);
                     hv.textLabel.text = [self _grouped] && !footer ? t.uppercaseString : t;
-                    if (!footer && ![self _grouped]) { hv.textLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; hv.textLabel.textColor = UIColor.labelColor; hv.backgroundColor = UIColor.secondarySystemBackgroundColor; }
+                    if (![self _grouped]) {
+                        hv.backgroundColor = UIColor.secondarySystemBackgroundColor;
+                        if (footer) hv.clipsToBounds = YES;
+                        else { hv.textLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; hv.textLabel.textColor = UIColor.labelColor; }
+                    }
                     v = hv;
                 }
             }
+            if (!_loaded || generation != _modelGeneration) return;
             if (!v) continue;
             map[@(s)] = v;
             SEL will = footer ? @selector(tableView:willDisplayFooterView:forSection:) : @selector(tableView:willDisplayHeaderView:forSection:);
             if ([d respondsToSelector:will]) ((void (*)(id, SEL, id, id, NSInteger))objc_msgSend)(d, will, self, v, s);
         }
-        if (v.superview != self) [self addSubview:v];
-        CGFloat rowsH = 0; for (NSInteger r = 0; r < _secs[s].rows; r++) rowsH += _secs[s].heights[r];
+        if (!_loaded || generation != _modelGeneration) return;
+        if (v.superview != self) {
+            [self addSubview:v];
+            if (!_loaded || generation != _modelGeneration) return;
+        }
+        tv_indexRows(&_secs[s]);   /* self-sizing may have changed this section */
+        CGFloat rowsH = _secs[s].rowsH;
         CGFloat y = footer ? _secs[s].top + _secs[s].headerH + rowsH : _secs[s].top;
-        if (!footer && _style == UITableViewStylePlain) {      /* sticky header */
-            CGFloat pin = self.bounds.origin.y + self.adjustedContentInset.top, end = _secs[s].top + _secs[s].headerH + rowsH - h;
-            y = fmax(y, fmin(pin, end));
+        if (_style == UITableViewStylePlain) {
+            UIEdgeInsets inset = self.adjustedContentInset;
+            if (footer) {
+                /* Float above the bottom inset, within this section and below its header. */
+                CGFloat pin = CGRectGetMaxY(self.bounds) - inset.bottom - h;
+                CGFloat start = _secs[s].top + _secs[s].headerH;
+                UIView *header = _headers[@(s)];
+                if (header) start = fmax(start, CGRectGetMaxY(header.frame));
+                /* A footer that fills the remaining viewport would hide every row. */
+                if (h + (header ? _secs[s].headerH : 0) < self.bounds.size.height - inset.top - inset.bottom)
+                    y = fmin(y, fmax(pin, start));
+            } else {
+                CGFloat pin = self.bounds.origin.y + inset.top;
+                y = fmax(y, fmin(pin, y + rowsH));
+            }
             [self bringSubviewToFront:v];
         }
         v.frame = CGRectMake(0, y, self.bounds.size.width, h);
@@ -923,8 +1072,11 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
 - (NSIndexPath *)indexPathForRowAtPoint:(CGPoint)p {
     if (!_loaded) [self _rebuildModel];
     for (NSInteger s = 0; s < _nsecs; s++) {
-        CGFloat y = _secs[s].top + _secs[s].headerH;
-        for (NSInteger r = 0; r < _secs[s].rows; r++) { if (p.y >= y && p.y < y + _secs[s].heights[r]) return [NSIndexPath indexPathForRow:r inSection:s]; y += _secs[s].heights[r]; }
+        CGFloat y;
+        for (NSInteger r = tv_startRow(&_secs[s], p.y, NO, &y); r < _secs[s].rows && y <= p.y; r++) {
+            y += _secs[s].heights[r];
+            if (p.y < y) return [NSIndexPath indexPathForRow:r inSection:s];
+        }
     }
     return nil;
 }
@@ -995,8 +1147,44 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
     NSIndexPath *ip = [self indexPathForCell:c];
     if (ip && [self.delegate respondsToSelector:@selector(tableView:accessoryButtonTappedForRowWithIndexPath:)]) [self.delegate tableView:self accessoryButtonTappedForRowWithIndexPath:ip];
 }
+/* A positive section height may be spacing only. Resolve just the target
+   section, retaining any custom view for its first actual layout. */
+- (CGFloat)_isim_floatingHeight:(NSInteger)s footer:(BOOL)footer {
+    CGFloat h = footer ? _secs[s].footerH : _secs[s].headerH;
+    if (h <= 0 || (footer ? _footers : _headers)[@(s)]) return h;
+    if (footer ? _scrollFooter : _scrollHeader) return h;
+    NSUInteger generation = _modelGeneration;
+    SEL title = footer ? @selector(tableView:titleForFooterInSection:) : @selector(tableView:titleForHeaderInSection:);
+    if ([_dataSource respondsToSelector:title]) {
+        NSString *t = footer ? [_dataSource tableView:self titleForFooterInSection:s] : [_dataSource tableView:self titleForHeaderInSection:s];
+        if (t.length) return h;
+        if (!_loaded || generation != _modelGeneration || s != _scrollSection) return 0;
+    }
+    id<UITableViewDelegate> d = self.delegate;
+    SEL view = footer ? @selector(tableView:viewForFooterInSection:) : @selector(tableView:viewForHeaderInSection:);
+    if (![d respondsToSelector:view]) return 0;
+    UIView *v = footer ? [d tableView:self viewForFooterInSection:s] : [d tableView:self viewForHeaderInSection:s];
+    if (!_loaded || generation != _modelGeneration || s != _scrollSection) return 0;
+    if (footer) _scrollFooter = v;
+    else _scrollHeader = v;
+    return v ? h : 0;
+}
 - (void)scrollToRowAtIndexPath:(NSIndexPath *)ip atScrollPosition:(UITableViewScrollPosition)pos animated:(BOOL)a {
     CGRect r = [self rectForRowAtIndexPath:ip]; UIEdgeInsets in = self.adjustedContentInset; CGFloat H = self.bounds.size.height;
+    /* Align the row inside the floating views. Only the scroll view's own
+       insets extend the range of valid offsets. */
+    CGFloat minY = -in.top, maxY = self.contentSize.height + in.bottom - H;
+    if (_style == UITableViewStylePlain && ip.section >= 0 && ip.section < _nsecs) {
+        NSInteger s = ip.section;
+        if (s != _scrollSection) { _scrollSection = s; _scrollHeader = _scrollFooter = nil; }
+        NSUInteger generation = _modelGeneration;
+        CGFloat header = [self _isim_floatingHeight:s footer:NO];
+        if (!_loaded || generation != _modelGeneration || s != _scrollSection) return;
+        CGFloat footer = pos == UITableViewScrollPositionTop ? 0 : [self _isim_floatingHeight:s footer:YES];
+        if (!_loaded || generation != _modelGeneration || s != _scrollSection) return;
+        in.top += header;
+        if (footer < H - in.top - in.bottom) in.bottom += footer;
+    }
     CGFloat y;
     switch (pos) {
     case UITableViewScrollPositionTop: y = r.origin.y - in.top; break;
@@ -1005,7 +1193,7 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
     default: { CGFloat vis0 = self.contentOffset.y + in.top, vis1 = self.contentOffset.y + H - in.bottom;
                if (r.origin.y < vis0) y = r.origin.y - in.top; else if (CGRectGetMaxY(r) > vis1) y = CGRectGetMaxY(r) - H + in.bottom; else return; }
     }
-    y = fmax(-in.top, fmin(y, fmax(-in.top, self.contentSize.height + in.bottom - H)));
+    y = fmax(minY, fmin(y, maxY));
     [self setContentOffset:CGPointMake(self.contentOffset.x, y) animated:a];
 }
 
@@ -1018,8 +1206,9 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
             c.showsReorderControl = [_dataSource tableView:self canMoveRowAtIndexPath:[self indexPathForCell:c]];
         [c setEditing:e animated:NO]; [c _isim_closeSwipe];
     }
-    [self _invalidateHeights];
-    if (a && self.window) [UIView animateWithDuration:0.3 animations:^{ [self _layoutVisible]; [self _layoutVisible]; for (UITableViewCell *c in self->_visible.allValues) [c layoutIfNeeded]; }];
+    BOOL refreshed = [self _invalidateHeights];
+    if (refreshed) [self _positions]; /* Section heights may change even when fitted rows do not. */
+    if (refreshed && a && self.window) [UIView animateWithDuration:0.3 animations:^{ [self _layoutVisible]; [self _layoutVisible]; for (UITableViewCell *c in self->_visible.allValues) [c layoutIfNeeded]; }];
     else [self setNeedsLayout];
     isim_ui_set_needs_display();
 }
@@ -1144,7 +1333,7 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
     for (NSIndexPath *ip in ips) {
         UITableViewCell *old = _visible[ip];
         if (old) { [self _recycle:old at:ip]; [_visible removeObjectForKey:ip]; }
-        if (ip.section < _nsecs && ip.row < _secs[ip.section].rows) { [self _setInitialHeight:ip.section row:ip.row]; }
+        if (ip.section < _nsecs && ip.row < _secs[ip.section].rows && ![self _setInitialHeight:ip.section row:ip.row]) return;
     }
     [self _positions]; [self setNeedsLayout];
 }
@@ -1181,7 +1370,37 @@ typedef struct { NSInteger rows; CGFloat headerH, footerH, top; CGFloat *heights
 }
 - (void)setTableHeaderView:(UIView *)v { [_tableHeaderView removeFromSuperview]; _tableHeaderView = v; [self _positions]; [self setNeedsLayout]; }
 - (void)setTableFooterView:(UIView *)v { [_tableFooterView removeFromSuperview]; _tableFooterView = v; [self _positions]; [self setNeedsLayout]; }
-- (void)setRowHeight:(CGFloat)h { _rowHeight = h; _loaded = NO; [self setNeedsLayout]; }
+- (void)setRowHeight:(CGFloat)h {
+    /* A data source may configure the same height on every request.
+       Invalidating a model under construction would abort every pass. */
+    if (_rowHeight == h) return;
+    _rowHeight = h;
+    _loaded = NO;
+    [self setNeedsLayout];
+}
+- (void)_isim_updateSectionHeightsForFooter:(BOOL)footer {
+    if (!_loaded) return;   /* the next model build reads the new height */
+    /* Keep measured rows when only the section spacing changed. */
+    CGFloat width = self.bounds.size.width;
+    if (fabs(_modelWidth - width) > 0.5 || fabs(self.contentSize.width - width) > 0.5) {
+        if (![self _invalidateHeights]) return;
+        _modelWidth = width;
+    } else for (NSInteger s = 0; s < _nsecs; s++) {
+        if (![self _isim_refreshSection:s footer:footer]) return;
+    }
+    [self _positions];
+    [self setNeedsLayout];
+}
+- (void)setSectionHeaderHeight:(CGFloat)h {
+    if (_sectionHeaderHeight == h) return;
+    _sectionHeaderHeight = h;
+    [self _isim_updateSectionHeightsForFooter:NO];
+}
+- (void)setSectionFooterHeight:(CGFloat)h {
+    if (_sectionFooterHeight == h) return;
+    _sectionFooterHeight = h;
+    [self _isim_updateSectionHeightsForFooter:YES];
+}
 - (void)setSeparatorStyle:(UITableViewCellSeparatorStyle)s { _separatorStyle = s; [self setNeedsLayout]; }
 @end
 

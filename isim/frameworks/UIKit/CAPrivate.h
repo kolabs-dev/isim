@@ -27,6 +27,7 @@ CGPoint ca_project(CATransform3D t, double x, double y, double *_Nullable w);
 - (BOOL)_isim_getAnim:(NSString *)keyPath value:(ca_val *)out;      /* subclasses add their keys */
 - (BOOL)_isim_setAnim:(NSString *)keyPath value:(const ca_val *)v;
 - (BOOL)_isim_hasAnimations;
+- (CALayer *)_isim_viewSample;
 - (BOOL)_isim_isViewLayer;
 - (CALayer *)_isim_presentationAt:(double)mediaTime;               /* self when nothing animates */
 - (void)_isim_applyAnimationsTo:(CALayer *)presentation at:(double)mediaTime;
@@ -34,6 +35,10 @@ CGPoint ca_project(CATransform3D t, double x, double y, double *_Nullable w);
 - (void)_isim_drawContentWithModel:(CALayer *)model;               /* subclass content in bounds coordinates */
 - (void)_isim_renderSublayersOf:(CALayer *)model;                  /* sublayers (replicators repeat them) */
 - (void)_isim_markRendered;
+- (BOOL)_isim_panelCurve;                                          /* a glass panel's continuous corner (sheets, popovers) */
+- (void)_isim_setPanelCurve:(BOOL)on;
+- (void)_isim_corner:(double *)room;                              /* for isim_gfx_corner_room */
+- (void)_isim_setCornerRooms:(nullable NSArray<NSNumber *> *)rooms;   /* half the first and last row of a list's card */
 - (nullable id<CAAction>)_isim_implicitAction:(NSString *)key;   /* the action to run for a change of key, if any */
 @end
 
@@ -48,6 +53,7 @@ int ca_begin_corner_curve(CALayer *layer);               /* rounded shapes with 
 void ca_end_corner_curve(int previous);
 void isim_ca_view_shadow_corners(CALayer *layer, CGSize sz, const double *corners, double opacity, double blur, CGSize off);
 extern double ca_time_shift;                                    /* replicator instance delay while rendering */
+void ca_parent_clock_changed(CALayer *child, CALayer *parent);
 void ca_driver_wake(void);                                      /* keeps frames coming while layers animate */
 void ca_driver_add_ticker(id obj);                              /* objects with -_isim_tick:(double)now (emitters) */
 void ca_tx_register(id entry);                                  /* animations added now join the open transactions */

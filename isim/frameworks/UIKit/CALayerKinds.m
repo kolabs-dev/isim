@@ -325,8 +325,21 @@ static id truncated_string(id str, NSString *mode, UIFont *font, UIColor *color,
     return self;
 }
 - (void)dealloc { if (_instanceColor) CGColorRelease(_instanceColor); }
-- (void)setInstanceCount:(NSInteger)n { _instanceCount = n; isim_ui_set_needs_display(); }
-- (void)setInstanceDelay:(CFTimeInterval)d { SHAPE_SET(@"instanceDelay", _instanceDelay = d); }
+/* A changed copy can enter a sleeping child's active interval, or cancel its next wake. */
+- (void)_isim_replicaTimingChanged {
+    for (CALayer *child in [self _isim_subsRaw]) ca_parent_clock_changed(child, self);
+}
+- (void)setInstanceCount:(NSInteger)n {
+    BOOL changed = n != _instanceCount && _instanceDelay != 0;
+    _instanceCount = n;
+    if (changed) [self _isim_replicaTimingChanged];
+    isim_ui_set_needs_display();
+}
+- (void)setInstanceDelay:(CFTimeInterval)d {
+    BOOL changed = d != _instanceDelay && _instanceCount > 1;
+    SHAPE_SET(@"instanceDelay", _instanceDelay = d);
+    if (changed) [self _isim_replicaTimingChanged];
+}
 - (void)setInstanceTransform:(CATransform3D)t { SHAPE_SET(@"instanceTransform", _instanceTransform = t); }
 - (void)setInstanceColor:(CGColorRef)c { SHAPE_SET(@"instanceColor", retain_color(&_instanceColor, c)); }
 - (void)setInstanceRedOffset:(float)v { SHAPE_SET(@"instanceRedOffset", _instanceRedOffset = v); }

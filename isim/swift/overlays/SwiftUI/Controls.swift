@@ -132,7 +132,7 @@ public struct Stepper<Label: View>: View, _PrimitiveView {
         let l = _resolve(label, ctx.child("label"))
         let st = _StepperNode(path: ctx.path + "/stepper", canInc: canIncrement && ctx.environment.isEnabled, canDec: canDecrement && ctx.environment.isEnabled,
                               inc: onIncrement, dec: onDecrement)
-        return _StackNode(path: ctx.path, axis: .horizontal, spacing: 8, alignment: .center, children: [l, _SpacerNode(path: ctx.path + "/sp", minLength: 8), st])
+        return st.labeled(l, in: ctx)
     }
 }
 extension Stepper where Label == Text {
@@ -157,17 +157,18 @@ extension Stepper where Label == Text {
         self.init(label: { Text(title) }, onIncrement: onIncrement, onDecrement: onDecrement, onEditingChanged: onEditingChanged)
     }
 }
-final class _StepperNode: _Node {
+final class _StepperNode: _LabeledControlNode {
     let canInc: Bool, canDec: Bool, inc: (() -> Void)?, dec: (() -> Void)?
     init(path: String, canInc: Bool, canDec: Bool, inc: (() -> Void)?, dec: (() -> Void)?) {
         self.canInc = canInc; self.canDec = canDec; self.inc = inc; self.dec = dec; super.init(path: path, children: [])
     }
-    override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: 94, height: 32) }
+    override var layoutSize: CGSize { CGSize(width: _isimGlassLook ? 93 : 94, height: 32) }
     override func mountView(_ g: _Graph) -> UIView {
         let s = g.view(viewKey) { _SUIStepper(frame: .zero) }
         s.node = self
         // the UIStepper steps around 0; the sign of the change says which button was tapped
         s.minimumValue = canDec ? -1 : 0; s.maximumValue = canInc ? 1 : 0; s.value = 0
+        s.transform = isRTL ? CGAffineTransform(scaleX: -1, y: 1) : .identity      // plus is on the left (UIStepper draws one direction)
         return s
     }
 }
@@ -355,8 +356,10 @@ final class _SegmentedNode: _Node {
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         let l = UILabel(); l.font = .systemFont(ofSize: 13, weight: .semibold)
         let natural = titles.map { t -> CGFloat in l.text = t; return l.sizeThatFits(CGSize(width: 1000, height: 100)).width + 24 }.max() ?? 40
-        return CGSize(width: p.width ?? natural * CGFloat(max(1, titles.count)), height: 32)
+        return CGSize(width: p.width ?? natural * CGFloat(max(1, titles.count)), height: _isimGlassLook ? 31 : 32)
     }
+    /// (from iOS 26 the control draws 1 pt taller than it measures)
+    override func place(_ rect: CGRect) { super.place(rect); frame.size.height = max(frame.height, 32) }
     override func mountView(_ g: _Graph) -> UIView {
         let s = g.view(viewKey) { _SUISegmented(items: titles) }
         s.node = self
@@ -473,7 +476,7 @@ public struct Menu<Label: View, Content: View>: View, _PrimitiveView {
             // menuStyle(.button): the label drawn as a button with the button style around; it opens the menu
             return asButton ? AnyView(Button(action: { presenter.present?() }) { l }) : l
         }()
-        let labelCtx = ctx.child("label").with { $0._foreground = $0._foreground ?? $0._tint ?? .accentColor; $0._menuStyle = nil }
+        let labelCtx = ctx.child("label").with { $0._foreground = $0._foreground ?? $0._tint ?? $0._plainAccent; $0._menuStyle = nil }
         let labelNode = indicator || asButton ? _resolve(shown, labelCtx) : _resolve(label, labelCtx)
         // menu items show their titles whatever the label style around the menu (a toolbar's icon-only labels)
         let contentNode = _resolve(content, ctx.child("content").with { $0._inList = false; $0._labelStyle = nil; $0._labelStyleKind = 0 })

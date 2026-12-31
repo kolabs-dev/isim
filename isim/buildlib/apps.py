@@ -1351,6 +1351,21 @@ def _(a):
     a.objc_app(["main.m"], "Info.plist", ["-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "CoreText"], name="CGExtrasTest")
 
 
+@app("tests/swiftui-layout", products=["SwiftUILayoutTest.app"])
+def _(a):
+    a.swift_app("SwiftUILayoutTest")
+
+
+@app("tests/uikit-paths", products=["UIKitPathsTest.app"], swift=False)
+def _(a):
+    a.objc_app(["main.m"], "Info.plist", ["-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "QuartzCore", "-framework", "UIKit"], name="UIKitPathsTest")
+
+
+@app("tests/uikit-controls", products=["UIKitControlsTest.app"], swift=False)
+def _(a):
+    a.objc_app(["main.m"], "Info.plist", ["-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "QuartzCore", "-framework", "UIKit"], name="UIKitControlsTest")
+
+
 @app("tests/coremidi", products=["CoreMIDITest.app"], swift=False)
 def _(a):
     a.objc_app(["main.m"], "Info.plist", ["-framework", "Foundation", "-framework", "CoreMIDI"], name="CoreMIDITest")

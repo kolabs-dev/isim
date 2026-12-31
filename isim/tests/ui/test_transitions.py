@@ -5,10 +5,13 @@ an interactive (cancelled, then finished) dismissal, UIPageViewController, a col
 fields, the share sheet (Copy to UIPasteboard, custom UIActivity) and UIContentUnavailableConfiguration; on iPad
 (regular width) sheets are centered cards, popovers stay popovers and the split view shows columns.
 Port of tests/ui/transitions.sh."""
-from isimtest import visible
+import plistlib
 import re
+import shutil
 
 import pytest
+
+from isimtest import APPS, ios_major, screen_frames, visible, visible_ids
 
 pytestmark = pytest.mark.os_matrix
 
@@ -41,12 +44,20 @@ def test_iphone(launch, ios, device_data):
     app.wait_log(r"dismissed Flip")                                      # flip horizontal presents and dismisses
 
     app.wait_tap_id("demo-sheet")
-    tree = app.wait_view(r"UIView \(0 437; 402 x 437\) id=sheet-content")
-    assert "__IsimGrabber (183 442; 36 x 5) id=isim-sheet-grabber" in tree, "sheet opens at the medium detent with a grabber"
+    glass = ios_major(ios) >= 26
+    frames = screen_frames(app.wait_view(r"id=isim-sheet-grabber\b"))
+    if glass:
+        # The floating sheet scales its full-width layout. The tree gives the frame before scaling.
+        assert frames["sheet-content"] == pytest.approx((0, 405.35, 402, 470), abs=0.1)
+        assert frames["isim-sheet-grabber"] == pytest.approx((172.19, 420.33, 57.61, 4), abs=0.1)
+    else:
+        assert frames["sheet-content"] == (0, 437, 402, 437)
+        assert frames["isim-sheet-grabber"] == (183, 442, 36, 5)
     app.sleep(0.8)                                                       # the sheet has slid up (no event marks it)
     app.wait_tap_id("sheet-expand")
     app.wait_log(r"expanded to com\.apple\.UIKit\.large")
-    app.wait_view(r"UIView \(0 72; 402 x 802\) id=sheet-content")        # animateChanges selects the large detent
+    large = "62; 402 x 812" if glass else "72; 402 x 802"
+    app.wait_view(rf"UIView \(0 {large}\) id=sheet-content")        # animateChanges selects the large detent
     app.sleep(0.5)
     app.drag(200, 80, 200, 440, 1.2)
     app.wait_log(r"sheet detent com\.apple\.UIKit\.medium")              # dragging moves between detents
@@ -125,6 +136,38 @@ def test_iphone(launch, ios, device_data):
     app.wait_view(r"id=inbox-label text=Welcome, Hello")                 # loading configuration, then content
     assert app.count(r"hello") == 1, "alert: one greeting"
     assert app.quit() == 0
+
+
+def test_sheet_rotation(launch, ios, tmp_path):
+    skip17(ios)
+    # Allow rotation in a scratch copy of the portrait-only sample.
+    source = APPS / "HelloTransitions.app"
+    if not source.is_dir():
+        pytest.skip("HelloTransitions.app is not built")
+    bundle = shutil.copytree(source, tmp_path / source.name)
+    plist = bundle / "Info.plist"
+    info = plistlib.loads(plist.read_bytes())
+    info["UISupportedInterfaceOrientations"] = ["UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeRight"]
+    plist.write_bytes(plistlib.dumps(info))
+    app = launch(bundle, animations=False)
+    app.wait_tap_id("demo-sheet")
+    portrait = screen_frames(app.wait_view(visible("isim-sheet-grabber")))
+    width, height = portrait["isim-presentation"][2:]
+
+    def rotate(orientation, expected_width):
+        app.send(f"rotate {orientation}")
+        tree = app.wait_view(lambda d: screen_frames(d)["sheet-content"][2] == expected_width,
+                             what=f"the sheet spanning the {orientation} window")
+        assert {"isim-sheet-grabber", "sheet-expand"} <= visible_ids(tree)
+        return screen_frames(tree)
+
+    landscape = rotate("landscapeleft", height)
+    assert 0 < landscape["isim-sheet-grabber"][1] < width
+    _, y, _, h = landscape["sheet-expand"]
+    assert 0 < y < y + h <= width, "the Expand button stays on screen"
+    restored = rotate("portrait", width)
+    assert restored["sheet-content"] == pytest.approx(portrait["sheet-content"])
+    assert restored["isim-sheet-grabber"] == pytest.approx(portrait["isim-sheet-grabber"])
 
 
 def test_ipad(launch, ios):

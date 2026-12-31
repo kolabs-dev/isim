@@ -20,7 +20,8 @@ public struct ProposedViewSize: Equatable, Sendable {
 }
 
 public protocol AlignmentID { static func defaultValue(in context: ViewDimensions) -> CGFloat }
-/// Custom alignment IDs get numbers from 100 on (0-2 are leading/center/trailing, top/center/bottom).
+/// Custom alignment IDs start at 100. IDs 3 and 4 are the horizontal list
+/// separator guides or the vertical text baselines, depending on the axis.
 @MainActor final class _AlignmentRegistry {
     static var ids: [ObjectIdentifier: Int] = [:]
     static var defaults: [Int: (ViewDimensions) -> CGFloat] = [:]
@@ -59,6 +60,13 @@ final class _AlignmentGuideNode: _WrapperNode {
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
     override func place(_ rect: CGRect) { frame = rect; child.place(CGRect(origin: .zero, size: rect.size)) }
 }
+/// A guide belongs to the view that declares it. Evaluate it at that view's size and
+/// translate the result through the same child frames used during placement.
+@MainActor private func _guideContent(_ n: _Node, _ size: CGSize) -> (child: _Node, frame: CGRect)? {
+    if let p = n as? _PaddingNode { return (p.child, p.childFrame(in: size)) }
+    if let f = n as? _FrameNode { return (f.child, f.childFrame(in: size)) }
+    return nil
+}
 @MainActor func _explicitGuide(_ n: _Node?, _ s: CGSize, horizontal: Bool, _ id: Int) -> CGFloat? {
     var x = n
     while let c = x {
@@ -66,44 +74,117 @@ final class _AlignmentGuideNode: _WrapperNode {
             return g.compute(ViewDimensions(width: s.width, height: s.height, node: g.child))
         }
         if let st = c as? _StackNode { return _stackGuide(st, s, horizontal: horizontal, id) }
+        // Avoid remeasuring a frame just to discover there is no guide inside it.
+        if let f = c as? _FrameNode, horizontal || (id != 3 && id != 4),
+           !_containsGuide(f.child, horizontal: horizontal, id) { return nil }
+        if let (child, frame) = _guideContent(c, s) {
+            return _explicitGuide(child, frame.size, horizontal: horizontal, id).map { $0 + (horizontal ? frame.minX : frame.minY) }
+        }
         x = c.children.count == 1 && !(c is _ZStackNode) ? c.children[0] : nil
     }
     return nil
 }
-/// A stack's explicit guide comes from its first child that has one (offset by where the stack puts that child).
-@MainActor func _stackGuide(_ st: _StackNode, _ s: CGSize, horizontal: Bool, _ id: Int) -> CGFloat? {
-    let nodes = _flatten(st.children)
-    guard !nodes.isEmpty else { return nil }
-    let sizes = _stackSizes(nodes, axis: st.axis, spacing: st.spacing, _Proposal(width: s.width, height: s.height))
-    let along = horizontal == (st.axis == .horizontal)
-    let crossID = st.axis == .vertical ? st.alignment.horizontal.id : st.alignment.vertical.id
-    let guided = along ? nil : _guidedAxis(nodes, sizes, horizontal: horizontal, crossID)
-    var pos: CGFloat = 0
-    for (i, n) in nodes.enumerated() {
-        let size = sizes[i]
-        if let g = _explicitGuide(n, size, horizontal: horizontal, id) {
-            if along { return pos + g }
-            let extent = horizontal ? s.width : s.height, w = horizontal ? size.width : size.height
-            if let gd = guided { return max(0, (extent - gd.extent) / 2) + gd.offsets[i] + g }
-            let off: CGFloat = crossID == 0 ? 0 : crossID == 2 ? extent - w : (extent - w) / 2
-            return off + g
+/// Where a view's first or last line of text stands (nil: it has no text).
+@MainActor func _textBaseline(_ n: _Node?, _ s: CGSize, first: Bool) -> CGFloat? {
+    guard let n else { return nil }
+    func snapped(_ v: CGFloat) -> CGFloat { (v * _pixels).rounded() * (1 / _pixels) }
+    func line(_ f: UIFont) -> CGFloat { snapped(f.ascender) }
+    switch n {
+    case let g as _AlignmentGuideNode where !g.horizontal && g.id == (first ? 3 : 4):
+        return g.compute(ViewDimensions(width: s.width, height: s.height, node: g.child))
+    case let t as _TextNode:
+        let f = t.fontForBaseline(s.width)
+        return first ? line(f) : s.height - _RichTextNode.up(f.lineHeight) + line(f)
+    case let t as _RichTextNode:
+        guard let up = t.runs.map(\.font.ascender).max(), let down = t.runs.map({ -$0.font.descender }).max() else { return nil }
+        guard _isimGlassLook else { return first ? up : s.height - down }
+        return first ? snapped(up) : s.height - _RichTextNode.up(up + down) + snapped(up)
+    case let st as _StackNode: return _stackGuide(st, s, horizontal: false, first ? 3 : 4)
+    case let i as _ImageNode: return i.baseline(in: s)
+    case let i as _RepresentedSymbol: return i.symbolBaseline(in: s)
+    default:
+        if let (child, frame) = _guideContent(n, s) {
+            return _textBaseline(child, frame.size, first: first).map { $0 + frame.minY }
         }
-        pos += size[st.axis] + st.spacing
+        return n is _WrapperNode ? _textBaseline(n.children[0], s, first: first) : nil
+    }
+}
+/// Automatic vertical spacing from a text edge. A text label uses its own
+/// leading. A button with a non-text edge uses a half-point tighter gap than
+/// a generic view (adapted). Padding and containers supply their own edges.
+@MainActor private func _spacingBelowText(_ node: _Node) -> CGFloat? {
+    if let font = _textFont(node, last: false) { return _RichTextNode.up(font.leading) }
+    var next = node
+    while let wrapper = next as? _WrapperNode {
+        if wrapper is _ButtonNode { return 7.5 }
+        if wrapper is _PaddingNode { break }
+        next = wrapper.child
     }
     return nil
 }
+
+/// The gap a stack leaves between two views when the app sets none: 8 points, but below a line of text the leading of the
+/// text that follows (negative at the largest sizes). A spacer keeps its own minimum length and has no gaps beside it.
+@MainActor func _stackGap(_ a: _Node, _ b: _Node, _ axis: Axis) -> CGFloat {
+    if _isimGlassLook, a.isSpacer || b.isSpacer { return 0 }
+    guard axis == .vertical, _isimGlassLook, _textFont(a, last: true) != nil else { return 8 }
+    return _spacingBelowText(b) ?? 8
+}
+/// The font of the text at a view's top or bottom edge; text beside symbols (as in a label) counts.
+@MainActor func _textFont(_ n: _Node, last: Bool) -> UIFont? {
+        switch n {
+        case let t as _TextNode: return t.font
+        case let t as _RichTextNode: return (last ? t.runs.last : t.runs.first)?.font
+        case is _PaddingNode, is _FrameNode: return nil
+        case let st as _StackNode:
+            let nodes = _flatten(st.children).filter { !$0.isSpacer }
+            if st.axis == .vertical { return (last ? nodes.last : nodes.first).flatMap { _textFont($0, last: last) } }
+            var fonts: [UIFont] = []
+            for c in nodes {
+                if let f = _textFont(c, last: last) { fonts.append(f) } else if (c as? _ImageNode)?.symbolFont == nil, (c as? _FrameNode)?.symbolColumn != true { return nil }
+            }
+            return fonts.max { $0.leading < $1.leading }
+        default: return n is _WrapperNode ? _textFont(n.children[0], last: last) : nil
+        }
+}
+/// Use the first eligible child, except for the last text baseline, which uses the last eligible child.
+@MainActor func _stackGuide(_ st: _StackNode, _ s: CGSize, horizontal: Bool, _ id: Int) -> CGFloat? {
+    let nodes = _flatten(st.children)
+    guard !nodes.isEmpty else { return nil }
+    let gaps = _stackGaps(nodes, st.axis, st.spacing, st.automatic)
+    let sizes = _stackSizes(nodes, axis: st.axis, gaps: gaps, _Proposal(width: s.width, height: s.height))
+    let along = horizontal == (st.axis == .horizontal)
+    let crossID = st.axis == .vertical ? st.alignment.horizontal.id : st.alignment.vertical.id
+    let guided = along ? nil : _guidedAxis(nodes, sizes, horizontal: horizontal, crossID)
+    let last = !horizontal && id == 4
+    var pos: CGFloat = 0
+    var result: CGFloat?
+    for (i, n) in nodes.enumerated() {
+        let size = sizes[i]
+        if let g = !horizontal && (id == 3 || id == 4) ? _textBaseline(n, size, first: id == 3) : _explicitGuide(n, size, horizontal: horizontal, id) {
+            let extent = horizontal ? s.width : s.height, w = horizontal ? size.width : size.height
+            if along { result = pos + g }
+            else if let gd = guided { result = max(0, (extent - gd.extent) / 2) + gd.offsets[i] + g }
+            else { result = (crossID == 0 ? 0 : crossID == 2 ? extent - w : (extent - w) / 2) + g }
+            if !last { return result }
+        }
+        if i < gaps.count { pos += size[st.axis] + gaps[i] }
+    }
+    return result
+}
 @MainActor func _guide(_ n: _Node?, _ s: CGSize, horizontal: Bool, _ id: Int) -> CGFloat {
+    if !horizontal, id == 3 || id == 4 { return _textBaseline(n, s, first: id == 3) ?? s.height }
     if let e = _explicitGuide(n, s, horizontal: horizontal, id) { return e }
     let extent = horizontal ? s.width : s.height
     switch id {
-    case 0: return 0
+    case 0, 3: return 0
     case 1: return extent / 2
-    case 2: return extent
+    case 2, 4: return extent
     default: return _AlignmentRegistry.defaults[id]?(ViewDimensions(width: s.width, height: s.height, node: nil)) ?? 0
     }
 }
 @MainActor func _hasGuides(_ nodes: [_Node], horizontal: Bool, _ id: Int) -> Bool {
-    if id >= 100 { return true }
+    if id >= 100 || (id >= 3 && !horizontal) { return true }
     return nodes.contains { _containsGuide($0, horizontal: horizontal, id) }
 }
 /// Whether _explicitGuide finds a guide in n, without measuring anything (measuring stacks there to look for guides
@@ -179,9 +260,22 @@ extension View {
 public struct ViewSpacing: Sendable {
     public static let zero = ViewSpacing(value: 0)
     let value: CGFloat
+    /// a view with text at its edges: whether it ends with text, and the gap between text and it
+    var endsWithText = false, belowText: CGFloat?
+    var spacer = false
     public init() { value = 8 }
     init(value: CGFloat) { self.value = value }
-    public func distance(to next: ViewSpacing, along axis: Axis) -> CGFloat { max(value, next.value) }
+    @MainActor init(_ node: _Node) {
+        value = 8
+        guard _isimGlassLook else { return }
+        spacer = node.isSpacer
+        endsWithText = _textFont(node, last: true) != nil
+        belowText = _spacingBelowText(node)
+    }
+    public func distance(to next: ViewSpacing, along axis: Axis) -> CGFloat {
+        if axis == .vertical, endsWithText, let gap = next.belowText { return gap }
+        return spacer || next.spacer ? 0 : max(value, next.value)
+    }
     public mutating func formUnion(_ other: ViewSpacing, edges: Edge.Set = .all) {}
     public func union(_ other: ViewSpacing, edges: Edge.Set = .all) -> ViewSpacing { self }
 }
@@ -211,7 +305,7 @@ public struct LayoutSubview: Equatable {
         placer.placed.insert(index)
     }
     public var priority: Double { MainActor.assumeIsolated { node.layoutPriority } }
-    public var spacing: ViewSpacing { ViewSpacing() }
+    public var spacing: ViewSpacing { MainActor.assumeIsolated { ViewSpacing(node) } }
     public subscript<K: LayoutValueKey>(key: K.Type) -> K.Value {
         MainActor.assumeIsolated {
             var x: _Node? = node
@@ -302,9 +396,11 @@ struct _LayoutView<Content: View>: View, _PrimitiveView {
 final class _CustomLayoutNode: _Node {
     let layout: AnyLayout
     let placer = _LayoutPlacer()
+    override func mountChildren(_ g: _Graph, in view: UIView) { g.mountSiblings(children, in: view) }
     lazy var subviews = LayoutSubviews(items: children.enumerated().map { LayoutSubview(node: $1, placer: placer, index: $0) }, rtl: isRTL)
     lazy var cache: AnyLayout._AnyCache = layout.makeCache(subviews: subviews)
     init(path: String, layout: AnyLayout, children: [_Node]) { self.layout = layout; super.init(path: path, children: children) }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? { nil }                 // the layout decides its size, even around a single text
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         var c = cache
         return layout.sizeThatFits(proposal: ProposedViewSize(width: p.width, height: p.height), subviews: subviews, cache: &c)
@@ -399,6 +495,7 @@ final class _ContainerRelativeNode: _WrapperNode {
         return _Proposal(width: axes.contains(.horizontal) ? length(c.width, .horizontal) : p.width,
                          height: axes.contains(.vertical) ? length(c.height, .vertical) : p.height)
     }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? { axes.contains(.vertical) ? nil : child.textHeight(fitting: height) }
     override func sizeThatFits(_ p: _Proposal) -> CGSize {
         let t = target(p)
         let s = child.sizeThatFits(t)
@@ -406,8 +503,7 @@ final class _ContainerRelativeNode: _WrapperNode {
     }
     override func place(_ rect: CGRect) {
         frame = rect
-        let s = child.sizeThatFits(_Proposal(width: rect.width, height: rect.height))
-        child.place(_align(CGSize(width: min(s.width, rect.width), height: min(s.height, rect.height)), in: CGRect(origin: .zero, size: rect.size), alignment))
+        child.place(_align(_sizeIn(rect.size, child), in: CGRect(origin: .zero, size: rect.size), alignment))
     }
 }
 extension View {
@@ -502,6 +598,67 @@ final class _SafeAreaInsetNode: _Node {
     main.place(rect)
     return true
 }
+/// From iOS 26 a vertical scroll view or list that reaches the top or bottom of the safe area runs on to the screen
+/// edge, under the glass bars, its content inset by as much (so it rests, and ends, clear of them).
+@MainActor func _runUnderBars(_ n: _Node, _ abs: CGRect, safe: CGRect, bounds: CGRect, nav: _NavLevel?) {
+    guard _isimGlassLook, n is _ListNode || (n as? _ScrollNode)?.axes.contains(.vertical) == true else { return }
+    guard abs.intersects(bounds), !safe.isEmpty else { return }
+    var bars = UIEdgeInsets.zero, f = abs
+    if abs.minY >= bounds.minY - 0.5, abs.minY <= safe.minY + 0.5 { bars.top = safe.minY - bounds.minY; f.size.height += abs.minY - bounds.minY; f.origin.y = bounds.minY }
+    if abs.maxY <= bounds.maxY + 0.5, abs.maxY >= safe.maxY - 0.5 { bars.bottom = bounds.maxY - safe.maxY; f.size.height = bounds.maxY - f.minY }
+    n.frame = f.offsetBy(dx: n.frame.minX - abs.minX, dy: n.frame.minY - abs.minY)
+    if let s = n as? _ScrollNode { s.barInsets = bars } else if let l = n as? _ListNode { l.barInsets = bars }
+    if bars.top > 0, let nav, nav.scrollKey == nil {
+        nav.scrollKey = n.viewKey
+        (n as? _ScrollNode)?.tracksTitle = true
+    }
+}
+extension UIScrollView {
+    /// The part of the insets that is under the bars (_runUnderBars).
+    var _barInsets: UIEdgeInsets { (self as? _SUIScrollView)?.barInsets ?? (self as? _SUIListScroll)?.barInsets ?? .zero }
+    /// Sets the content insets; content resting at its top stays there.
+    func _setInsets(_ insets: UIEdgeInsets) {
+        guard contentInset != insets else { return }
+        let resting = abs(contentOffset.y + adjustedContentInset.top) < 0.5
+        contentInset = insets
+        if resting { contentOffset.y = -adjustedContentInset.top }
+    }
+    /// How far the content is scrolled from its top.
+    var _scrolledY: CGFloat { contentOffset.y + adjustedContentInset.top }
+    /// The size content shows in between the insets.
+    var _visibleSize: CGSize { bounds.inset(by: adjustedContentInset).size }
+    /// The height of the large title above the content that scrolls away with it.
+    var _titleExtent: CGFloat { (self as? _SUIScrollView)?.titleExtent ?? 0 }
+    /// The offset that puts `r` at an anchor of the visible area, which is taller once the large title is scrolled away.
+    func _offset(placing r: CGRect, at a: UnitPoint) -> CGPoint {
+        let shown = _visibleSize
+        let x = r.minX + (r.width - shown.width) * a.x
+        let distance = r.minY + (r.height - shown.height) * a.y
+        // While the title collapses only the visible bottom moves. After that both edges move together.
+        let y: CGFloat
+        if distance <= 0 { y = 0 }
+        else if distance <= _titleExtent * a.y { y = distance / a.y }
+        else { y = distance + _titleExtent * (1 - a.y) }
+        return _clampedOffset(x: x, y: y)
+    }
+    /// An offset within the content: `p` is the content point at the top left of the visible area.
+    func _offset(showing p: CGPoint) -> CGPoint {
+        // past the top, the large title is scrolled away: the content is visible from the bar down
+        return _clampedOffset(x: p.x, y: p.y > 0 ? p.y + _titleExtent : 0)
+    }
+    /// Distances from the resting offset, including any scroll spent collapsing the title.
+    private func _clampedOffset(x: CGFloat, y: CGFloat) -> CGPoint {
+        let i = adjustedContentInset, v = _visibleSize
+        return CGPoint(x: min(max(0, x), max(0, contentSize.width - v.width)) - i.left,
+                       y: min(y, max(0, contentSize.height - v.height)) - i.top)
+    }
+    /// The content point at the top left of the visible area, at an offset (the inverse of `_offset(showing:)`).
+    func _origin(at o: CGPoint) -> CGPoint {
+        let y = o.y + adjustedContentInset.top
+        return CGPoint(x: o.x + adjustedContentInset.left, y: y > 0 ? max(0, y - ((self as? _SUIScrollView)?.titleExtent ?? 0)) : y)
+    }
+    var _visibleOrigin: CGPoint { _origin(at: contentOffset) }
+}
 extension UIEdgeInsets {
     func adding(_ o: UIEdgeInsets) -> UIEdgeInsets { UIEdgeInsets(top: top + o.top, left: left + o.left, bottom: bottom + o.bottom, right: right + o.right) }
 }
@@ -512,6 +669,7 @@ final class _SafeAreaPaddingNode: _WrapperNode {
     init(path: String, insets: EdgeInsets, child: _Node) { self.insets = insets; super.init(path: path, child: child) }
     override var ignoresSafeArea: Bool { child.ignoresSafeArea }
     var pad: _PaddingNode { _PaddingNode(path: path + "/pad", insets: insets, child: child) }
+    override func textHeight(fitting height: CGFloat) -> CGFloat? { child.textHeight(fitting: height - insets.top - insets.bottom).map { $0 + insets.top + insets.bottom } }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { pad.sizeThatFits(p) }
     override func place(_ rect: CGRect) {
         frame = rect

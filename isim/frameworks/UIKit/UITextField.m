@@ -50,7 +50,16 @@ NSString *const UITextFieldDidEndEditingReasonKey = @"UITextFieldDidEndEditingRe
     isim_ui_set_marked_range(self, NSMakeRange(NSNotFound, 0));
     [self _changed];
 }
-- (void)setPlaceholder:(NSString *)p { _placeholder = [p copy]; [self _changed]; }
+- (void)setTextAlignment:(NSTextAlignment)alignment {
+    if (_textAlignment == alignment) return;
+    _textAlignment = alignment;
+    isim_ui_set_needs_display();
+}
+- (void)setClearButtonMode:(UITextFieldViewMode)mode {
+    if (_clearButtonMode == mode) return;
+    _clearButtonMode = mode;
+    [self _changed];                           /* the right view and clear button share a slot */
+}
 - (void)setFont:(UIFont *)f { _font = f ?: [UIFont systemFontOfSize:17]; [self _changed]; }
 - (void)setTextColor:(UIColor *)c { _textColor = c ?: UIColor.labelColor; isim_ui_set_needs_display(); }
 - (void)setBorderStyle:(UITextBorderStyle)b { _borderStyle = b; [self _changed]; }
@@ -83,6 +92,11 @@ static void tf_put(id o, const void *k, id v) { objc_setAssociatedObject(o, k, v
         self.defaultTextAttributes = a;
     }
     self.text = t.string;
+}
+- (void)setPlaceholder:(NSString *)p {
+    tf_put(self, &kAttrPlaceholder, nil);       /* the new plain string replaces any earlier attributed one */
+    _placeholder = [p copy];
+    [self _changed];
 }
 - (NSAttributedString *)attributedPlaceholder {
     NSAttributedString *a = tf_get(self, &kAttrPlaceholder);
@@ -128,29 +142,35 @@ static CGSize overlay_size(UIView *v) {
     else [_rightView removeFromSuperview];
 }
 
-/* ---- the layout rects (subclasses may change them) ---- */
+/* ---- the layout rects (subclasses may change them) ----
+   Right to left, the left view is on the right, and the right view and the clear button are on the left (each is leading or
+   trailing). A rect here is mirrored within the bounds then; done twice, it is itself again. */
+- (CGRect)_isim_mirror:(CGRect)r in:(CGRect)b {
+    if ([self _isim_isRTL]) r.origin.x = CGRectGetMinX(b) + CGRectGetMaxX(b) - CGRectGetMaxX(r);
+    return r;
+}
 - (CGRect)borderRectForBounds:(CGRect)b { return b; }
 - (CGRect)leftViewRectForBounds:(CGRect)b {
     if (!_leftView) return CGRectZero;
     CGSize s = overlay_size(_leftView);
-    return CGRectMake(b.origin.x, b.origin.y + floor((b.size.height - s.height) / 2), s.width, s.height);
+    return [self _isim_mirror:CGRectMake(b.origin.x, b.origin.y + floor((b.size.height - s.height) / 2), s.width, s.height) in:b];
 }
 - (CGRect)rightViewRectForBounds:(CGRect)b {
     if (!_rightView) return CGRectZero;
     CGSize s = overlay_size(_rightView);
-    return CGRectMake(CGRectGetMaxX(b) - s.width, b.origin.y + floor((b.size.height - s.height) / 2), s.width, s.height);
+    return [self _isim_mirror:CGRectMake(CGRectGetMaxX(b) - s.width, b.origin.y + floor((b.size.height - s.height) / 2), s.width, s.height) in:b];
 }
 - (CGRect)clearButtonRectForBounds:(CGRect)b {
     UIEdgeInsets in = [self _insets];
-    return CGRectMake(CGRectGetMaxX(b) - in.right - 19, b.origin.y + floor((b.size.height - 19) / 2), 19, 19);
+    return [self _isim_mirror:CGRectMake(CGRectGetMaxX(b) - in.right - 19, b.origin.y + floor((b.size.height - 19) / 2), 19, 19) in:b];
 }
 - (CGRect)textRectForBounds:(CGRect)b {
     CGRect r = UIEdgeInsetsInsetRect(b, [self _insets]);
-    if ([self _showsLeft]) { CGFloat x = CGRectGetMaxX([self leftViewRectForBounds:b]); if (x > r.origin.x) { r.size.width -= x - r.origin.x; r.origin.x = x; } }
-    if ([self _showsClear]) r.size.width = fmin(r.size.width, CGRectGetMinX([self clearButtonRectForBounds:b]) - 7 - r.origin.x);
-    else if ([self _showsRight]) r.size.width = fmin(r.size.width, CGRectGetMinX([self rightViewRectForBounds:b]) - r.origin.x);
+    if ([self _showsLeft]) { CGFloat x = CGRectGetMaxX([self _isim_mirror:[self leftViewRectForBounds:b] in:b]); if (x > r.origin.x) { r.size.width -= x - r.origin.x; r.origin.x = x; } }
+    if ([self _showsClear]) r.size.width = fmin(r.size.width, CGRectGetMinX([self _isim_mirror:[self clearButtonRectForBounds:b] in:b]) - 7 - r.origin.x);
+    else if ([self _showsRight]) r.size.width = fmin(r.size.width, CGRectGetMinX([self _isim_mirror:[self rightViewRectForBounds:b] in:b]) - r.origin.x);
     r.size.width = fmax(r.size.width, 0);
-    return r;
+    return [self _isim_mirror:r in:b];
 }
 - (CGRect)editingRectForBounds:(CGRect)b { return [self textRectForBounds:b]; }
 - (CGRect)placeholderRectForBounds:(CGRect)b { return [self textRectForBounds:b]; }
@@ -244,15 +264,19 @@ ISIM_TEXT_INPUT_METHODS
     [super willMoveToWindow:w];
     if (!w && self.window) isim_ui_autofill_field_leaving(self);
 }
+/* on the clear button (the text recognizer leaves such a tap to touchesEnded) */
+- (BOOL)_isim_clearsAt:(CGPoint)p {
+    CGRect b = self.bounds;
+    return [self _showsClear] && [self _isim_mirror:CGRectMake(p.x, 0, 0, 0) in:b].origin.x > CGRectGetMinX([self _isim_mirror:[self clearButtonRectForBounds:b] in:b]) - 8;
+}
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)e {
     [super touchesEnded:touches withEvent:e];
     UITouch *t = touches.anyObject;
     CGPoint p = [t locationInView:self];
-    if (!CGRectContainsPoint(self.bounds, p)) return;
-    if (_editing && [self _showsClear] && p.x > CGRectGetMinX([self clearButtonRectForBounds:self.bounds]) - 8) {
+    if (!self.enabled || !CGRectContainsPoint(self.bounds, p)) return;
+    if ([self _isim_clearsAt:p]) {                   /* before editing begins: the keyboard may move the field */
         id<UITextFieldDelegate> d = _delegate;
         if (![d respondsToSelector:@selector(textFieldShouldClear:)] || [d textFieldShouldClear:self]) [self _isim_replaceRange:NSMakeRange(0, _storage.length) withText:@""];
-        return;
     }
     [self becomeFirstResponder];
 }
@@ -260,11 +284,13 @@ ISIM_TEXT_INPUT_METHODS
 /* ---- geometry ---- */
 - (UIEdgeInsets)_insets {
     switch (_borderStyle) {
-    case UITextBorderStyleRoundedRect: return UIEdgeInsetsMake(7, 8, 7, 8);
-    case UITextBorderStyleLine: case UITextBorderStyleBezel: return UIEdgeInsetsMake(4, 4, 4, 4);
+    case UITextBorderStyleRoundedRect: return isim_ui_glass() ? UIEdgeInsetsMake(7, 7, 7, 7) : UIEdgeInsetsMake(7, 8, 7, 8);
+    case UITextBorderStyleLine: if (isim_ui_glass()) return UIEdgeInsetsMake(2, 2, 2, 2);
+    case UITextBorderStyleBezel: return UIEdgeInsetsMake(4, 4, 4, 4);
     default: return UIEdgeInsetsZero;
     }
 }
+- (UIColor *)_isim_clearColor { return UIColor.tertiaryLabelColor; }
 - (BOOL)_showsClear {
     switch (_clearButtonMode) {
     case UITextFieldViewModeAlways: return _storage.length > 0;
@@ -292,6 +318,11 @@ ISIM_TEXT_INPUT_METHODS
     UIEdgeInsets in = [self _insets];
     CGFloat w = self.bounds.size.width > 0 ? self.bounds.size.width - in.left - in.right : 0;
     CGSize s = [self _textSizeForWidth:w];
+    if (isim_ui_glass() && _borderStyle == UITextBorderStyleRoundedRect && ![self _multiline]) {      /* iOS 26: 34 points at 17, with room for the longer of text and placeholder */
+        double px = fmax(1, isim_ui_device()->scale);
+        CGFloat other = _storage.length && _placeholder.length ? isim_ui_measure(_placeholder, _font, 0, 1).width : 0;
+        return CGSizeMake(ceil(fmax(s.width, other) * px - .02) / px + in.left + in.right + 14, floor(_font.lineHeight) + in.top + in.bottom);
+    }
     return CGSizeMake(ceil(s.width) + in.left + in.right + 2, ceil(MAX(s.height, [self _lineHeight])) + in.top + in.bottom);
 }
 - (CGSize)_isim_intrinsicSizeForWidth:(CGFloat)w {
@@ -304,10 +335,13 @@ ISIM_TEXT_INPUT_METHODS
 
 /* text layout: the text area, and where character index i sits (top-left of its caret) */
 - (CGRect)_textArea { return _editing ? [self editingRectForBounds:self.bounds] : [self textRectForBounds:self.bounds]; }
+static CGFloat field_line_y(CGRect area, CGFloat height) {
+    return area.origin.y + (isim_ui_glass() ? isim_ui_centered(area.size.height, height) : floor((area.size.height - height) / 2));
+}
 - (CGFloat)_lineTop {          /* single line: vertically centred */
     CGRect r = [self _textArea];
     CGSize ts = isim_ui_measure(@" ", _font, 0, 1);
-    return r.origin.y + floor((r.size.height - ts.height) / 2);
+    return field_line_y(r, ts.height);
 }
 - (CGFloat)_alignOffset:(CGFloat)textW area:(CGFloat)w {
     if (textW >= w) return 0;
@@ -320,6 +354,7 @@ ISIM_TEXT_INPUT_METHODS
     i = MIN(i, s.length);
     if ([self _multiline]) {
         if (!i) return r.origin;
+        if (i < s.length) i = [s rangeOfComposedCharacterSequenceAtIndex:i].location;  /* A partial cluster can wrap before its full form. */
         NSString *prefix = [s substringToIndex:i];
         CGPoint p = isim_ui_text_end_point(prefix, _font, r.size.width);
         if ([prefix hasSuffix:@"\n"] && p.x > 0.5) p = CGPointMake(0, p.y + [self _lineHeight]);
@@ -335,21 +370,33 @@ ISIM_TEXT_INPUT_METHODS
 }
 - (NSUInteger)_isim_indexAtPoint:(CGPoint)p {
     NSString *s = [self _shown];
-    CGFloat lh = [self _lineHeight];
     NSUInteger lo = 0, hi = s.length;
     BOOL multi = [self _multiline];
-    CGFloat line = multi ? floor((p.y - [self _textArea].origin.y) / lh) : 0;
-    if (multi && line < 0) return 0;
+    CGFloat rowCutoff = 0, rowEnd = 0;
+    if (multi) {
+        if (p.y < [self _textArea].origin.y || !hi) return 0;
+        /* Find an insertion point on the tapped row. Fitted line advances
+           can differ from the rounded caret height and vary by script. */
+        while (lo < hi) {
+            NSUInteger mid = lo + (hi - lo + 1) / 2;
+            if ([self _caretPointFor:mid].y <= p.y) lo = mid; else hi = mid - 1;
+        }
+        /* Different ascenders can shift a prefix within a row on older systems. */
+        CGFloat rowY = [self _caretPointFor:hi].y, lh = [self _lineHeight];
+        if (hi == s.length && p.y >= rowY + lh) return hi;
+        rowCutoff = rowY - lh / 2;
+        rowEnd = rowY + lh / 2;
+        hi = s.length;
+        lo = 0;
+    }
     while (lo < hi) {
         NSUInteger mid = (lo + hi) / 2;
         CGPoint c = [self _caretPointFor:mid];
-        CGFloat cl = multi ? floor((c.y - [self _textArea].origin.y + lh / 2) / lh) : 0;
-        if (cl < line || (cl == line && c.x < p.x)) lo = mid + 1; else hi = mid;
+        if ((multi && c.y < rowCutoff) || ((!multi || c.y < rowEnd) && c.x < p.x)) lo = mid + 1; else hi = mid;
     }
     if (lo > 0) {
         CGPoint a = [self _caretPointFor:lo - 1], b = [self _caretPointFor:lo];
-        CGFloat bl = multi ? floor((b.y - [self _textArea].origin.y + lh / 2) / lh) : 0;
-        if (bl != line || fabs(a.x - p.x) < fabs(b.x - p.x)) lo--;
+        if ((multi && b.y >= rowEnd) || ((!multi || a.y >= rowCutoff) && fabs(a.x - p.x) < fabs(b.x - p.x))) lo--;
     }
     if (lo < _storage.length) lo = [_storage rangeOfComposedCharacterSequenceAtIndex:lo].location;
     return MIN(lo, _storage.length);
@@ -387,12 +434,20 @@ ISIM_TEXT_INPUT_METHODS
     else if (_borderStyle == UITextBorderStyleRoundedRect) {
         double bg[4], line[4];
         isim_ui_rgba(self.backgroundColor ? UIColor.clearColor : UIColor.systemBackgroundColor, bg);
-        isim_ui_rgba(UIColor.separatorColor, line);
+        CGFloat inset = .25, width = .5;
+        if (isim_ui_glass()) {
+            inset = 0;
+            width = 1.0 / MAX(1, UIScreen.mainScreen.scale);
+            BOOL dark = isim_ui_style() == UIUserInterfaceStyleDark;
+            CGFloat alpha = UIAccessibilityIsDarkerSystemColorsEnabled() ? .45 : self.enabled ? .20 : .17;
+            isim_ui_rgba([UIColor colorWithWhite:dark ? 1 : 0 alpha:alpha], line);
+            if (!self.enabled && bg[3] > 0) bg[0] = bg[1] = bg[2] = dark ? .02 : .98;
+        } else isim_ui_rgba(UIColor.separatorColor, line);
         if (bg[3] > 0) isim_gfx_fill_rounded(0, 0, b.size.width, b.size.height, 5, bg);
-        isim_gfx_stroke_rounded(0.25, 0.25, b.size.width - 0.5, b.size.height - 0.5, 5, 0.5, line);
+        isim_gfx_stroke_rounded(inset, inset, b.size.width - 2 * inset, b.size.height - 2 * inset, 5, width, line);
     } else if (_borderStyle == UITextBorderStyleLine || _borderStyle == UITextBorderStyleBezel) {
         double line[4]; isim_ui_rgba(UIColor.labelColor, line);
-        isim_gfx_stroke_rounded(0.5, 0.5, b.size.width - 1, b.size.height - 1, 0, 1, line);
+        isim_gfx_stroke_rounded(0, 0, b.size.width, b.size.height, 0, 1, line);        /* inside the edge */
     }
     if (isim_ui_autofill_strong(self)) {                 /* an AutoFill strong password: the field turns yellow */
         double y[4]; isim_ui_rgba([UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
@@ -424,15 +479,18 @@ ISIM_TEXT_INPUT_METHODS
         }
     }
     isim_gfx_restore();
-    if ([self _showsClear]) {
-        double c[4]; isim_ui_rgba(UIColor.tertiaryLabelColor, c);
-        CGRect cr = [self clearButtonRectForBounds:b];
-        CGFloat x = cr.origin.x, y = cr.origin.y;
-        isim_gfx_fill_ellipse(x, y, 19, 19, c);
-        double w[4]; isim_ui_rgba(UIColor.systemBackgroundColor, w);
-        isim_path_begin(); isim_path_move(x + 6, y + 6); isim_path_line(x + 13, y + 13); isim_path_move(x + 13, y + 6); isim_path_line(x + 6, y + 13);
-        isim_path_stroke(1.6, w);
-    }
+    if ([self _showsClear]) [self _isim_drawClearIn:[self clearButtonRectForBounds:b]];
+}
+- (void)_isim_drawClearIn:(CGRect)cr { [self _isim_drawClearAt:CGPointMake(CGRectGetMidX(cr), CGRectGetMidY(cr)) radius:cr.size.width / 2]; }
+/* the symbol xmark.circle.fill: what is under it shows in its cross, whose ends are round */
+- (void)_isim_drawClearAt:(CGPoint)at radius:(CGFloat)radius {
+    static const double none[4];
+    double c[4], x = at.x, y = at.y, arm = .3296 * radius; isim_ui_rgba([self _isim_clearColor], c);
+    isim_gfx_push_group();
+    isim_gfx_fill_ellipse(x - radius, y - radius, 2 * radius, 2 * radius, c);
+    isim_path_begin(); isim_path_move(x - arm, y - arm); isim_path_line(x + arm, y + arm); isim_path_move(x + arm, y - arm); isim_path_line(x - arm, y + arm);
+    isim_gfx_save(); isim_gfx_set_blend(5); isim_path_set_line_style(1, 1, 10, NULL, 0, 0); isim_path_stroke(.184 * radius, none); isim_gfx_restore();
+    isim_gfx_pop_group(1);
 }
 /* the text (scrolled to the caret) and the placeholder in their rects; subclasses may draw them differently */
 - (void)drawTextInRect:(CGRect)r {
@@ -443,17 +501,23 @@ ISIM_TEXT_INPUT_METHODS
         CGSize ts = isim_ui_measure(text, _font, 0, 1);
         dr = CGRectMake([self _caretPointFor:0].x, [self _lineTop], MAX(ts.width, r.size.width) + 4, ts.height);
     }
-    isim_ui_draw_text(text, _font, _textColor, dr, multi ? [self _isim_alignment] : NSTextAlignmentLeft, multi ? _isim_maxLines : 1, self.enabled ? 1 : 0.5);
+    isim_ui_draw_text(text, _font, _textColor, dr, multi ? [self _isim_alignment] : NSTextAlignmentLeft, multi ? _isim_maxLines : 1, self.enabled || isim_ui_glass() ? 1 : 0.5);
 }
+- (UIColor *)_isim_placeholderColor { return UIColor.placeholderTextColor; }
 - (void)drawPlaceholderInRect:(CGRect)r {
     NSAttributedString *ap = tf_get(self, &kAttrPlaceholder);
+    if (!ap.length) ap = nil;
     BOOL multi = [self _multiline];
     UIFont *f = [ap attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] ?: _font;
-    UIColor *c = [ap attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] ?: UIColor.placeholderTextColor;
+    UIColor *c = [ap attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] ?: [self _isim_placeholderColor];
     NSString *text = _placeholder ?: @"";
     CGSize ts = isim_ui_measure(text, f, 0, 1);
-    CGRect dr = multi ? r : CGRectMake(r.origin.x + [self _alignOffset:ts.width area:r.size.width], r.origin.y + floor((r.size.height - ts.height) / 2), MAX(ts.width, r.size.width) + 4, ts.height);
-    isim_ui_draw_text(text, f, c, dr, multi ? [self _isim_alignment] : NSTextAlignmentLeft, multi ? _isim_maxLines : 1, self.enabled ? 1 : 0.5);
+    /* The placeholder's label spans the text area. Align the actual line in that
+       box, before its glyph positions are snapped, rather than translating a
+       left-aligned bitmap by half the difference of two rounded widths. */
+    CGRect dr = multi ? r : CGRectMake(r.origin.x, field_line_y(r, ts.height), r.size.width, ts.height);
+    BOOL dim = !self.enabled && (ap || _borderStyle != UITextBorderStyleRoundedRect || !isim_ui_glass());
+    isim_ui_draw_text(text, f, c, dr, [self _isim_alignment], multi ? _isim_maxLines : 1, dim ? 0.5 : 1);
 }
 @end
 

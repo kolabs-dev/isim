@@ -204,9 +204,9 @@ public struct GraphicsContext {
         public static var foreground: Shading { Shading(kind: .style(ForegroundStyle())) }
         public static func color(_ color: Color) -> Shading { Shading(kind: .style(color)) }
         public static func color(_ colorSpace: Color.RGBColorSpace = .sRGB, red: Double, green: Double, blue: Double, opacity: Double = 1) -> Shading {
-            Shading(kind: .style(Color(red: red, green: green, blue: blue, opacity: opacity)))
+            Shading(kind: .style(Color(colorSpace, red: red, green: green, blue: blue, opacity: opacity)))
         }
-        public static func color(_ colorSpace: Color.RGBColorSpace = .sRGB, white: Double, opacity: Double = 1) -> Shading { Shading(kind: .style(Color(white: white, opacity: opacity))) }
+        public static func color(_ colorSpace: Color.RGBColorSpace = .sRGB, white: Double, opacity: Double = 1) -> Shading { Shading(kind: .style(Color(colorSpace, white: white, opacity: opacity))) }
         public static func style<S: ShapeStyle>(_ style: S) -> Shading { Shading(kind: .style(style)) }
         public static func linearGradient(_ gradient: Gradient, startPoint: CGPoint, endPoint: CGPoint, options: GradientOptions = GradientOptions()) -> Shading {
             Shading(kind: .linear(gradient, startPoint, endPoint, options))

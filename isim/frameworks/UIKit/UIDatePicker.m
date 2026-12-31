@@ -138,7 +138,7 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
 @interface __IsimCalendarView : UIView
 @property (nonatomic, strong) NSDate *date, *minimumDate, *maximumDate;
 @property (nonatomic, copy) void (^onPick)(NSDate *day);
-- (void)showMonthOf:(NSDate *)d;
+- (void)setDateAndShowMonth:(NSDate *)d;
 @end
 @implementation __IsimCalendarView { int _year, _month; UILabel *_title; UIButton *_prev, *_next; NSMutableArray<UILabel *> *_weekdays; NSMutableArray<__IsimDayCell *> *_cells; UIImageView *_chev; }
 - (instancetype)initWithFrame:(CGRect)f {
@@ -163,14 +163,15 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
             [c addTarget:self action:@selector(_isim_tapDay:) forControlEvents:UIControlEventTouchUpInside];
             [self addSubview:c]; [_cells addObject:c];
         }
-        _date = [NSDate date];
-        [self showMonthOf:_date];
     }
     return self;
 }
 - (CGSize)intrinsicContentSize { return CGSizeMake(343, 330); }
 - (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(s.width > 0 && s.width < 1e5 ? s.width : 343, 330); }
-- (void)showMonthOf:(NSDate *)d { struct tm t = dp_tm(d); _year = t.tm_year; _month = t.tm_mon; [self _isim_refresh]; }
+- (void)setDateAndShowMonth:(NSDate *)d {
+    struct tm t = dp_tm(d); _year = t.tm_year; _month = t.tm_mon;
+    self.date = d;
+}
 - (void)setDate:(NSDate *)d { _date = d; [self _isim_refresh]; }
 - (void)_isim_prev { if (--_month < 0) { _month = 11; _year--; } [self _isim_refresh]; NSLog(@"isim: calendar shows %d-%02d", _year + 1900, _month + 1); }
 - (void)_isim_next { if (++_month > 11) { _month = 0; _year++; } [self _isim_refresh]; NSLog(@"isim: calendar shows %d-%02d", _year + 1900, _month + 1); }
@@ -303,6 +304,8 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
 /* ---- structure ---- */
 - (void)_isim_rebuild {
     _building = YES;
+    /* The open card belongs to the window, outside the subtree below. */
+    [_popover close]; _popover = nil;
     [_wheels removeFromSuperview]; _wheels = nil; _ds = nil;
     [_calendar removeFromSuperview]; _calendar = nil;
     [_timeLabel removeFromSuperview]; _timeLabel = nil;
@@ -342,7 +345,7 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
 - (UIPickerView *)_isim_makeWheelsFor:(UIDatePickerMode)m {
     UIPickerView *pv = [UIPickerView new];
     __IsimDateWheels *ds = [__IsimDateWheels new];
-    ds.minuteInterval = _minuteInterval; ds.twelveHour = dp_12h(); ds.months = dp_month_names(NO);
+    ds.minuteInterval = _minuteInterval; ds.twelveHour = dp_12h();
     NSMutableArray *cols = [NSMutableArray array];
     switch (m) {
     case UIDatePickerModeTime: [cols addObjectsFromArray:@[@(COL_HOUR), @(COL_MINUTE)]]; if (ds.twelveHour) [cols addObject:@(COL_AMPM)]; break;
@@ -355,6 +358,7 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
     struct tm b = dp_tm(_date); b.tm_hour = 12; b.tm_min = 0; b.tm_sec = 0; ds.base = b;
     for (NSUInteger k = 0; k < cols.count; k++) {
         int c = [cols[k] intValue];
+        if (c == COL_MONTH) ds.months = dp_month_names(NO);
         if (c == COL_MONTH || c == COL_DAY || c == COL_HOUR || c == COL_MINUTE || c == COL_CD_MINUTES) [pv _isim_setCyclic:YES forComponent:(NSInteger)k];
         if (c == COL_HOUR) [pv _isim_setAlignment:NSTextAlignmentRight forComponent:(NSInteger)k];
         if (c == COL_MINUTE || c == COL_AMPM) [pv _isim_setAlignment:NSTextAlignmentLeft forComponent:(NSInteger)k];
@@ -369,6 +373,10 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
 }
 
 /* model -> views */
+- (void)_isim_updatePills {
+    if (_datePill) _datePill.text = dp_styled(_date, NSDateFormatterMediumStyle, NSDateFormatterNoStyle);
+    if (_timePill) _timePill.text = dp_styled(_date, NSDateFormatterNoStyle, NSDateFormatterShortStyle);
+}
 - (void)_isim_sync:(BOOL)animated {
     if (_building) return;
     if (_datePickerMode != UIDatePickerModeCountDownTimer) {
@@ -376,10 +384,9 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
         if (c != _date) _date = c;
     }
     if (_wheels) [self _isim_setWheels:_wheels from:_date animated:animated];
-    _calendar.date = _date;
-    if (_calendar && !animated) [_calendar showMonthOf:_date];
-    _datePill.text = dp_styled(_date, NSDateFormatterMediumStyle, NSDateFormatterNoStyle);
-    _timePill.text = dp_styled(_date, NSDateFormatterNoStyle, NSDateFormatterShortStyle);
+    if (animated) _calendar.date = _date;
+    else [_calendar setDateAndShowMonth:_date];
+    [self _isim_updatePills];
     [self setNeedsLayout];
     isim_ui_set_needs_display();
 }
@@ -455,8 +462,7 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
 }
 - (void)_isim_changed {
     _calendar.date = _date;
-    _datePill.text = dp_styled(_date, NSDateFormatterMediumStyle, NSDateFormatterNoStyle);
-    _timePill.text = dp_styled(_date, NSDateFormatterNoStyle, NSDateFormatterShortStyle);
+    [self _isim_updatePills];
     [self invalidateIntrinsicContentSize];
     [self setNeedsLayout];
     NSLog(@"isim: date picker value %@", dp_format(_date, @"yyyy-MM-dd HH:mm"));
@@ -472,7 +478,7 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
 /* ---- compact popovers ---- */
 - (void)_isim_openDate:(__IsimDatePill *)pill {
     __IsimCalendarView *cal = [__IsimCalendarView new];
-    cal.minimumDate = _minimumDate; cal.maximumDate = _maximumDate; cal.date = _date; [cal showMonthOf:_date];
+    cal.minimumDate = _minimumDate; cal.maximumDate = _maximumDate; [cal setDateAndShowMonth:_date];
     __weak UIDatePicker *ws = self;
     __IsimDatePopover *pop = [self _isim_popover:cal size:CGSizeMake(MIN(360, self.window.bounds.size.width - 32), 340) from:pill];
     __weak __IsimDatePopover *wpop = pop;
@@ -498,7 +504,7 @@ enum { COL_MONTH, COL_DAY, COL_YEAR, COL_HOUR, COL_MINUTE, COL_AMPM, COL_DATE, C
     UIView *card = [UIView new];
     card.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) { return t.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.17 alpha:1] : UIColor.whiteColor; }];
     card.layer.cornerRadius = 13; card.layer.cornerCurve = kCACornerCurveContinuous;
-    card.layer.shadowColor = UIColor.blackColor.CGColor; card.layer.shadowOpacity = 0.1; card.layer.shadowRadius = 12; card.layer.shadowOffset = CGSizeMake(0, 4);
+    card.layer.shadowColor = UIColor.blackColor.CGColor; card.layer.shadowOpacity = 0.1; card.layer.shadowRadius = 6; card.layer.shadowOffset = CGSizeMake(0, 4);
     card.tintColor = self.tintColor;
     content.frame = CGRectMake(0, 4, size.width, size.height);
     [card addSubview:content];

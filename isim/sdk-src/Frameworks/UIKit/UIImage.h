@@ -84,6 +84,9 @@ typedef NS_ENUM(NSInteger, UIImageResizingMode) { UIImageResizingModeTile = 0, U
 @property (nonatomic, readonly) CGFloat scale;
 @property (nonatomic, readonly) UIImageRenderingMode renderingMode;
 @property (nonatomic, readonly, getter=isSymbolImage) BOOL symbolImage;
+@property (nonatomic, readonly) BOOL _isim_hasSymbolMetrics;        /* zero is also a valid measured baseline */
+@property (nonatomic, readonly) CGFloat _isim_symbolBaseline;           /* isim: how far a symbol's baseline is above its bottom, 0 if iOS's is not known */
+@property (nonatomic, readonly) CGFloat _isim_middle;                /* of its alignment rect, from the top (UIImage.m) */
 @property (nullable, nonatomic, readonly, copy) UIImageSymbolConfiguration *symbolConfiguration;
 - (UIImage *)imageWithRenderingMode:(UIImageRenderingMode)renderingMode;
 - (UIImage *)imageWithTintColor:(UIColor *)color;

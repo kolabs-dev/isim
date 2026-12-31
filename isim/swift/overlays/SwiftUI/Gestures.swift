@@ -48,26 +48,33 @@ nonisolated(unsafe) private var kTargets: UInt8 = 0
 }
 
 // MARK: - Drag
-/// A touch that moves at least `minimumDistance` (0: from touch down); location relative to the gesture's view.
+/// A touch that moves at least `minimumDistance` (0: from touch down).
 final class _SUIDragRecognizer: UIGestureRecognizer {
     var minimumDistance: CGFloat = 10
-    var start: CGPoint = .zero, startTime = Date(), samples: [(CGPoint, TimeInterval)] = [], current: CGPoint = .zero
+    var space: CoordinateSpace = .local
+    var start: CGPoint = .zero, samples: [(CGPoint, TimeInterval)] = [], current: CGPoint = .zero
     var tracked: UITouch?
+    // Store each point in the requested space at sample time. Moving the view must not move a global start point.
+    private func sample(_ t: UITouch) {
+        if let view, space != .global { current = _livePoint(t.location(in: view), in: view, space) }
+        else { current = t.location(in: nil) }
+        samples.append((current, t.timestamp))
+        while samples.count > 5 || t.timestamp - samples[0].1 > 0.1 { samples.removeFirst() }
+    }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard tracked == nil, let t = touches.first else { return }
-        tracked = t; start = t.location(in: view); current = start; startTime = Date(); samples = [(start, t.timestamp)]
+        tracked = t; samples.removeAll(keepingCapacity: true); sample(t); start = current
         if minimumDistance <= 0 { state = .began }
     }
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let t = tracked, touches.contains(t) else { return }
-        current = t.location(in: view)
-        samples.append((current, t.timestamp)); if samples.count > 5 { samples.removeFirst() }
+        sample(t)
         if state == .possible { if hypot(current.x - start.x, current.y - start.y) >= minimumDistance { state = .began } }
         else if state == .began || state == .changed { state = .changed }
     }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let t = tracked, touches.contains(t) else { return }
-        current = t.location(in: view)
+        sample(t)                   // lifting after a hold has zero velocity, even without another move event
         state = (state == .began || state == .changed) ? .ended : .failed
     }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = (state == .began || state == .changed) ? .cancelled : .failed }
@@ -105,13 +112,10 @@ public struct DragGesture: Gesture {
         let e = (c == nil && en == nil) ? e0 : _GestureEvents(changed: { c?($0); e0.changed($0) }, ended: { en?($0); e0.ended($0) }, cancelled: e0.cancelled)
         let g = _SUIDragRecognizer(target: nil, action: nil)
         g.minimumDistance = minimumDistance
-        let space = coordinateSpace
+        g.space = coordinateSpace
         _addRecognizer(g, to: view) { r in
             let d = r as! _SUIDragRecognizer
-            var v = d.value
-            if space != .local, let dv = d.view {             // .global, .named, .scrollView (Geometry+Spaces.swift)
-                v.location = _livePoint(v.location, in: dv, space); v.startLocation = _livePoint(v.startLocation, in: dv, space)
-            }
+            let v = d.value
             switch r.state {
             case .began, .changed: e.changed(v)
             case .ended: e.ended(v)
@@ -484,12 +488,28 @@ final class _GestureNode: _WrapperNode {
         return v
     }
 }
-/// Whether a view or one of its subviews (shown, not transparent containers) covers a point (in its coordinates).
-@MainActor func _drawsAt(_ v: UIView, _ p: CGPoint) -> Bool {
-    if v.isHidden || v.alpha <= 0.01 { return false }
-    if !(v is _PassthroughView || v is _PassthroughViewBase), v.bounds.contains(p) { return true }
-    if v.clipsToBounds && !v.bounds.contains(p) { return false }
-    return v.subviews.contains { _drawsAt($0, $0.convert(p, from: v)) }
+/// Whether a point (in its coordinates) is on something a view shows, or in its contentShape. Like SwiftUI, a gesture or
+/// a plain button takes no touches in the gaps of its content: a Spacer, padding, a clear colour, outside a shape,
+/// inside a stroke. Views of unknown content (an app's UIView) take them all over.
+@MainActor func _takesTouch(_ v: UIView, _ p: CGPoint) -> Bool {
+    if v.isHidden || v.alpha <= 0 { return false }                  // (.opacity(0.001) is a common invisible target)
+    let inside = v.bounds.contains(p)
+    if v.clipsToBounds && !inside { return false }
+    if let c = v as? _SUIContentShapeView { return c.contains(p) }
+    if let c = v as? _SUIPathClipView, !c.clipPath.contains(p, eoFill: c.eoFill) { return false }
+    if let s = v as? _SUIPathView {
+        return s.ops.contains { op in op.stroke.map { op.path.strokedPath($0).contains(p) } ?? op.path.contains(p, eoFill: op.eoFill) }
+    }
+    guard v is _PassthroughView || v is _PassthroughViewBase || v is _SUIControl || v is _SUIGestureView || v is _SUIPathClipView || v is _SUIColorView else {
+        // text, images, materials, platform views, a filled shape (a rounded view)
+        let r = v.layer.cornerRadius
+        return inside && (r == 0 || UIBezierPath(roundedRect: v.bounds, cornerRadius: r).contains(p))
+    }
+    if inside, let c = v.backgroundColor, c.cgColor.alpha > 0 {
+        let r = v.layer.cornerRadius
+        if r == 0 || UIBezierPath(roundedRect: v.bounds, cornerRadius: r).contains(p) { return true }
+    }
+    return v.subviews.contains { _takesTouch($0, $0.convert(p, from: v)) }
 }
 /// The view a `.gesture` wraps: it owns the gesture's recognizers (rebuilt with the latest closures on each update).
 final class _SUIGestureView: UIView {
@@ -513,10 +533,10 @@ final class _SUIGestureView: UIView {
     var pending: (@MainActor (UIView) -> [UIGestureRecognizer])?
     /// like SwiftUI, content drawn outside the view's frame (moved by .offset, overflowing) takes the gesture too
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if let v = super.hitTest(point, with: event) { return v }
-        guard !isHidden, alpha > 0.01, isUserInteractionEnabled, !clipsToBounds else { return nil }
+        if let v = super.hitTest(point, with: event), v !== self { return v }
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled, !clipsToBounds || bounds.contains(point) else { return nil }
         for s in subviews.reversed() { if let h = s.hitTest(s.convert(point, from: self), with: event) { return h } }
-        return subviews.contains { _drawsAt($0, $0.convert(point, from: self)) } ? self : nil
+        return subviews.contains { _takesTouch($0, $0.convert(point, from: self)) } ? self : nil
     }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)

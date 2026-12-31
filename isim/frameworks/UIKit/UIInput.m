@@ -67,7 +67,18 @@ static char k_label, k_hint, k_value, k_traits, k_element, k_ident, k_hidden, k_
     if ((self = [super initWithTarget:t action:a])) { _minimumPressDuration = 0.5; _allowableMovement = 10; _numberOfTouchesRequired = 1; }
     return self;
 }
+- (void)setEnabled:(BOOL)enabled {
+    if (enabled == self.enabled) return;
+    [super setEnabled:enabled];
+    if (enabled) return;
+    _generation++;
+    if (self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged) {
+        self.state = UIGestureRecognizerStateCancelled; [self _fire];
+    }
+    self.state = UIGestureRecognizerStatePossible;
+}
 - (void)_isim_touch:(UITouch *)touch phase:(UITouchPhase)phase event:(UIEvent *)event {
+    if (!self.enabled) return;
     CGPoint p = [touch locationInView:self.view];
     switch (phase) {
     case UITouchPhaseBegan: {
@@ -77,6 +88,7 @@ static char k_label, k_hint, k_value, k_traits, k_element, k_ident, k_hidden, k_
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_minimumPressDuration * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UILongPressGestureRecognizer *s = weakSelf;
             if (!s || s->_generation != gen || s.state != UIGestureRecognizerStatePossible) return;
+            if (![s _isim_shouldBegin]) { s.state = UIGestureRecognizerStateFailed; return; }
             s.state = UIGestureRecognizerStateBegan; [s _fire];
         });
         break; }

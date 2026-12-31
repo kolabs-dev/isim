@@ -326,7 +326,7 @@ public typealias PHAssetResourceProgressHandler = (Double) -> Void
             duration = UILabel(frame: CGRect(x: 4, y: cell.bounds.height - 20, width: cell.bounds.width - 8, height: 16))
             duration.tag = 79; duration.textAlignment = .right; duration.textColor = .white
             duration.font = .systemFont(ofSize: 12, weight: .semibold)
-            duration.layer.shadowColor = UIColor.black.cgColor; duration.layer.shadowOpacity = 0.6; duration.layer.shadowRadius = 2
+            duration.layer.shadowColor = UIColor.black.cgColor; duration.layer.shadowOpacity = 0.6; duration.layer.shadowRadius = 1
             duration.layer.shadowOffset = .zero
             cell.contentView.addSubview(duration)
         }

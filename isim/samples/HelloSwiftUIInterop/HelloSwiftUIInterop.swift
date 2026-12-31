@@ -13,7 +13,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let config = UISceneConfiguration(name: nil, sessionRole: session.role)
-        if #available(iOS 26.0, *) { config.delegateClass = HostingSceneDelegate.self } else { config.delegateClass = OldSceneDelegate.self }
+        if #available(iOS 26.0, *), CommandLine.arguments.contains("-searchTabs") { config.delegateClass = SearchSceneDelegate.self }
+        else if #available(iOS 26.0, *) { config.delegateClass = HostingSceneDelegate.self }
+        else { config.delegateClass = OldSceneDelegate.self }
         return config
     }
 }
@@ -44,6 +46,27 @@ final class HostingSceneDelegate: UIResponder, UIWindowSceneDelegate, UIHostingS
         print("interop willConnect window \(window != nil)")
     }
     func sceneDidBecomeActive(_ scene: UIScene) { print("interop scene active") }
+}
+
+// A hosted SwiftUI search field shares the bottom edge with a UIKit tab bar.
+@available(iOS 26.0, *)
+final class SearchSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let ws = scene as? UIWindowScene else { return }
+        let tabs = UITabBarController()
+        let host = UIHostingController(rootView: NavigationStack { Text("Library").searchable(text: .constant("")) })
+        host.navigationItem.rightBarButtonItem = UIBarButtonItem(primaryAction: UIAction(title: "Show") { [weak tabs] _ in
+            tabs?.setTabBarHidden(false, animated: false)
+        })
+        let nav = UINavigationController(rootViewController: host)
+        nav.tabBarItem = UITabBarItem(title: "Books", image: nil, tag: 0)
+        tabs.viewControllers = [nav]
+        tabs.setTabBarHidden(true, animated: false)
+        window = UIWindow(windowScene: ws)
+        window?.rootViewController = tabs
+        window?.makeKeyAndVisible()
+    }
 }
 
 // MARK: - UIHostingConfiguration cells
@@ -144,6 +167,12 @@ struct MainView: View {
         .onAppear { renderImages() }
     }
     @MainActor func renderImages() {
+        let ink = UIColor(Color.primary)
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            var red: CGFloat = 0
+            ink.resolvedColor(with: UITraitCollection(userInterfaceStyle: style)).getRed(&red, green: nil, blue: nil, alpha: nil)
+            print("primary red \(Int(red * 255))")
+        }
         let r = ImageRenderer(content: Badge())
         var changes = 0
         bag = r.objectWillChange.sink { changes += 1 }

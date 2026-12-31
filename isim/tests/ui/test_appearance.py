@@ -9,7 +9,7 @@ with Any/Dark/High Contrast variants (UIImageAsset, the variant per traits); the
 contained, bar items) and own values winning; Debug > Simulate Memory Warning. Colours by pixels.
 Port of tests/ui/appearance.sh."""
 import pytest
-from isimtest import rgb, runs_x
+from isimtest import count_px, ios_major, rgb
 
 
 def near(*want):
@@ -42,12 +42,14 @@ def test_appearance(launch, ios):
         "UITraitCollection API (style-only, traitsFrom, modifyingTraits, contains, color appearance)"
     assert "traits: custom ocean, default plain, color #003399" in log, \
         "custom trait: UITraitCollection(mutations:), default value, dynamic color"
-    assert "colors: systemBlue light #007AFF dark #0A84FF dark+HC #409CFF" in log and \
+    glass = ios_major(ios) >= 26
+    blues = "light #0088FF dark #0091FF dark+HC #5CB8FF" if glass else "light #007AFF dark #0A84FF dark+HC #409CFF"
+    assert f"colors: systemBlue {blues}" in log and \
         "colors: Brand light #3366CC dark #FFCC00 dark+HC #FFEE88 light+HC #002266" in log and \
         "colors: performAsCurrent label #FFFFFF" in log, "system colors and asset colors per appearance and contrast"
     assert "images: Badge asset true, light 10 dark 12, config dark 12" in log and \
         "images: registered light 4 dark 6" in log, "dynamic images: asset catalog variants, configuration, UIImageAsset"
-    orange = sum(e - s for s, e in runs_x(light, 400, 20, 120, lambda c: c[0] > 220 and 90 < c[1] < 130 and c[2] < 40))
+    orange = count_px(light, (20, 380, 100, 40), lambda c: c[0] > 220 and 90 < c[1] < 130 and c[2] < 40)
     assert "traits: system color traits 5, accent #FF6600" in log and "accent tint #FF6600" in log and orange > 8, \
         f"accent color is UIColor.tintColor and the default tint ({orange} px)"
     assert "current in layout darkHost: dark theme ocean" in log and "current in layout theme: light theme ocean" in log, \
@@ -60,9 +62,16 @@ def test_appearance(launch, ios):
         is_(light, 180, 315, lambda c: c[0] < 130 and c[1] < 100 and c[2] < 100) and \
         is_(light, 220, 330, lambda c: min(c) > 200), \
         "materials: light stays light, dark stays dark; vibrant content takes the vibrant color"
-    assert is_(light, 35, 455, near(175, 82, 222)), "UIAppearance: switch tint by pixels"
-    assert "proxies: switch #AF52DE, button #FF2D55, segments #FF3B30/#007AFF, progress #34C759" in log and \
-        "proxies: label #A2845E own #34C759, bar item #30B0C7 #5856D6 own #FF9500" in log, \
+    if glass:
+        purple = (203, 48, 224)
+        controls = "switch #CB30E0, button #FF2D55, segments #FF383C/#0088FF, progress #34C759"
+        items = "label #AC7F5E own #34C759, bar item #00C3D0 #6155F5 own #FF8D28"
+    else:
+        purple = (175, 82, 222)
+        controls = "switch #AF52DE, button #FF2D55, segments #FF3B30/#007AFF, progress #34C759"
+        items = "label #A2845E own #34C759, bar item #30B0C7 #5856D6 own #FF9500"
+    assert is_(light, 35, 455, near(*purple)), "UIAppearance: switch tint by pixels"
+    assert f"proxies: {controls}" in log and f"proxies: {items}" in log, \
         "UIAppearance: plain, per-state, contained, progress, bar items; own values win"
 
     app.send("appearance dark")

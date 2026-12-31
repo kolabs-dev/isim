@@ -3,7 +3,7 @@
 //   (floating glass tab bar, glass back button and bar items, capsule bordered buttons).
 // - glassEffect(_:in:), Glass (.regular/.clear/.identity, tint, interactive), GlassEffectContainer, the glass
 //   button styles, glassEffectID / glassEffectTransition: adapted — drawn with isim's glass approximation (light
-//   backdrop blur, lensing near the rim, translucent body, specular rim); a container draws its shapes as one
+//   backdrop blur, lensing near the rim, translucent body, specular rim); a container draws each material run as one
 //   signed distance field, so near shapes blend and morph as they move, and inserted / removed shapes with a
 //   glassEffectID grow out of / shrink into their neighbour (matchedGeometry) or fade (materialize).
 // - iOS 26 bar/scroll APIs: scroll edge styles (nav/bottom bars), background extension; tab bar minimizing and the
@@ -78,18 +78,22 @@ final class _SUIGlassPressRecognizer: UIGestureRecognizer, UIGestureRecognizerDe
 /// The scroll-edge fade iOS 26 bars use instead of an opaque material (top: fades downwards).
 final class _SUIEdgeFadeView: UIView {
     var fromBottom = false
+    var color = UIColor.systemBackground
     override init(frame: CGRect) { super.init(frame: frame); backgroundColor = .clear; isUserInteractionEnabled = false }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override func draw(_ rect: CGRect) {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor.systemBackground.resolvedColor(with: traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
-        let n = 16
+        color.resolvedColor(with: traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
+        // strips of two points on whole points: taller ones show as bands, overlapping ones as lines
+        let H = Double(bounds.height).rounded(), h = 2.0, n = Int((H / h).rounded(.up))
         for i in 0..<n {
-            let t = (Double(i) + 0.5) / Double(n), alpha = 0.92 * (1 - t) * (1 - t)
-            let h = Double(bounds.height) / Double(n)
-            let y = fromBottom ? Double(bounds.height) - Double(i + 1) * h : Double(i) * h
+            let t = (Double(i) + 0.5) / Double(n)
+            // Keep scrolled content quiet behind the status bar and title. The
+            // top material falls away near the lower edge of the navigation bar.
+            let alpha = fromBottom ? 0.92 * (1 - t) * (1 - t) : 0.96 * (1 - pow(t, 6.0))
+            let y = fromBottom ? H - Double(i + 1) * h : Double(i) * h
             let c = [Double(r), Double(g), Double(b), alpha]
-            c.withUnsafeBufferPointer { isim_gfx_fill_rounded(0, y, Double(bounds.width), h + 0.5, 0, $0.baseAddress) }
+            c.withUnsafeBufferPointer { isim_gfx_fill_rounded(0, y, Double(bounds.width), h, 0, $0.baseAddress) }
         }
     }
 }
@@ -119,7 +123,7 @@ public struct DefaultGlassEffectShape: Shape {
 
 /// The glass shape behind a view: corner radius from the built-in shape kinds (other shapes: their bounding capsule).
 struct _GlassBackground: View, _PrimitiveView {
-    let kindRadius: (CGSize) -> CGFloat
+    let kind: _ShapeKind
     let tint: UIColor?, clear: Bool, interactive: Bool
     var body: Never { fatalError() }
     func _makeNode(_ ctx: _Context) -> _Node {
@@ -133,9 +137,15 @@ final class _GlassNode: _Node {
     var unionKey: String?, morphID: String?, transition = 0
     init(path: String, background: _GlassBackground) { self.background = background; super.init(path: path, children: []) }
     override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: p.width ?? 10, height: p.height ?? 10) }
+    override func place(_ rect: CGRect) {
+        // Only the glass is inscribed. Its content keeps the full layout
+        // proposal, and a container sees the same outline as a single pane.
+        if case .circle = background.kind { frame = _inscribedSquare(rect) }
+        else { frame = rect }
+    }
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { _SUIGlassView(frame: .zero) }
-        v.radius = background.kindRadius(frame.size); v.glassTint = background.tint; v.clear = background.clear
+        v.radius = _radius(background.kind, frame.size); v.glassTint = background.tint; v.clear = background.clear
         v.unionKey = unionKey; v.morphID = morphID; v.transition = transition; v.isHidden = false
         v.setNeedsDisplay()
         if background.interactive {
@@ -147,26 +157,19 @@ final class _GlassNode: _Node {
         return v
     }
 }
-func _glassRadius<S: Shape>(_ shape: S) -> (CGSize) -> CGFloat {
-    if let info = shape as? _ShapeInfo {
-        switch info._kind {
-        case .rect: return { _ in 0 }
-        case .rounded(let r): return { _ in r }
-        case .circle, .capsule: return { min($0.width, $0.height) / 2 }
-        }
-    }
-    return { min($0.width, $0.height) / 2 }
-}
-
 extension View {
     /// Liquid Glass behind the view, in `shape` (adapted: isim's glass drawing; no lensing of the content behind).
     @available(iOS 26.0, *)
     public func glassEffect<S: Shape>(_ glass: Glass = .regular, in shape: S) -> some View {
         let identity = glass.kind == .identity
-        let bg = _GlassBackground(kindRadius: _glassRadius(shape), tint: glass.tintColor?.uiColor, clear: glass.kind == .clear, interactive: glass.isInteractive)
+        let kind = (shape as? _ShapeInfo)?._kind ?? (shape as? AnyShape)?.kind ?? .capsule
+        let bg = _GlassBackground(kind: kind, tint: glass.tintColor?.uiColor, clear: glass.kind == .clear, interactive: glass.isInteractive)
         return _modify { ctx, c in
             if identity { return _resolve(c, ctx.child("g")) }
-            return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _resolve(bg, ctx.child("glass")), child: _resolve(c, ctx.child("g")))
+            // Glass supplies its own vibrancy. An enclosing material's
+            // translucent default ink no longer applies to this content.
+            let content = ctx.child("g").with { $0.backgroundMaterial = nil }
+            return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: _resolve(bg, ctx.child("glass")), child: _resolve(c, content))
         }
     }
     @available(iOS 26.0, *)
@@ -242,7 +245,7 @@ extension View {
     public func asyncImageURLSession(_ urlSession: URLSession) -> some View { _env { $0._asyncImageSession = urlSession } }
 }
 
-/// Groups glass shapes so they blend: drawn together as one signed distance field, shapes closer than `spacing` flow
+/// Groups glass shapes so they blend: consecutive shapes of the same material closer than `spacing` flow
 /// into one another (and morph as they move); shapes with the same glassEffectUnion id draw as one shape over their
 /// bounding box (adapted: isim's glass, see the top of the file).
 @available(iOS 26.0, *)
@@ -325,7 +328,7 @@ final class _SUIGlassContainerView: _PassthroughViewBase {
         }
         setNeedsDisplay()
     }
-    struct Shape { var rect: CGRect, radius: CGFloat, tint: UIColor?, pressed: Bool, alpha: CGFloat }
+    struct Shape { var rect: CGRect, radius: CGFloat, tint: UIColor?, clear: Bool, pressed: Bool, alpha: CGFloat }
     /// The frame (in this view) and alpha a glass view is drawn with now, and as its model ends up.
     func presented(_ v: UIView) -> (now: CGRect, alpha: CGFloat, model: CGRect, modelAlpha: CGFloat) {
         var a: CGFloat = 1, r = v._isim_presentedFrame(&a, radius: nil), model = v.frame, ma = v.isHidden ? 0 : v.alpha
@@ -377,8 +380,9 @@ final class _SUIGlassContainerView: _PassthroughViewBase {
             guard alpha > 0.01, r.width > 0, r.height > 0 else { continue }
             if g.pressed { r = _glassPressedInset(r) }
             let radius = min(g.radius * (r.width / max(1, it.model.width)), min(r.width, r.height) / 2)
-            var sh = Shape(rect: r, radius: radius, tint: g.glassTint, pressed: g.pressed, alpha: alpha)
-            if let k = g.unionKey, alpha >= 0.99 {                          // glassEffectUnion: one shape over the box
+            let sh = Shape(rect: r, radius: radius, tint: g.glassTint, clear: g.clear, pressed: g.pressed, alpha: alpha)
+            // A union uses its first pane's material, tint and press state over the whole box.
+            if let k = g.unionKey, alpha >= 0.99 {
                 if let j = unions[k] {
                     let box = shapes[j].rect.union(r)
                     shapes[j].rect = box; shapes[j].radius = min(max(shapes[j].radius, radius), min(box.width, box.height) / 2)
@@ -386,11 +390,11 @@ final class _SUIGlassContainerView: _PassthroughViewBase {
                 }
                 unions[k] = shapes.count
             }
-            if alpha < 0.99 { sh.alpha = alpha; faded.append(sh) } else { shapes.append(sh) }
+            if alpha < 0.99 { faded.append(sh) } else { shapes.append(sh) }
         }
-        var flags: Int32 = traitCollection.userInterfaceStyle == .dark ? 1 : 0
-        if gs.contains(where: { $0.clear }) { flags |= 2 }
-        func draw(_ list: [Shape]) {
+        let dark: Int32 = traitCollection.userInterfaceStyle == .dark ? 1 : 0
+        func draw(_ list: ArraySlice<Shape>, clear: Bool) {
+            let flags = dark | (clear ? 2 : 0)
             var geo: [Double] = [], tints: [Double] = [], pressed: [Int32] = []
             for s in list {
                 geo += [Double(s.rect.minX), Double(s.rect.minY), Double(s.rect.width), Double(s.rect.height), Double(s.radius)]
@@ -399,10 +403,20 @@ final class _SUIGlassContainerView: _PassthroughViewBase {
                 tints += [Double(c.0), Double(c.1), Double(c.2), Double(c.3)]
                 pressed.append(s.pressed ? 1 : 0)
             }
-            isim_gfx_glass_shapes(Int32(list.count), geo, tints, pressed, Double(spacing), flags)
+            // A SwiftUI group starts to bend at the container spacing, the
+            // same reach used by merge(). The host takes the gap to bridge,
+            // which is half the reach of its smooth minimum.
+            isim_gfx_glass_shapes(Int32(list.count), geo, tints, pressed, Double(spacing) / 2, flags)
         }
-        if !shapes.isEmpty { draw(shapes) }
-        for s in faded { isim_gfx_push_group(); draw([s]); isim_gfx_pop_group(Double(s.alpha)) }
+        // The host takes one material per call. Batch consecutive panes of
+        // the same material to preserve draw order where panes overlap.
+        var remaining = shapes[...]
+        while let first = remaining.first {
+            let batch = remaining.prefix { $0.clear == first.clear }
+            draw(batch, clear: first.clear)
+            remaining = remaining.dropFirst(batch.count)
+        }
+        for s in faded { isim_gfx_push_group(); draw([s], clear: s.clear); isim_gfx_pop_group(Double(s.alpha)) }
     }
 }
 
@@ -451,10 +465,16 @@ struct _GlassButtonBody: View {
     @Environment(\.controlSize) var size
     @Environment(\._tint) var tint
     var body: some View {
-        let (h, v): (CGFloat, CGFloat) = size == .large || size == .extraLarge ? (20, 14) : size == .small || size == .mini ? (10, 6) : (16, 10)
+        let (h, v): (CGFloat, CGFloat) = size == .large || size == .extraLarge ? (20, 15) : size == .small || size == .mini ? (10, 6) : (12, 7)
         let accent: Color = configuration.role == .destructive ? .red : (tint ?? .accentColor)
         return configuration.label
-            .foregroundStyle(prominent ? Color.white : (configuration.role == .destructive ? Color.red : Color.primary))
+            ._env { env in
+                // Regular glass inherits the label's foreground, then the control tint.
+                if prominent { env._setControlForeground(Color(white: 1.5)) }
+                else if configuration.role == .destructive { env._setControlForeground(.red) }
+                else if env._foreground == nil { env._setControlForeground(tint ?? .primary) }
+                if !prominent && !env.isEnabled { env._foreground = env._foreground?.opacity(0.3) }  // keep the capsule bright
+            }
             .padding(.horizontal, h).padding(.vertical, v)
             .glassEffect(prominent ? Glass.regular.tint(accent).interactive() : Glass.regular.interactive(), in: Capsule())
             .opacity(configuration.isPressed ? 0.7 : 1)
@@ -617,5 +637,58 @@ final class _SUIBackgroundExtensionView: _PassthroughViewBase {
             root.insertSubview(clip, at: 0)
             copies.append(clip)
         }
+    }
+}
+
+// A role-only tab gets its label from the system. Only search has a
+// built-in label here. An explicit label still goes through the normal path.
+@available(iOS 18.0, *)
+public struct DefaultTabLabel: View {
+    let role: TabRole?
+    public var body: some View {
+        Label(role == .search ? "Search" : "", systemImage: role == .search ? "magnifyingglass" : "")
+    }
+}
+
+@available(iOS 18.0, *)
+extension Tab where Label == DefaultTabLabel {
+    public init(value: Value, role: TabRole?, @ViewBuilder content: () -> Content) {
+        self.value = value
+        self.content = content()
+        label = DefaultTabLabel(role: role)
+        _role = role?.id ?? 0
+    }
+}
+
+@available(iOS 18.0, *)
+extension Tab where Value == Never, Label == DefaultTabLabel {
+    public init(role: TabRole?, @ViewBuilder content: () -> Content) {
+        value = nil
+        self.content = content()
+        label = DefaultTabLabel(role: role)
+        _role = role?.id ?? 0
+    }
+}
+
+@available(iOS 26.0, *)
+extension ButtonRole {
+    public static let close = ButtonRole(id: 3)
+    public static let confirm = ButtonRole(id: 4)
+}
+
+@available(iOS 26.0, *)
+public struct DefaultButtonLabel: View {
+    let role: ButtonRole
+    public var body: some View {
+        let title = role == .destructive ? "Delete" : role == .confirm ? "Done" : role == .cancel ? "Cancel" : "Close"
+        let symbol = role == .destructive ? "trash" : role == .confirm ? "checkmark" : "xmark"
+        Label(title, systemImage: symbol)
+    }
+}
+
+@available(iOS 26.0, *)
+extension Button where Label == DefaultButtonLabel {
+    @preconcurrency public init(role: ButtonRole, action: @escaping @MainActor () -> Void) {
+        self.init(role: role, action: action) { DefaultButtonLabel(role: role) }
     }
 }

@@ -24,7 +24,7 @@ extension View {
         _axApply { v in guard isEnabled else { return }; v.accessibilityElementsHidden = hidden; if hidden { v.isAccessibilityElement = false } }
     }
     public func accessibilityIdentifier(_ identifier: String, isEnabled: Bool) -> ModifiedContent<Self, AccessibilityAttachmentModifier> {
-        _axApply { v in if isEnabled { v.accessibilityIdentifier = identifier } }
+        _axApply { v in if isEnabled { v._setSwiftUIIdentifier(identifier) } }
     }
     public func accessibilityLabel(_ label: Text, isEnabled: Bool) -> ModifiedContent<Self, AccessibilityAttachmentModifier> {
         let s = label.string; return _axApply { v in if isEnabled { v.accessibilityLabel = s } }
@@ -195,8 +195,18 @@ extension View {
 
 extension View {
     /// the system background behind the view
-    public func background(ignoresSafeAreaEdges edges: Edge.Set = .all) -> some View { background(Color(UIColor.systemBackground)) }
-    public func background<S: ShapeStyle>(_ style: S, ignoresSafeAreaEdges edges: Edge.Set) -> some View { background(style) }
+    public func background(ignoresSafeAreaEdges edges: Edge.Set = .all) -> some View {
+        background(Color(UIColor.systemBackground), ignoresSafeAreaEdges: edges)
+    }
+    public func background<S: ShapeStyle>(_ style: S, ignoresSafeAreaEdges edges: Edge.Set) -> some View {
+        _modify { ctx, c in
+            let bg: _Node = (style as? Material).map { _MaterialNode(path: ctx.path + "/mat", kind: .rect, material: $0) }
+                ?? _styleBackgroundNode(style, shape: Rectangle(), ctx)
+                ?? _ColorNode(path: ctx.path + "/bgc", color: _color(of: style, ctx.environment))
+            let wrapped: _Node = edges.isEmpty ? bg : _IgnoreSafeAreaNode(path: ctx.path + "/bgisa", edges: edges, child: bg)
+            return _BackgroundNode(path: ctx.path, color: nil, cornerRadius: 0, background: wrapped, child: _resolve(c, ctx.child("b")._over(style)))
+        }
+    }
     public func background<S: Shape>(in shape: S, fillStyle: FillStyle = FillStyle()) -> some View { background(Color(UIColor.systemBackground), in: shape, fillStyle: fillStyle) }
     public func overlay<S: ShapeStyle, T: Shape>(_ style: S, in shape: T, fillStyle: FillStyle = FillStyle()) -> some View {
         overlay { shape.fill(style, style: fillStyle) }

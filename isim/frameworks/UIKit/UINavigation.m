@@ -18,14 +18,53 @@
 @end
 @interface UITabBarController (IsimNav)
 - (void)_isim_updateTabBar; - (void)_isim_layoutContainer;
+- (void)_isim_refreshTabItems;
 @end
 @interface UINavigationController (IsimNav)
 - (void)_isim_layoutContainer;
 @end
 
+/* SwiftUI's bar subclasses supply their own child views (including arbitrary toolbar content),
+   but use UIKit's bar item stack, selection and appearance machinery. Never install a second
+   set of buttons or a second scrub recognizer in those bars. */
+@interface UIView (IsimHostedBar)
+- (BOOL)_isim_hostsBarContent;
+@end
+static BOOL hosts_bar_content(UIView *v) {
+    return [v respondsToSelector:@selector(_isim_hostsBarContent)] && [v _isim_hostsBarContent];
+}
+
 static NSString *const BarItemChanged = @"_IsimBarItemChanged";
 static void bar_item_changed(id item) { [NSNotificationCenter.defaultCenter postNotificationName:BarItemChanged object:item]; isim_ui_set_needs_layout(); }
+/* titles and symbols on a bar's glass, also of tabs that are not selected, let a little of it through; a white of 2 and a
+   black of -1 say so to the renderer (isim_host_bar_ink), and are just white and black where there is no glass */
+UIColor *isim_ui_glass_ink(void) {
+    static UIColor *c;
+    if (!c) c = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+        BOOL dark = t.userInterfaceStyle == UIUserInterfaceStyleDark;
+        return [UIColor colorWithWhite:dark ? 2 : -1 alpha:dark ? .973 : .935];
+    }];
+    return c;
+}
+/* The glass of a bar button. Behind a sheet that dims the page it is flat, with a thin line around it (measured on a phone
+   in both appearances, 193 over 194 and 11 over 0 when dimmed; a tinted one is not known and stays glass). */
+static void bar_glass(UIView *v, CGRect r, UIColor *tint, int flags) {
+    CGFloat radius = r.size.height / 2;
+    if (tint || !isim_ui_behind_sheet(v)) { isim_ui_draw_glass(r, radius, tint, flags); return; }
+    BOOL dark = isim_ui_style() == UIUserInterfaceStyleDark;
+    double fill[4] = { dark ? 1 : .937, dark ? 1 : .937, dark ? 1 : .937, dark ? .08 : .25 }, line[4] = { 0, 0, 0, .17 };
+    isim_gfx_fill_rounded(r.origin.x, r.origin.y, r.size.width, r.size.height, radius, fill);
+    isim_path_begin(); isim_path_rect(r.origin.x - .25, r.origin.y - .25, r.size.width + .5, r.size.height + .5, radius + .25); isim_path_stroke(.5, line);
+    isim_gfx_glass_ground(r.origin.x, r.origin.y, r.size.width, r.size.height, dark, NULL, 0, 0);
+}
+/* that ink's opacity in a bar button: less while the view is dimmed behind an alert or a popover */
+static double glass_ink_alpha(UIView *v) { return v.tintAdjustmentMode == UIViewTintAdjustmentModeDimmed ? .64 : 1; }
 static UIColor *tint_for(UIView *v, UIColor *own) { return own ?: v.tintColor ?: UIColor.systemBlueColor; }
+/* Match SwiftUI's phone navigation row and horizontal size classes. */
+static BOOL glass_phone_bar(void) {
+    return isim_ui_glass() && UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad;
+}
+static CGFloat nav_row_height(void) { return glass_phone_bar() ? 54 : 44; }
 /* tab bar look: 0 bottom bar (iOS 17/18 iPhone, iOS 17 iPad), 1 floating glass capsule (iPhone, iOS 26+),
    2 top floating capsule (iPad, iOS 18), 3 top glass capsule (iPad, iOS 26+) */
 static int tabbar_mode(void) {
@@ -35,7 +74,7 @@ static int tabbar_mode(void) {
 }
 /* the fade that replaces the bar material under Liquid Glass (scroll edge effect): from the background colour at
    the bar's outer edge to clear */
-int isim_ui_edge_effect_mode(UIScrollView *sv, BOOL bottom);   /* UIScrollView.m: 0 fade, 1 hard, 2 none */
+int isim_ui_edge_effect_mode(UIScrollView *sv, BOOL bottom);   /* UIScrollView.m: 0 automatic, 1 hard, 2 none, 3 soft */
 /* the hard style: an opaque band of the background with a divider on the content side */
 static void draw_edge_hard(CGSize s, BOOL fromBottom) {
     double c[4], l[4]; isim_ui_rgba(UIColor.systemBackgroundColor, c); isim_ui_rgba(UIColor.separatorColor, l);
@@ -110,6 +149,7 @@ static char kTitleAttrs;
 - (void)setHidden:(BOOL)h { _hidden = h; bar_item_changed(self); }
 - (void)setTintColor:(UIColor *)c { _tintColor = c; bar_item_changed(self); }
 - (void)setStyle:(UIBarButtonItemStyle)s { _style = s; bar_item_changed(self); }
+- (void)setWidth:(CGFloat)w { if (_width != w) { _width = w; bar_item_changed(self); } }
 - (void)setCustomView:(UIView *)v { _customView = v; bar_item_changed(self); }
 - (BOOL)_isim_isFlexible { return _isSystem && _system == UIBarButtonSystemItemFlexibleSpace; }
 - (BOOL)_isim_isFixed { return _isSystem && _system == UIBarButtonSystemItemFixedSpace; }
@@ -206,8 +246,36 @@ static void draw_badge(UIBarButtonItemBadge *b, CGSize s) {
     isim_ui_draw_text(b.stringValue, f, b.foregroundColor ?: UIColor.whiteColor, CGRectMake(x, (16 - ts.height) / 2, w, ts.height), NSTextAlignmentCenter, 1, 1);
 }
 
+/* Glass surrounds a compact UIButton. Its real label and image view draw the
+   foreground, while the enclosing control owns the background and hit area. */
+@interface __IsimBarButtonContent : UIButton
+@end
+@implementation __IsimBarButtonContent
+- (void)_isim_drawContent { /* the titleLabel or imageView is a child, drawn once */ }
+- (CGRect)_isim_imageRect {
+    UIImage *img = self.currentImage;
+    CGSize size = img.size;
+    CGFloat px = MAX(1, self.traitCollection.displayScale);
+    CGFloat k = img.symbolImage ? 1 : 22 / MAX(1, MAX(size.width, size.height));
+    return CGRectMake(floor((self.bounds.size.width - size.width * k) / 2 * px) / px, 0, size.width * k, size.height * k);
+}
+- (void)setHighlighted:(BOOL)h {
+    [super setHighlighted:h];
+    if ([self.superview isKindOfClass:UIControl.class]) ((UIControl *)self.superview).highlighted = h;
+}
+@end
+
+@interface __IsimBarButtonBadge : UIView
+@property (nonatomic, strong) UIBarButtonItemBadge *badge;
+@end
+@implementation __IsimBarButtonBadge
+- (void)_isim_drawContent { draw_badge(_badge, self.bounds.size); }
+@end
+
 /* a bar button: text (17pt; Done style semibold) or a symbol, tinted */
 @interface __IsimBarButton : UIControl
+@property (nonatomic, strong) __IsimBarButtonContent *content;
+@property (nonatomic, strong) __IsimBarButtonBadge *badgeView;
 @property (nonatomic, strong) UIBarButtonItem *item;
 @property (nonatomic, strong) NSString *text;
 @property (nonatomic, strong) UIImage *icon;
@@ -220,7 +288,7 @@ static void draw_badge(UIBarButtonItemBadge *b, CGSize s) {
 @end
 @implementation __IsimBarGlass
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e { return nil; }
-- (void)_isim_drawContent { CGSize s = self.bounds.size; isim_ui_draw_glass(CGRectMake(0, 0, s.width, s.height), s.height / 2, nil, 0); }
+- (void)_isim_drawContent { CGSize s = self.bounds.size; bar_glass(self, CGRectMake(0, 0, s.width, s.height), nil, 0); }
 @end
 @implementation __IsimBarButton
 + (instancetype)buttonFor:(UIBarButtonItem *)item host:(UIView *)host {
@@ -233,6 +301,35 @@ static void draw_badge(UIBarButtonItemBadge *b, CGSize s) {
     b.bold = item.style == UIBarButtonItemStyleDone || item.style == UIBarButtonItemStyleProminent;
     b.accessibilityIdentifier = item.accessibilityIdentifier ?: (b.text ? [@"bar-" stringByAppendingString:b.text] : nil);
     [b addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+    if (isim_ui_glass()) {
+        b.enabled = item.enabled;
+        b.accessibilityLabel = item.accessibilityLabel ?: b.text;
+        b.accessibilityTraits |= UIAccessibilityTraitButton;
+        __IsimBarButtonContent *button = [[__IsimBarButtonContent alloc] initWithFrame:CGRectZero];
+        b.content = button;
+        button.enabled = item.enabled;
+        [button addTarget:b action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+        if (b.icon) {
+            UIImage *image = b.icon;
+            if (image.symbolImage) {
+                UIImageSymbolConfiguration *bar = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium scale:UIImageSymbolScaleLarge];
+                UIImageSymbolConfiguration *set = image.symbolConfiguration;
+                image = [image imageByApplyingSymbolConfiguration:set ? [bar configurationByApplyingConfiguration:set] : bar];
+            }
+            [button setImage:image forState:UIControlStateNormal];
+            [button addSubview:button.imageView];
+        } else {
+            [button setTitle:b.text forState:UIControlStateNormal];
+            button.titleLabel.text = b.text;
+            [button addSubview:button.titleLabel];
+        }
+        [b addSubview:button];
+        if (item.badge) {
+            b.badgeView = [__IsimBarButtonBadge new];
+            b.badgeView.badge = item.badge; b.badgeView.userInteractionEnabled = NO;
+            [b addSubview:b.badgeView];
+        }
+    }
     return b;
 }
 - (void)fire { [self.item _isim_performFrom:self]; }
@@ -251,29 +348,62 @@ static void draw_badge(UIBarButtonItemBadge *b, CGSize s) {
 }
 - (UIFont *)font {
     UIFont *f = [self _isim_attr:NSFontAttributeName];
-    return [f isKindOfClass:[UIFont class]] ? f : [UIFont systemFontOfSize:17 weight:self.bold ? UIFontWeightSemibold : UIFontWeightRegular];
+    return [f isKindOfClass:[UIFont class]] ? f : [UIFont systemFontOfSize:17 weight:self.bold ? UIFontWeightSemibold : (isim_ui_glass() ? UIFontWeightMedium : UIFontWeightRegular)];
 }
 - (UIColor *)_isim_attrColor { UIColor *c = [self _isim_attr:NSForegroundColorAttributeName]; return [c isKindOfClass:[UIColor class]] ? c : nil; }
 - (CGSize)sizeThatFits:(CGSize)s {
     if (isim_ui_glass()) {                                   /* iOS 26: glass circles (symbols) and capsules (text) */
         if (self.icon) return CGSizeMake(44, 44);
-        return CGSizeMake(ceil(isim_ui_measure(self.text ?: @"", [self font], 200, 1).width) + 28, 44);
+        return CGSizeMake(isim_ui_measure(self.text ?: @"", [self font], 200, 1).width + 32, 44);
     }
     if (self.icon) { CGSize i = self.icon.size; double k = 22 / fmax(1, fmax(i.width, i.height)); return CGSizeMake(fmax(28, i.width * k + 4), 44); }
     return CGSizeMake(isim_ui_measure(self.text ?: @"", [self font], 200, 1).width + 2, 44);
 }
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    if (_content) [self setNeedsLayout];
+}
+- (void)tintColorDidChange {
+    [super tintColorDidChange];
+    if (_content) [self setNeedsLayout];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!_content) return;
+    CGSize s = self.bounds.size;
+    BOOL prominent = self.bold && self.item.enabled && !self.noGlass;
+    UIColor *color = !self.item.enabled ? UIColor.tertiaryLabelColor : prominent ? UIColor.whiteColor : (self.item.tintColor ?: isim_ui_glass_ink());
+    _content.alpha = !self.item.enabled || prominent || self.item.tintColor ? 1 : glass_ink_alpha(self);
+    _badgeView.frame = self.bounds;
+    if (self.icon) {
+        UIImage *img = _content.currentImage;
+        CGFloat px = MAX(1, self.traitCollection.displayScale);
+        CGSize i = img.size;
+        CGFloat k = img.symbolImage ? 1 : 22 / MAX(1, MAX(i.width, i.height));
+        CGFloat w = MAX(32, i.width * k), h = i.height * k;
+        CGFloat y = img.symbolImage ? floor((s.height / 2 - img._isim_middle) * px + .51) / px : (s.height - h) / 2;
+        _content.frame = CGRectMake((s.width - w) / 2, y, w, h);
+        _content.tintColor = color;
+    } else {
+        UIFont *font = self.font;
+        CGSize ts = isim_ui_measure(self.text ?: @"", font, s.width, 1);
+        UIOffset o = [self _isim_state].titlePositionAdjustment;
+        _content.frame = CGRectMake((s.width - ts.width) / 2 + o.horizontal, isim_ui_centered(s.height, ts.height) - 6 + o.vertical, ts.width, ts.height + 12);
+        UILabel *label = _content.titleLabel;
+        label.font = font; label.textColor = [self _isim_attrColor] ?: color;
+        label.frame = CGRectMake(0, 6, ts.width, ts.height);
+    }
+}
 - (void)_isim_drawContent {
     CGSize s = self.bounds.size;
+    if (_content) {
+        BOOL prominent = self.bold && self.item.enabled && !self.noGlass;
+        if (!self.noGlass) bar_glass(self, CGRectMake(0, (s.height - 44) / 2, s.width, 44), prominent ? tint_for(self, self.item.tintColor) : nil, self.highlighted ? 8 : 0);
+        else if (self.highlighted) { double hl[4] = { 0.5, 0.5, 0.5, 0.18 }; isim_gfx_fill_rounded(0, (s.height - 44) / 2, s.width, 44, 22, hl); }
+        return;
+    }
     UIColor *c = self.item.enabled ? tint_for(self, self.item.tintColor) : UIColor.tertiaryLabelColor;
     double a = self.highlighted ? 0.3 : 1;
-    if (isim_ui_glass()) {
-        /* Done-style items are prominent (tinted glass, white glyph); the rest monochrome on clear glass */
-        BOOL prominent = self.bold && self.item.enabled && !self.noGlass;
-        if (!self.noGlass) isim_ui_draw_glass(CGRectMake(0, (s.height - 44) / 2, s.width, 44), 22, prominent ? tint_for(self, self.item.tintColor) : nil, self.highlighted ? 8 : 0);
-        else if (self.highlighted) { double hl[4] = { 0.5, 0.5, 0.5, 0.18 }; isim_gfx_fill_rounded(0, (s.height - 44) / 2, s.width, 44, 22, hl); }
-        c = !self.item.enabled ? UIColor.tertiaryLabelColor : prominent ? UIColor.whiteColor : (self.item.tintColor ?: UIColor.labelColor);
-        a = 1;
-    }
     if (self.icon) {
         CGSize i = self.icon.size; double k = 22 / fmax(1, fmax(i.width, i.height));
         CGRect r = CGRectMake((s.width - i.width * k) / 2, (s.height - i.height * k) / 2, i.width * k, i.height * k);
@@ -283,7 +413,7 @@ static void draw_badge(UIBarButtonItemBadge *b, CGSize s) {
         UIOffset o = [self _isim_state].titlePositionAdjustment;
         isim_ui_draw_text(self.text, [self font], [self _isim_attrColor] ?: c, CGRectMake(o.horizontal, (s.height - ts.height) / 2 + o.vertical, s.width, ts.height), NSTextAlignmentCenter, 1, [self _isim_attrColor] && self.highlighted ? 1 : a);
     }
-    if (isim_ui_os_major() >= 26) draw_badge(self.item.badge, s);      /* iOS 26 */
+    if (isim_ui_os_major() >= 26) draw_badge(self.item.badge, s);
 }
 @end
 
@@ -356,6 +486,23 @@ static NSArray<UIView *> *place_items(UIView *host, NSArray<UIBarButtonItem *> *
 }
 
 /* ================= navigation items & appearances ================= */
+@interface UISearchController (IsimHost)
+@property (nonatomic, weak) UIViewController *_isim_host;          /* UISearch.m */
+- (CGFloat)_isim_bottomSearchInset;
+@end
+/* .automatic on iPhone under iOS 26: the search field goes in the navigation controller's toolbar. Measured on
+   iOS 27.3.1 without a tab bar; in a tab bar, at regular width and with toolbar integration off it stays stacked. */
+static BOOL automatic_in_toolbar(UINavigationItem *it, UINavigationController *nav, UIView *v) {
+    return glass_phone_bar() && nav && !nav.tabBarController && it.searchBarPlacementAllowsToolbarIntegration
+        && v.traitCollection.horizontalSizeClass != UIUserInterfaceSizeClassRegular;
+}
+/* The same title view can move to another item or be put back after a search. */
+@interface __IsimTitleSize : NSObject
+@property (nonatomic) CGSize requested, placed;
+@end
+@implementation __IsimTitleSize
+@end
+static char kTitleSize;
 @implementation UINavigationItem { UIBarButtonItem *_searchPlacementItem, *_searchButtonItem; }
 @synthesize navigationBarMinimization = _navigationBarMinimization;
 - (UIBarMinimization *)navigationBarMinimization { return _navigationBarMinimization ? [_navigationBarMinimization copy] : [UIBarMinimization new]; }
@@ -363,10 +510,15 @@ static NSArray<UIView *> *place_items(UIView *host, NSArray<UIBarButtonItem *> *
 - (instancetype)init { if ((self = [super init])) { _hidesSearchBarWhenScrolling = YES; _searchBarPlacementAllowsToolbarIntegration = YES; } return self; }
 - (void)setPreferredSearchBarPlacement:(UINavigationItemSearchBarPlacement)p { _preferredSearchBarPlacement = p; bar_item_changed(self); }
 - (void)setSearchBarPlacementAllowsToolbarIntegration:(BOOL)b { _searchBarPlacementAllowsToolbarIntegration = b; bar_item_changed(self); }
-/* the placement in effect: automatic is stacked; before iOS 26 inline works on iPad only (stacked on iPhone) */
+/* the placement in effect: automatic is integrated where it goes in the toolbar (automatic_in_toolbar; known once the
+   navigation controller has laid the item out), else stacked; before iOS 26 inline works on iPad only (stacked on iPhone) */
 - (UINavigationItemSearchBarPlacement)searchBarPlacement {
     UINavigationItemSearchBarPlacement p = _preferredSearchBarPlacement;
-    if (p == UINavigationItemSearchBarPlacementAutomatic || p == UINavigationItemSearchBarPlacementStacked) return UINavigationItemSearchBarPlacementStacked;
+    if (p == UINavigationItemSearchBarPlacementAutomatic) {
+        UINavigationController *nav = _searchController._isim_host.navigationController;
+        return automatic_in_toolbar(self, nav, nav.viewIfLoaded) ? UINavigationItemSearchBarPlacementIntegrated : UINavigationItemSearchBarPlacementStacked;
+    }
+    if (p == UINavigationItemSearchBarPlacementStacked) return p;
     if (!isim_ui_glass()) return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? UINavigationItemSearchBarPlacementInline : UINavigationItemSearchBarPlacementStacked;
     return p;
 }
@@ -395,8 +547,23 @@ static void check_bar_items(UINavigationItem *n, NSArray *a) {      /* like UIKi
 - (void)setSearchController:(UISearchController *)s { _searchController = s; bar_item_changed(self); }
 - (void)setTitle:(NSString *)t { _title = [t copy]; bar_item_changed(self); }
 - (void)setTitleView:(UIView *)v { _titleView = v; bar_item_changed(self); }
+- (CGSize)_isim_titleViewSizeForWidth:(CGFloat)width {
+    __IsimTitleSize *sizes = objc_getAssociatedObject(_titleView, &kTitleSize);
+    if (!sizes) {
+        sizes = [__IsimTitleSize new];
+        objc_setAssociatedObject(_titleView, &kTitleSize, sizes, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGSize current = _titleView.bounds.size;
+    if (!CGSizeEqualToSize(current, sizes.placed)) sizes.requested = current;
+    CGSize size = CGSizeEqualToSize(sizes.requested, CGSizeZero) ? [_titleView sizeThatFits:CGSizeMake(width, 44)] : sizes.requested;
+    size.width = fmax(0, fmin(size.width, width));
+    sizes.placed = size;
+    return size;
+}
 - (void)setPrompt:(NSString *)p { _prompt = [p copy]; bar_item_changed(self); }
+- (void)setBackBarButtonItem:(UIBarButtonItem *)i { _backBarButtonItem = i; bar_item_changed(self); }
 - (void)setBackButtonTitle:(NSString *)t { _backButtonTitle = [t copy]; bar_item_changed(self); }
+- (void)setLeftItemsSupplementBackButton:(BOOL)b { _leftItemsSupplementBackButton = b; bar_item_changed(self); }
 - (void)setHidesBackButton:(BOOL)h { _hidesBackButton = h; bar_item_changed(self); }
 - (void)setLargeTitleDisplayMode:(UINavigationItemLargeTitleDisplayMode)m { _largeTitleDisplayMode = m; bar_item_changed(self); }
 - (void)setStandardAppearance:(UINavigationBarAppearance *)a { _standardAppearance = [a copy]; bar_item_changed(self); }
@@ -619,10 +786,13 @@ void isim_ui_copy_bar_extras(id to, id from);
 - (UIScrollView *)_isim_edgeScrollView;     /* bars: the scroll view whose edge effect they draw */
 @end
 /* shared bar chrome: an appearance's background + hairline */
+@interface UINavigationBar (IsimEdgeScroll)
+@property (nonatomic, weak) UIScrollView *_isim_edgeScrollView;
+@end
 @interface __IsimBarBackground : UIView
 - (void)apply:(UIBarAppearance *)a;
 @end
-@implementation __IsimBarBackground { UIVisualEffectView *_fx; UIView *_color, *_line; UIImageView *_image, *_shadowImage; BOOL _fade; }
+@implementation __IsimBarBackground { UIVisualEffectView *_fx; UIView *_color, *_line; UIImageView *_image, *_shadowImage; BOOL _fade, _tracks, _reached, _relayout; }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         self.userInteractionEnabled = NO;
@@ -632,11 +802,32 @@ void isim_ui_copy_bar_extras(id to, id from);
     }
     return self;
 }
+/* whether the content of the bar's scroll view gets under the bar */
+- (BOOL)reaches:(UIScrollView *)sv { return [sv convertRect:sv.bounds toView:self.superview].origin.y < CGRectGetMaxY(self.frame) - .5; }
 - (void)apply:(UIBarAppearance *)a {
     /* Liquid Glass: the default material becomes a soft edge fade, no hairline (custom colours stay) */
-    BOOL fade = isim_ui_glass() && a.backgroundEffect && !a.backgroundColor;
+    BOOL fade = isim_ui_glass() && a.backgroundEffect && !a.backgroundColor, over = NO;
+    UIScrollView *under = fade && self.tag != 1 ? ((UINavigationBar *)self.superview)._isim_edgeScrollView : nil;
+    if (under) {
+        /* The navigation bar over scrolled content keeps the chrome material and a hairline, unless the content asks for a soft
+           or a hard edge itself. Content that starts below the bar never gets there, and there is nothing to draw. */
+        int mode = isim_ui_edge_effect_mode(under, NO);
+        _reached = [self reaches:under];
+        over = _reached && mode == 0;
+        if (over || !_reached) fade = NO;
+    }
+    if (under) _tracks = YES;
     if (fade != _fade) { _fade = fade; isim_ui_set_needs_display(); }
     if (fade) { _fx.hidden = YES; _color.hidden = YES; _line.hidden = YES; return; }
+    if (under) {
+        _color.hidden = _image.hidden = _shadowImage.hidden = YES;
+        static UIBlurEffect *bar;
+        if (!bar) bar = [UIBlurEffect effectWithStyle:IsimBarMaterial];
+        BOOL chrome = [a.backgroundEffect isKindOfClass:UIBlurEffect.class] && ((UIBlurEffect *)a.backgroundEffect)._isim_style == UIBlurEffectStyleSystemChromeMaterial;
+        _fx.effect = !over ? nil : chrome ? bar : a.backgroundEffect; _fx.hidden = _line.hidden = !over;
+        _line.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:.1];
+        return;
+    }
     _fx.effect = a.backgroundEffect; _fx.hidden = !a.backgroundEffect;
     _color.backgroundColor = a.backgroundColor; _color.hidden = !a.backgroundColor;
     _image.image = a.backgroundImage; _image.contentMode = a.backgroundImageContentMode; _image.hidden = !a.backgroundImage;
@@ -653,12 +844,19 @@ void isim_ui_copy_bar_extras(id to, id from);
     _line.frame = self.tag == 1 ? CGRectMake(0, 0, b.size.width, 1.0 / 3) : CGRectMake(0, b.size.height - 1.0 / 3, b.size.width, 1.0 / 3);   /* tag 1: top hairline */
 }
 - (void)_isim_drawContent {
+    if (_tracks && !_relayout) {         /* the content was laid out, or replaced, after the bar */
+        UIScrollView *now = ((UINavigationBar *)self.superview)._isim_edgeScrollView;
+        if (!now.window || [self reaches:now] != _reached) {
+            _relayout = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{ self->_relayout = NO; self->_tracks = NO; [self.superview.superview setNeedsLayout]; [self.superview setNeedsLayout]; });
+        }
+    }
     if (!_fade) return;
     /* iOS 26 scroll edge effect of the scroll view under the bar (its navigation controller's) */
     UIView *bar = self.superview;
     UIScrollView *sv = [bar respondsToSelector:@selector(_isim_edgeScrollView)] ? [(id)bar _isim_edgeScrollView] : nil;
     int mode = isim_ui_edge_effect_mode(sv, self.tag == 1);
-    if (mode == 2) return;
+    if (mode == 2 || (mode == 0 && self.tag == 1)) return;        /* a phone shows all of what is under a bar at the bottom */
     if (mode == 1) draw_edge_hard(self.bounds.size, self.tag == 1);
     else draw_edge_fade(self.bounds.size, self.tag == 1);
 }
@@ -679,16 +877,17 @@ void isim_ui_copy_bar_extras(id to, id from);
 - (void)_isim_drawContent {
     CGSize s = self.bounds.size; UIColor *c = self.tintColor ?: UIColor.systemBlueColor; double a = self.highlighted ? 0.3 : 1;
     if (isim_ui_glass()) {
-        isim_ui_draw_glass(CGRectMake(0, (s.height - 44) / 2, 44, 44), 22, nil, self.highlighted ? 8 : 0);
-        UIImage *chev = [UIImage systemImageNamed:@"chevron.left"];
+        bar_glass(self, CGRectMake(0, (s.height - 44) / 2, 44, 44), nil, self.highlighted ? 8 : 0);
+        UIImage *chev = [UIImage systemImageNamed:@"chevron.left" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold scale:UIImageSymbolScaleLarge]];
         if ([self _isim_isRTL]) chev = [chev imageWithHorizontallyFlippedOrientation];
-        CGSize i = chev.size; double k = 20 / fmax(1, i.height);
-        [chev _isim_drawInRect:CGRectMake((44 - i.width * k) / 2 - 1, (s.height - i.height * k) / 2, i.width * k, i.height * k) tint:UIColor.labelColor alpha:1];
+        CGSize i = chev.size; double px = isim_ui_device()->scale;
+        [chev _isim_drawInRect:CGRectMake(floor((44 - i.width) / 2 * px) / px, ceil((s.height - i.height) / 2 * px) / px, i.width, i.height) tint:isim_ui_glass_ink() alpha:glass_ink_alpha(self)];
         return;
     }
     BOOL rtl = [self _isim_isRTL];                     /* right to left: the chevron points right, after the title */
     UIImage *chev = self.indicator ?: [UIImage systemImageNamed:@"chevron.left"];
-    if (rtl) chev = [chev imageWithHorizontallyFlippedOrientation];
+    // A directional back indicator already reflects itself at draw time.
+    if (rtl && !chev.flipsForRightToLeftLayoutDirection) chev = [chev imageWithHorizontallyFlippedOrientation];
     CGSize i = chev.size; double k = self.indicator ? fmin(1, 22 / fmax(1, i.height)) : 22 / fmax(1, i.height);
     CGRect cr = CGRectMake(8, (s.height - i.height * k) / 2, i.width * k, i.height * k);
     [chev _isim_drawInRect:rtl ? isim_ui_mirror_rect(cr, s.width) : cr tint:c alpha:a];
@@ -716,9 +915,11 @@ static UIImage *tiled(UIImage *i);
 @end
 @interface UIToolbar (IsimEdge)
 @property (nonatomic, weak) UIScrollView *_isim_edgeScrollView;
+@property (nonatomic) BOOL _isim_loneSearch;         /* only an integrated search field: a taller capsule, further in */
 @end
 int search_spot(UINavigationItem *it, UINavigationController *nav, UIView *v) {
     if (!it.searchController) return SEARCH_STACKED;
+    if (it.preferredSearchBarPlacement == UINavigationItemSearchBarPlacementAutomatic) return automatic_in_toolbar(it, nav, v) ? SEARCH_TOOLBAR : SEARCH_STACKED;
     UINavigationItemSearchBarPlacement p = it.searchBarPlacement;
     if (p == UINavigationItemSearchBarPlacementStacked) return SEARCH_STACKED;
     BOOL regular = v.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular;
@@ -734,6 +935,8 @@ int search_spot(UINavigationItem *it, UINavigationController *nav, UIView *v) {
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         _stack = [NSMutableArray array]; _itemViews = [NSMutableArray array]; _translucent = YES;
+        _standardAppearance = [UINavigationBarAppearance new];
+        if (hosts_bar_content(self)) return self;
         _bg = [__IsimBarBackground new]; [self addSubview:_bg];
         _largeClip = [UIView new]; _largeClip.clipsToBounds = YES; _largeClip.userInteractionEnabled = NO; [self addSubview:_largeClip];
         _large = [UILabel new]; _large.font = [UIFont systemFontOfSize:34 weight:UIFontWeightBold]; [_largeClip addSubview:_large];
@@ -744,14 +947,17 @@ int search_spot(UINavigationItem *it, UINavigationController *nav, UIView *v) {
         _large.accessibilityIdentifier = @"nav-large-title"; _largeSub.accessibilityIdentifier = @"nav-large-subtitle";
         _back = [__IsimBackButton new]; _back.accessibilityIdentifier = @"nav-back";
         [_back addTarget:self action:@selector(_isim_backTapped) forControlEvents:UIControlEventTouchUpInside]; [self addSubview:_back];
-        _standardAppearance = [UINavigationBarAppearance new];
-        self.clipsToBounds = YES;
-        self.accessibilityIdentifier = @"nav-bar";
+        self.accessibilityIdentifier = @"nav-bar";       /* not clipped, as in UIKit: the background reaches up behind the status bar (_largeClip clips the large title) */
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(_isim_itemChanged:) name:BarItemChanged object:nil];
     }
     return self;
 }
 - (void)_isim_itemChanged:(NSNotification *)n { [self setNeedsLayout]; }
+/* the background behind the status bar is outside the bounds and still takes the touches there: content scrolled under it does not */
+- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e {
+    if ([super pointInside:p withEvent:e]) return YES;
+    return !self.clipsToBounds && p.y < 0 && p.y >= -self._isim_safeTop && p.x >= 0 && p.x < self.bounds.size.width;
+}
 - (UINavigationController *)_isim_navigationController {
     if (!self._isim_back) return nil;                           /* a standalone bar */
     UIResponder *r = self.superview.nextResponder;
@@ -910,11 +1116,11 @@ int search_spot(UINavigationItem *it, UINavigationController *nav, UIView *v) {
     if (self.topItem) objc_setAssociatedObject(self.topItem, &kOverflowSource, o, OBJC_ASSOCIATION_RETAIN_NONATOMIC);   /* overflowPresentationSource */
     return o;
 }
-/* iOS 26 subtitles: secondary label colour, 13 pt inline and 15 pt under a large title, unless the appearance says otherwise */
+/* iOS 26 subtitles: secondary label colour, 13 pt inline and 11 pt under a large title, unless the appearance says otherwise */
 - (UIFont *)_isim_subtitleFont:(BOOL)large {
     UINavigationBarAppearance *ap = [self _isim_appearance];
     UIFont *f = (large ? ap.largeSubtitleTextAttributes : ap.subtitleTextAttributes)[NSFontAttributeName];
-    return [f isKindOfClass:[UIFont class]] ? f : [UIFont systemFontOfSize:large ? 15 : 13];
+    return [f isKindOfClass:[UIFont class]] ? f : large && isim_ui_glass() ? [UIFont systemFontOfSize:11 weight:UIFontWeightMedium] : [UIFont systemFontOfSize:large ? 15 : 13];
 }
 - (UIColor *)_isim_subtitleColor:(BOOL)large {
     UINavigationBarAppearance *ap = [self _isim_appearance];
@@ -938,28 +1144,47 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     UIFont *f = [self _isim_titleAttrs:large][NSFontAttributeName];
     return [f isKindOfClass:[UIFont class]] ? f : large ? [UIFont systemFontOfSize:34 weight:UIFontWeightBold] : [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
 }
+/* Placing the bar's own buttons and setting its title fonts would otherwise
+   dirty the bar on every pass. Custom views and explicit requests still relayout. */
+static char kPlacingItems;
+- (void)_isim_layoutForSubviewChange:(UIView *)child {
+    if (objc_getAssociatedObject(self, &kPlacingItems) &&
+        (child == _title || child == _subtitle || [child isKindOfClass:[__IsimBarButton class]] ||
+         [child isKindOfClass:[__IsimBarGlass class]])) return;
+    [super _isim_layoutForSubviewChange:child];
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat W = self.bounds.size.width, top = self._isim_safeTop, extra = self._isim_largeExtra;
+    if (!_bg) return;                 /* SwiftUI owns the content */
+    id previous = objc_getAssociatedObject(self, &kPlacingItems);
+    objc_setAssociatedObject(self, &kPlacingItems, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @try { [self _isim_placeBarItems]; }
+    @finally { objc_setAssociatedObject(self, &kPlacingItems, previous, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+}
+- (void)_isim_placeBarItems {
+    CGFloat W = self.bounds.size.width, safeTop = self._isim_safeTop, extra = self._isim_largeExtra;
     BOOL large = [self _isim_topIsLarge];
     UINavigationItem *item = self.topItem, *prev = self.backItem;
     /* background: transparent at the scroll edge (iOS 15+), the standard appearance once content is under the bar */
     UINavigationBarAppearance *ap = [self _isim_appearance];
     if (_barTintColor && self._isim_scrolledEdge && !self.topItem.standardAppearance) { UINavigationBarAppearance *o = [ap copy]; o.backgroundColor = _barTintColor; ap = o; }
-    _bg.frame = self.bounds; [_bg apply:ap]; [_bg setNeedsLayout];
+    _bg.frame = CGRectMake(0, -safeTop, W, self.bounds.size.height + safeTop); [_bg apply:ap]; [_bg setNeedsLayout];
     for (UIView *v in _itemViews) [v removeFromSuperview];
     [_itemViews removeAllObjects];
-    CGFloat margin = W > 400 ? 20 : 16, y = top;
+    CGFloat margin = (glass_phone_bar() ? W >= 414 : W > 400) ? 20 : 16, y = 0;
     /* back button or left items */
     CGFloat leftEnd = margin;
     BOOL showBack = prev && !item.hidesBackButton && (!item.leftBarButtonItems.count || item.leftItemsSupplementBackButton);
     _back.hidden = !showBack;
     if (showBack) {
-        NSString *t = item.backAction.title.length ? item.backAction.title : item.backButtonTitle ?: prev.backButtonTitle ?: prev.backBarButtonItem.title ?: prev.title ?: @"Back";
-        UINavigationItemBackButtonDisplayMode mode = prev.backButtonDisplayMode ?: item.backButtonDisplayMode;
-        if (mode == UINavigationItemBackButtonDisplayModeGeneric || isim_ui_measure(t, [UIFont systemFontOfSize:17], 1000, 1).width > W / 3) t = @"Back";
+        /* The previous item supplies the back title. The top item's backAction only replaces the tap. */
+        NSString *custom = prev.backBarButtonItem.title;
+        NSString *t = custom ?: prev.backButtonTitle ?: prev.title ?: @"Back";
+        UINavigationItemBackButtonDisplayMode mode = prev.backButtonDisplayMode;
+        if ((!custom && mode == UINavigationItemBackButtonDisplayModeGeneric) || isim_ui_measure(t, [UIFont systemFontOfSize:17], 1000, 1).width > W / 3) t = @"Back";
         if (mode == UINavigationItemBackButtonDisplayModeMinimal) t = @"";
         _back.accessibilityLabel = t.length ? t : @"Back";
+        _back.semanticContentAttribute = self.semanticContentAttribute;
         _back.text = t; _back.tintColor = self.tintColor;
         _back.appearance = ap.backButtonAppearance; _back.indicator = ap.backIndicatorImage;
         CGSize bs = [_back sizeThatFits:CGSizeZero];
@@ -985,16 +1210,19 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     for (UIView *v in rv) rightStart = fmin(rightStart, v.frame.origin.x - 8);
     [_itemViews addObjectsFromArray:lv]; [_itemViews addObjectsFromArray:rv];
     UISearchBar *field = spot == SEARCH_FIELD_TRAILING || spot == SEARCH_FIELD_CENTERED ? item.searchController.searchBar : nil;
-    if (field && !item.searchController.active) {
+    /* An active integrated field stays in this row. A field in separate search chrome belongs there. */
+    if (field && (!item.searchController.active || field.superview == self)) {
         CGFloat fw = spot == SEARCH_FIELD_CENTERED ? fmin(360, W / 3) : fmin(260, (rightStart - leftEnd) / 2);
         CGFloat fx = spot == SEARCH_FIELD_CENTERED ? round((W - fw) / 2) : rightStart - fw;
         field._isim_integrated = YES; field._isim_inNavigationBar = YES;
         if (field.superview != self) [self addSubview:field];
         [UIView performWithoutAnimation:^{ field.frame = CGRectMake(fx, y + 4, fw, 36); field.alpha = 1; }];
         if (spot == SEARCH_FIELD_TRAILING) rightStart = fx - 8;
+    } else if (spot == SEARCH_BUTTON && !item.searchController.active && item.searchController.searchBar.superview == self) {
+        [item.searchController.searchBar removeFromSuperview];
     }
     /* inline title (centered), or the large title below the bar row */
-    [_titleViewHost removeFromSuperview]; _titleViewHost = nil;
+    if (_titleViewHost != item.titleView) { [_titleViewHost removeFromSuperview]; _titleViewHost = nil; }
     if (_subtitleHost != item.subtitleView) [_subtitleHost removeFromSuperview];
     if (_largeSubHost != item.largeSubtitleView && _largeSubHost != item.subtitleView) [_largeSubHost removeFromSuperview];
     _subtitleHost = nil; _largeSubHost = nil; _subtitle.hidden = YES; _largeSub.hidden = YES;
@@ -1002,9 +1230,13 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     [self _isim_layoutTitleMenu:nil title:CGRectNull textWidth:0];
     if (item.titleView) {
         UIView *tv = item.titleView;
-        CGSize ts = CGSizeEqualToSize(tv.bounds.size, CGSizeZero) ? [tv sizeThatFits:CGSizeMake(W - 2 * side, 44)] : tv.bounds.size;
-        tv.frame = CGRectMake((W - ts.width) / 2, y + (44 - ts.height) / 2, ts.width, ts.height);
-        [self addSubview:tv]; _titleViewHost = tv;
+        CGFloat end = spot == SEARCH_FIELD_CENTERED && field.superview == self ? fmin(rightStart, CGRectGetMinX(field.frame) - 8) : rightStart;
+        CGSize ts = [item _isim_titleViewSizeForWidth:fmax(0, end - leftEnd)];
+        CGFloat x = fmax(leftEnd, fmin((W - ts.width) / 2, end - ts.width));
+        tv.frame = CGRectMake(x, y + (44 - ts.height) / 2, ts.width, ts.height);
+        /* Detaching the same view on every scroll tick resigns its first responder. */
+        if (tv.superview != self) [self addSubview:tv];
+        _titleViewHost = tv;
         _title.hidden = YES;
         [item.subtitleView removeFromSuperview];
     } else {
@@ -1034,9 +1266,21 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
         if (tw > x1 - x0) { CGFloat l = leftEnd, r = rightStart; x0 = fmax(l, fmin((W - tw) / 2, r - tw)); x1 = fmin(r, x0 + tw); }
         CGFloat tx = x0 + ap.titlePositionAdjustment.horizontal, ty = y + ap.titlePositionAdjustment.vertical + [self _isim_titleVerticalAdjustment];
         CGFloat alpha = large ? (extra < 6 ? 1 : 0) : 1;
-        _title.frame = sub ? CGRectMake(tx, ty + 4, fmax(0, x1 - x0), 20) : CGRectMake(tx, ty, fmax(0, x1 - x0), 44);
+        CGFloat space = fmax(0, x1 - x0), px = isim_ui_device()->scale;
+        CGSize fit = sub || item.attributedTitle.length || _title.textAlignment != NSTextAlignmentCenter ? CGSizeZero : isim_ui_measure(item.title ?: @"", _title.font, W, 1);
+        _title.frame = sub ? CGRectMake(tx, ty + 4, space, 20) : fit.width > 0 && fit.width < space ? CGRectMake(tx + floor((space - fit.width) / 2 * px + 1e-6) / px, ty, fit.width, 44)
+                                                                                                     : CGRectMake(tx, ty, space, 44);
+        if (!sub && fit.width > 0 && fit.width < space) {
+            _title.textAlignment = NSTextAlignmentLeft;
+            /* The inline label straddles the row centre. Keep the top and bottom on pixels,
+               leaving the 44-point target for a title menu alone. */
+            if (glass_phone_bar() && fit.height > 0 && fit.height < 44) {
+                CGFloat inset = floor((44 - fit.height) / 2 * px + 1e-6) / px;
+                _title.frame = CGRectInset(_title.frame, 0, inset);
+            }
+        }
         _title.alpha = alpha;
-        [self _isim_layoutTitleMenu:item title:_title.frame textWidth:fmin(tw, x1 - x0)];
+        [self _isim_layoutTitleMenu:item title:sub ? _title.frame : CGRectMake(tx, ty, space, 44) textWidth:fmin(tw, x1 - x0)];
         _subtitle.hidden = !sub || item.subtitleView;
         if (sub && item.subtitleView) {
             UIView *sv = item.subtitleView;
@@ -1049,13 +1293,22 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     _largeClip.hidden = !large || extra <= 0;
     if (large) {
         CGFloat L = [self _isim_largeHeight];
-        _largeClip.frame = CGRectMake(0, y + 44, W, extra);
+        CGFloat offset = glass_phone_bar() ? -2 : 0;
+        _largeClip.frame = CGRectMake(0, y + nav_row_height(), W, extra);
         _large.textColor = [self _isim_titleColor:YES]; _large.font = [self _isim_titleFont:YES];
         if (item.largeTitle.length) set_label_text(_large, item.largeTitle, nil); else set_label_text(_large, item.title, item.attributedTitle);
-        _large.frame = CGRectMake(margin, extra - L, W - 2 * margin, 50);
+        CGRect band = CGRectMake(margin, extra - L + offset, W - 2 * margin, glass_phone_bar() ? 52 : 50);
+        if (glass_phone_bar()) {
+            CGSize label = [_large sizeThatFits:CGSizeMake(CGFLOAT_MAX, band.size.height)];
+            if (label.width > 0 && label.height > 0 && label.height <= band.size.height) {
+                band.origin.y += isim_ui_centered(band.size.height, label.height);
+                band.size = CGSizeMake(MIN(label.width, band.size.width), label.height);
+            }
+        }
+        _large.frame = band;
         /* iOS 26: the large subtitle (else the subtitle) under the large title */
         if ([item _isim_hasLargeSubtitle]) {
-            CGRect r = CGRectMake(margin, extra - L + 48, W - 2 * margin, 20);
+            CGRect r = CGRectMake(margin, extra - L + 48 + offset, W - 2 * margin, 20);
             /* a subtitle view is shown in one place: under the large title while that shows, else in the bar row */
             BOOL ownLarge = item.largeSubtitle.length || item.largeAttributedSubtitle.length;
             UIView *lv = item.largeSubtitleView ?: (ownLarge || extra < 6 ? nil : item.subtitleView);
@@ -1077,14 +1330,20 @@ static void set_label_text(UILabel *l, NSString *plain, NSAttributedString *attr
     if ([self _isim_isRTL]) {                          /* right to left: back and leading items on the right */
         if (showBack) _back.frame = isim_ui_mirror_rect(_back.frame, W);
         for (UIView *v in _itemViews) v.frame = isim_ui_mirror_rect(v.frame, W);
+        if (field && field.superview == self) field.frame = isim_ui_mirror_rect(field.frame, W);
         if (_titleViewHost) _titleViewHost.frame = isim_ui_mirror_rect(_titleViewHost.frame, W);
-        _title.frame = isim_ui_mirror_rect(_title.frame, W);
-        _subtitle.frame = isim_ui_mirror_rect(_subtitle.frame, W);
-        if (_subtitleHost) _subtitleHost.frame = isim_ui_mirror_rect(_subtitleHost.frame, W);
+        if (!_title.hidden) _title.frame = isim_ui_mirror_rect(_title.frame, W);
+        if (!_subtitle.hidden) _subtitle.frame = isim_ui_mirror_rect(_subtitle.frame, W);
+        /* A single subtitle view moves into the large title band while expanded. Mirror it once. */
+        if (_subtitleHost && _subtitleHost != _largeSubHost) _subtitleHost.frame = isim_ui_mirror_rect(_subtitleHost.frame, W);
         if (_largeSubHost) _largeSubHost.frame = isim_ui_mirror_rect(_largeSubHost.frame, W);
+        if (large && glass_phone_bar()) {               /* as wide as its text, from a whole pixel */
+            CGRect r = _large.frame; r.size.width = MIN(r.size.width, [_large sizeThatFits:CGSizeMake(CGFLOAT_MAX, r.size.height)].width);
+            _large.frame = isim_ui_mirror_rect(r, W);
+        }
     }
     [self bringSubviewToFront:_back];
-    [self _isim_placeSearchBarAtY:y + 44 + (large ? extra : 0) visible:self._isim_searchExtra];   /* UISearch.m */
+    [self _isim_placeSearchBarAtY:y + nav_row_height() + (large ? extra : 0) visible:self._isim_searchExtra];   /* UISearch.m */
 }
 @end
 
@@ -1093,6 +1352,12 @@ static char k_toolbar_edge;
 @implementation UIToolbar (IsimEdge)
 - (UIScrollView *)_isim_edgeScrollView { return objc_getAssociatedObject(self, &k_toolbar_edge); }
 - (void)set_isim_edgeScrollView:(UIScrollView *)sv { objc_setAssociatedObject(self, &k_toolbar_edge, sv, OBJC_ASSOCIATION_ASSIGN); }
+static char k_toolbar_lone;
+- (BOOL)_isim_loneSearch { return [objc_getAssociatedObject(self, &k_toolbar_lone) boolValue]; }
+- (void)set_isim_loneSearch:(BOOL)l {
+    if (l == self._isim_loneSearch) return;
+    objc_setAssociatedObject(self, &k_toolbar_lone, @(l), OBJC_ASSOCIATION_RETAIN_NONATOMIC); [self setNeedsLayout];
+}
 @end
 /* legacy bar images (adapted): keyed by position (and metrics); an exact (position, metrics) image wins, then .any, then
    the default metrics' */
@@ -1103,8 +1368,9 @@ static NSNumber *bar_image_key(UIBarPosition p, UIBarMetrics m) { return @((long
     if ((self = [super initWithFrame:f])) {
         _views = [NSMutableArray array]; _translucent = YES;
         _bgImages = [NSMutableDictionary dictionary]; _shadowImages = [NSMutableDictionary dictionary]; _fromAppearance = [NSMutableSet set];
-        _bg = [__IsimBarBackground new]; _bg.tag = 1; [self addSubview:_bg];
         _standardAppearance = [UIToolbarAppearance new];
+        if (hosts_bar_content(self)) return self;
+        _bg = [__IsimBarBackground new]; _bg.tag = 1; [self addSubview:_bg];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(setNeedsLayout) name:BarItemChanged object:nil];
     }
     return self;
@@ -1162,11 +1428,13 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
+    if (!_bg) return;                 /* SwiftUI owns the content */
     _bg.frame = self.bounds; [_bg apply:[self _isim_effectiveAppearance]];
     for (UIView *v in _views) if (v.superview == self) [v removeFromSuperview];   /* (a search bar may have moved on) */
     [_views removeAllObjects];
     /* fixed widths and buttons first, then flexible spaces share what is left */
-    CGFloat W = self.bounds.size.width, margin = W > 400 ? 20 : 16, used = 0; NSUInteger flex = 0, n = 0, fills = 0;
+    BOOL lone = self._isim_loneSearch;
+    CGFloat W = self.bounds.size.width, margin = lone ? 28 : W > 400 ? 20 : 16, used = 0; NSUInteger flex = 0, n = 0, fills = 0;
     NSMutableArray *sizes = [NSMutableArray array];
     for (UIBarButtonItem *it in _items) {
         if (it.hidden) { [sizes addObject:@0]; continue; }
@@ -1197,7 +1465,7 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
         BOOL shares = glass && w != -2 && !prominent && it.sharesBackground && !it.hidesSharedBackground;
         if (glass && !shares) close_glass_group(self, group, glassViews);
         if (glass && group.count && spaced) x -= gap;                        /* grouped: no gap between the items */
-        if (w == -2) { w = free / fills; v.frame = CGRectMake(x, 0, w, 44); }
+        if (w == -2) { w = free / fills; v.frame = lone ? CGRectMake(x, 10, w, 48) : CGRectMake(x, 0, w, 44); }
         else v.frame = CGRectMake(x, (44 - v.bounds.size.height) / 2, w, v.bounds.size.height);
         [self addSubview:v];
         if ([v isKindOfClass:[__IsimBarButton class]]) ((__IsimBarButton *)v).noGlass = glass && it.hidesSharedBackground;
@@ -1232,6 +1500,7 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
 @property (nonatomic, strong) UITabBarItem *item;
 @property (nonatomic) BOOL on, compact;       /* compact: the minimized bar's selected tab (icon only, centred) */
 @property (nonatomic) BOOL prominent;         /* iOS 27: the prominent tab on its own circle */
+@property (nonatomic) BOOL lifted;            /* held under the bar's lens, which shows the press instead of dimming */
 @property (nonatomic) int mode;                /* tabbar_mode() */
 @property (nonatomic, strong) UIColor *onColor, *offColor;
 @property (nonatomic, strong) UITabBarItemAppearance *itemAppearance;    /* the bar appearance's for this layout */
@@ -1241,7 +1510,18 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
 @interface UIBarItem (IsimAttrs)
 - (NSDictionary *)_isim_attrs:(UIControlState)s;
 @end
+@interface UITabBar (IsimLens)
+- (void)_isim_updateLens:(BOOL)animated;
+@end
 @implementation __IsimTabButton
+/* VoiceOver visits the control. Read the item's overrides at focus time. */
+- (NSString *)accessibilityLabel { return self.item.accessibilityLabel ?: self.item.title; }
+- (NSString *)accessibilityValue { return self.item.accessibilityValue ?: self.item.badgeValue; }
+- (NSString *)accessibilityHint { return self.item.accessibilityHint; }
+- (UIAccessibilityTraits)accessibilityTraits {
+    return self.item.accessibilityTraits | UIAccessibilityTraitButton | (self.on ? UIAccessibilityTraitSelected : 0);
+}
+- (void)setHighlighted:(BOOL)h { [super setHighlighted:h]; [(UITabBar *)self.superview _isim_updateLens:YES]; }
 /* the item appearance's state: disabled, selected or normal */
 - (UITabBarItemStateAppearance *)_st {
     UITabBarItemAppearance *a = self.itemAppearance;
@@ -1259,21 +1539,28 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
 - (CGRect)_title:(CGRect)r { UIOffset o = [self _st].titlePositionAdjustment; return CGRectOffset(r, o.horizontal, o.vertical); }
 /* the badge at the icon's top trailing corner: the appearance's colours and offsets, the item's badge colour and text
    attributes */
-- (void)_isim_drawBadgeAtY:(double)y {
+- (void)_isim_drawBadgeAtY:(double)y x:(double)left {
     NSString *b = self.item.badgeValue;
     if (!b) return;
     UITabBarItemStateAppearance *st = [self _st];
     NSDictionary *ta = [self.item badgeTextAttributesForState:self.on ? UIControlStateSelected : UIControlStateNormal] ?: st.badgeTextAttributes;
-    UIFont *bf = [ta[NSFontAttributeName] isKindOfClass:[UIFont class]] ? ta[NSFontAttributeName] : [UIFont systemFontOfSize:13];
+    UIFont *bf = [ta[NSFontAttributeName] isKindOfClass:[UIFont class]] ? ta[NSFontAttributeName] : (self.mode == 1 ? [UIFont systemFontOfSize:12 weight:UIFontWeightMedium] : [UIFont systemFontOfSize:13]);
     UIColor *tc = [ta[NSForegroundColorAttributeName] isKindOfClass:[UIColor class]] ? ta[NSForegroundColorAttributeName] : UIColor.whiteColor;
-    double bw = fmax(18, isim_ui_measure(b, bf, 100, 1).width + 10), bh = 18;
-    double bx = self.bounds.size.width / 2 + 6 + st.badgePositionAdjustment.horizontal; y += st.badgePositionAdjustment.vertical;
+    CGFloat px = MAX(1, self.traitCollection.displayScale);
+    double bh = self.mode == 1 ? ceil(bf.lineHeight * px) / px + 4 : 18;
+    double bw = fmax(bh, isim_ui_measure(b, bf, 100, 1).width + 10);
+    double bx = left + st.badgePositionAdjustment.horizontal;
+    y += st.badgePositionAdjustment.vertical;
+    if (self.mode == 1) {
+        bx = round((self.frame.origin.x + bx) * px) / px - self.frame.origin.x;
+        bw = round(bw * px) / px;
+    }
     double rgba[4]; isim_ui_rgba(st.badgeBackgroundColor ?: self.item.badgeColor ?: UIColor.systemRedColor, rgba);
     isim_gfx_fill_rounded(bx, y, bw, bh, bh / 2, rgba);
     if (b.length) isim_ui_draw_text(b, bf, tc, CGRectMake(bx + st.badgeTitlePositionAdjustment.horizontal, y + 1 + st.badgeTitlePositionAdjustment.vertical, bw, 16), NSTextAlignmentCenter, 1, 1);
 }
 - (void)_isim_drawContent {
-    CGSize s = self.bounds.size; UIColor *c = self.on ? self.onColor : self.offColor; double a = self.highlighted ? 0.5 : 1;
+    CGSize s = self.bounds.size; UIColor *c = self.on ? self.onColor : self.offColor; double a = self.highlighted && !self.lifted ? 0.5 : 1;
     UIImage *img = self.on && self.item.selectedImage ? self.item.selectedImage : self.item.image;
     if (self.mode >= 2) {                     /* iPad top tab bar: titles in a capsule, the selected one on a pill */
         if (self.on) {
@@ -1286,18 +1573,34 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
         return;
     }
     if (self.mode == 1) {                     /* iOS 26 floating tab bar: the selected tab sits on a lighter pill */
-        if (self.on) { double p[4]; isim_ui_rgba(isim_ui_style() == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor colorWithWhite:0 alpha:0.07], p);
-                       isim_gfx_fill_rounded(0, 0, s.width, s.height, s.height / 2, p); }
-        if (!self.on) c = UIColor.labelColor;
-        double iy = self.compact ? (s.height - 24) / 2 : 5;
-        if (img) {
-            CGSize i = img.size; double k = 24 / fmax(1, fmax(i.width, i.height));
-            [img _isim_drawInRect:CGRectMake((s.width - i.width * k) / 2, iy + (24 - i.height * k) / 2, i.width * k, i.height * k) tint:[self _icon:c] alpha:a];
+        BOOL dark = isim_ui_style() == UIUserInterfaceStyleDark;
+        if (self.tintAdjustmentMode == UIViewTintAdjustmentModeDimmed) {
+            c = self.on ? UIColor.labelColor : self.offColor;
+            a *= self.on ? (dark ? .32 : .21) : .8;
+        } else if (!self.item.enabled) a *= .4;
+        if (img.symbolImage) {                /* large 18 pt symbols at their own size, unless the image says otherwise */
+            UIImageSymbolConfiguration *own = img.symbolConfiguration, *bar = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightMedium scale:UIImageSymbolScaleLarge];
+            img = [img imageByApplyingSymbolConfiguration:own ? [bar configurationByApplyingConfiguration:own] : bar];
         }
-        if (self.compact) return;
-        UIFont *f = [self _f:[UIFont systemFontOfSize:10 weight:UIFontWeightSemibold]];
-        isim_ui_draw_text(self.item.title ?: @"", f, [self _c:c], [self _title:CGRectMake(2, 32, s.width - 4, 13)], NSTextAlignmentCenter, 1, a);
-        [self _isim_drawBadgeAtY:1];
+        double badgeX = s.width / 2 + 8 + 1. / 3;
+        if (img) {
+            CGSize i = img.size;
+            double k = img.symbolImage ? 1 : (self.compact ? 24 : 28) / fmax(1, fmax(i.width, i.height));
+            double up = self.compact ? s.height / 2 - i.height * k / 2 : 20 - (img.symbolImage ? img._isim_middle : i.height * k / 2 + 1. / 3);       /* a symbol's line of text is centred, not its picture */
+            CGFloat px = fmax(1, self.traitCollection.displayScale);
+            CGFloat left = round((s.width - i.width * k) / 2 * px) / px;
+            badgeX = MAX(badgeX, left + i.width * k - 5);
+            [img _isim_drawInRect:CGRectMake(left, floor(up * px + .51) / px, i.width * k, i.height * k) tint:[self _icon:c] alpha:a];
+        }
+        if (!self.compact) {
+            UIFont *f = [self _f:[UIFont systemFontOfSize:10 weight:self.on ? UIFontWeightSemibold : UIFontWeightMedium]];
+            NSString *title = self.item.title ?: @"";
+            CGRect r = CGRectMake(2, 35, s.width - 4, 12);
+            CGFloat px = fmax(1, self.traitCollection.displayScale), fit = ceil([title sizeWithAttributes:@{ NSFontAttributeName: f }].width * px - .01) / px;
+            if (fit > 0 && fit <= r.size.width) r = CGRectMake(round((s.width - fit) / 2 * px) / px, 35, fit, 12);      /* as wide as its text, from a whole pixel of the tab */
+            isim_ui_draw_text(title, f, [self _c:c], [self _title:r], NSTextAlignmentCenter, 1, a);
+        }
+        [self _isim_drawBadgeAtY:2 x:badgeX];
         return;
     }
     if (self.on && self.indicatorImage) [self.indicatorImage _isim_drawInRect:CGRectMake(0, 0, s.width, 49) tint:self.indicatorTint alpha:1];
@@ -1307,13 +1610,14 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
     }
     UIFont *f = [self _f:[UIFont systemFontOfSize:10 weight:UIFontWeightMedium]];
     isim_ui_draw_text(self.item.title ?: @"", f, [self _c:c], [self _title:CGRectMake(2, 34, s.width - 4, 13)], NSTextAlignmentCenter, 1, a);
-    [self _isim_drawBadgeAtY:3];
+    [self _isim_drawBadgeAtY:3 x:s.width / 2 + 6];
 }
 @end
 
 @interface UITabBar ()
 @property (nonatomic, weak) UITabBarItem *_isim_prominentItem;   /* iOS 27: on its own glass circle at the trailing end */
 @property (nonatomic) BOOL _isim_minimized;              /* iOS 26 tabBarMinimizeBehavior: only the selected tab, on a circle */
+@property (nonatomic) BOOL _isim_hasAccessory;           /* a full-width accessory also keeps the bar wide */
 @property (nonatomic, copy) void (^_isim_expand)(void);  /* tapping the minimized bar's tab expands it */
 @end
 @interface UITabBar (IsimItemLayout)
@@ -1322,23 +1626,73 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
 - (BOOL)_isim_centered;
 - (CGRect)_isim_centeredFrame:(NSUInteger)i of:(NSUInteger)n;
 @end
-@implementation UITabBar { __IsimBarBackground *_bg; NSMutableArray<__IsimTabButton *> *_buttons; }
+/* How far the selected tab's pill reaches past the tab on either side. From four tabs on it ends 13.4 points before the
+   widest title it could meet next to it, but is never narrower than that title and 41 1/3 points, and two neighbours' pills share
+   20 points at most: the room of the ends of the bar. Measured with four and five tabs, short and long titles and two
+   widths of bar. A compact group of up to three tabs uses a separate inset, as in SwiftUI. */
+static CGFloat tab_overhang(CGFloat width, NSUInteger count, CGFloat title) {
+    if (count < 2) return 10;
+    CGFloat n = count, pill = count < 4 ? (width - 41.1) / (n - 1 / 3.) : 0;
+    if (count < 4) return MAX(1, MIN(10, (width - n * pill) / 2));
+    pill = MAX((2 * width - (n - 1) * (title + 26.75)) / (n + 1), title + 124 / 3.);
+    return MAX(1, MIN(10, (n * pill - width) / (n - 1) / 2));
+}
+/* A hosted search field depends on the bar's visibility even when its own
+   bounds and additional safe area stay unchanged inside a navigation controller. */
+static void tab_content_needs_layout(UIViewController *vc) {
+    if (!vc.viewIfLoaded) return;
+    [vc.viewIfLoaded setNeedsLayout];
+    for (UIViewController *child in vc.childViewControllers) tab_content_needs_layout(child);
+}
+@implementation UITabBar {
+    CGFloat _overhang, _compactWidth;
+    __IsimBarBackground *_bg;
+    NSMutableArray<__IsimTabButton *> *_buttons;
+    UIPanGestureRecognizer *_scrub;
+    __weak __IsimTabButton *_trackingTab, *_scrubButton;
+    __weak UITabBarItem *_scrubOrigin;
+    UIView *_lens;                  /* never in a window: its frame and alpha animate the held selection's lens and lift */
+    BOOL _sliding, _overTab; CGFloat _slideX, _drawnLift;
+}
+- (void)setHidden:(BOOL)hidden {
+    if (self.hidden == hidden) return;
+    [super setHidden:hidden];
+    UITabBarController *tabs = (UITabBarController *)[self.superview _isim_viewController];
+    if ([tabs isKindOfClass:[UITabBarController class]] && tabs.tabBar == self) tab_content_needs_layout(tabs);
+}
+- (void)tintColorDidChange { [super tintColorDidChange]; [self setNeedsLayout]; }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         _buttons = [NSMutableArray array]; _translucent = YES;
-        _bg = [__IsimBarBackground new]; _bg.tag = 1; [self addSubview:_bg];
         _standardAppearance = [UITabBarAppearance new];
+        if (hosts_bar_content(self)) return self;
+        _bg = [__IsimBarBackground new]; _bg.tag = 1; [self addSubview:_bg];
         self.accessibilityIdentifier = @"tab-bar";
+        if (tabbar_mode() == 1) {
+            _scrub = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(_isim_scrub:)];
+            _scrub.maximumNumberOfTouches = 1;
+            [self addGestureRecognizer:_scrub];
+        }
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(setNeedsLayout) name:BarItemChanged object:nil];
     }
     return self;
 }
 - (CGSize)sizeThatFits:(CGSize)s { return CGSizeMake(s.width, 49); }
-- (void)setItems:(NSArray *)items { _items = [items copy]; if (![_items containsObject:_selectedItem]) _selectedItem = _items.firstObject; [self setNeedsLayout]; }
+- (void)setItems:(NSArray *)items {
+    /* A button reused at the same index must not pass its press to a different item. */
+    for (NSUInteger i = 0; i < _buttons.count; i++) {
+        __IsimTabButton *b = _buttons[i];
+        if (b.tracking && (i >= items.count || b.item != items[i])) [b touchesCancelled:[NSSet set] withEvent:nil];
+    }
+    _items = [items copy];
+    if (![_items containsObject:_selectedItem]) _selectedItem = _items.firstObject;
+    [self setNeedsLayout];
+}
 - (void)setItems:(NSArray *)items animated:(BOOL)a { self.items = items; }
 - (void)setSelectedItem:(UITabBarItem *)i { _selectedItem = i; [self setNeedsLayout]; isim_ui_set_needs_display(); }
 - (void)layoutSubviews {
     [super layoutSubviews];
+    if (!_bg) return;                 /* SwiftUI owns the content */
     _bg.frame = self.bounds; [_bg apply:_standardAppearance];
     if (_barTintColor) { UITabBarAppearance *o = [_standardAppearance copy]; o.backgroundColor = _barTintColor; [_bg apply:o]; }
     NSArray *items = _items.count > 5 ? [_items subarrayWithRange:NSMakeRange(0, 5)] : _items;   /* (the controller puts More fifth) */
@@ -1350,32 +1704,87 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
     while (_buttons.count > items.count) { [_buttons.lastObject removeFromSuperview]; [_buttons removeLastObject]; }
     int mode = tabbar_mode();
     _bg.hidden = mode != 0;
-    CGRect area = mode == 1 ? [self _isim_capsule] : self.bounds;
-    if (mode) area = CGRectInset(area, 4, 4);
     BOOL mini = mode == 1 && self._isim_minimized;
     NSUInteger prominent = mode == 1 && self._isim_prominentItem ? [items indexOfObjectIdenticalTo:self._isim_prominentItem] : NSNotFound;
-    CGFloat w = area.size.width / fmax(1, items.count - (prominent != NSNotFound ? 1 : 0));
-    NSUInteger slot = 0;
+    NSUInteger regular = items.count - (prominent != NSNotFound ? 1 : 0);
+    /* The phone bar has at most five visible items. Redistribute spare
+       room from short titles, keeping a minimum 44 pt target if possible. */
+    CGFloat widths[5], x, slack = 0, needed = 0, widest = 0;
+    BOOL fit = mode == 1 && !mini && items.count > 1;
+    BOOL compact = mode == 1 && !mini && !self._isim_hasAccessory && prominent == NSNotFound && items.count && items.count <= 3;
+    _compactWidth = compact ? 16 : 0;
+    UIFont *font = (fit || compact) ? [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold] : nil;       /* a selected title's */
     for (NSUInteger i = 0; i < items.count; i++) {
         __IsimTabButton *b = _buttons[i];
         isim_ui_apply_bar_item_appearance(items[i], self);    /* UITabBarItem.appearance() */
         b.item = items[i]; b.on = items[i] == _selectedItem; b.mode = mode;
         b.itemAppearance = [self _isim_itemAppearance:mode]; b.indicatorImage = [self _isim_indicatorImage]; b.indicatorTint = _standardAppearance.selectionIndicatorTintColor;
-        b.onColor = self.tintColor ?: UIColor.systemBlueColor; b.offColor = _unselectedItemTintColor ?: UIColor.systemGrayColor;
+        b.onColor = self.tintColor ?: UIColor.systemBlueColor;
+        b.offColor = _unselectedItemTintColor ?: (mode == 1 ? isim_ui_glass_ink() : UIColor.systemGrayColor);
+        if (b.tracking && !b.item.enabled) [b touchesCancelled:[NSSet set] withEvent:nil];
+        if (b.enabled != b.item.enabled) b.enabled = b.item.enabled;
+        widths[i] = 0;
+        if ((fit || compact) && i != prominent) {
+            UIFont *normal = b.itemAppearance.normal.titleTextAttributes[NSFontAttributeName] ?: font;
+            UIFont *custom = [b.item _isim_attrs:UIControlStateNormal][NSFontAttributeName] ?: normal;
+            CGFloat title = isim_ui_measure(b.item.title, [custom isKindOfClass:UIFont.class] ? custom : font, 0, 1).width;
+            widths[i] = MAX(44, title + 64 / 3.);
+            if (compact) _compactWidth += MAX(86, title + 32);
+            widest = MAX(widest, widths[i] - 64 / 3.);
+        }
+    }
+    /* The pill extends some points either side of each tab. Reserve room
+       for it inside the end caps, except for a single circular button. */
+    CGFloat px = fmax(1, self.traitCollection.displayScale);
+    CGRect area = mode == 1 ? [self _isim_capsule] : self.bounds;
+    _overhang = !fit ? 0 : compact ? 4 : round(tab_overhang(area.size.width - 8, regular, widest) * px) / px;
+    if (mode) area = CGRectInset(area, 4 + _overhang, 4);
+    CGFloat w = area.size.width / fmax(1, regular);
+    if (fit && w > 44) for (NSUInteger i = 0; i < items.count; i++) if (i != prominent) {
+        if (widths[i] - w < .5) widths[i] = MIN(widths[i], w);                    /* (so little is not made up for) */
+        slack += MAX(0, w - widths[i]);
+        needed += MAX(0, widths[i] - w);
+    }
+    x = area.origin.x;
+    /* With room for all, a title that needs more gets it and the others share the rest equally. */
+    CGFloat share = w;
+    for (BOOL more = slack > 0 && needed > 0 && needed <= slack; more;) {
+        CGFloat rest = area.size.width; NSUInteger others = 0;
+        for (NSUInteger i = 0; i < items.count; i++) if (i != prominent) { if (widths[i] > share) rest -= widths[i]; else others++; }
+        CGFloat next = rest / fmax(1, others);
+        more = next < share - .001;
+        if (more) share = next;
+    }
+    for (NSUInteger i = 0; i < items.count; i++) {
+        __IsimTabButton *b = _buttons[i];
         b.prominent = i == prominent;
         b.compact = (mini && b.on) || b.prominent; b.hidden = mini && !b.on && !b.prominent;
         if (b.prominent) b.frame = CGRectInset([self _isim_prominentCircle], 4, 4);
         else if (mini) b.frame = b.on ? area : b.frame;
         else if (!mode && [self _isim_centered]) b.frame = [self _isim_centeredFrame:i of:items.count];
-        else { b.frame = mode ? CGRectMake(area.origin.x + slot * w, area.origin.y, w, area.size.height) : CGRectMake(i * w, 0, w, 49); slot++; }
+        else if (mode) {
+            CGFloat width = w;
+            if (slack > 0 && needed > slack) width = widths[i] < w ? widths[i] : w + slack / needed * (widths[i] - w);
+            else if (slack > 0 && needed > 0) width = MAX(widths[i], share);
+            b.frame = CGRectMake(x, area.origin.y, width, area.size.height);
+            x += width;
+        } else b.frame = CGRectMake(i * w, 0, w, 49);
         b.accessibilityIdentifier = [@"tab-" stringByAppendingString:((UITabBarItem *)items[i]).title ?: [@(i) stringValue]];
         [b setNeedsDisplay];
     }
+    [self _isim_updateLens:YES];
 }
 /* iOS 26 iPhone: the bar floats as a capsule inset from the screen edges, above the home indicator */
 - (CGRect)_isim_capsule {
     CGSize s = self.bounds.size; CGFloat inset = s.width > 600 ? (s.width - 560) / 2 : 21;
-    CGFloat w = s.width - 2 * inset - (self._isim_prominentItem && [_items containsObject:self._isim_prominentItem] ? 62 + 10 : 0);
+    CGFloat w = s.width - 2 * inset - (self._isim_prominentItem && [_items containsObject:self._isim_prominentItem] ? 62 + 8 : 0);
+    /* One to three ordinary tabs form a centred capsule. Place the whole bar on pixels,
+       so drawing, hit testing and the drag lens share a common origin. */
+    if (!self._isim_minimized && _compactWidth > 0 && _compactWidth < w) {
+        CGFloat px = MAX(1, self.traitCollection.displayScale);
+        w = _compactWidth;
+        inset = round((s.width - w) / 2 * px) / px;
+    }
     return CGRectMake(inset, 0, self._isim_minimized ? 62 : w, 62);   /* minimized: a 62 pt circle */
 }
 /* iOS 27: the prominent tab's circle at the trailing end (it stays while the bar is minimized) */
@@ -1383,16 +1792,117 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
     CGSize s = self.bounds.size; CGFloat inset = s.width > 600 ? (s.width - 560) / 2 : 21;
     return CGRectMake(s.width - inset - 62, 0, 62, 62);
 }
-- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {       /* minimized: touches beside the circle reach the content */
+/* Include the end caps but exclude the transparent space around the bar.
+   Use the actual (possibly unequal) button frames for both taps and drags. */
+static BOOL inTabCapsule(CGRect c, CGPoint p) {
+    CGFloat r = c.size.height / 2;
+    CGFloat x = MAX(CGRectGetMinX(c) + r, MIN(p.x, CGRectGetMaxX(c) - r));
+    return hypot(x - p.x, CGRectGetMidY(c) - p.y) <= r;
+}
+- (__IsimTabButton *)_isim_tabAt:(CGPoint)p {
+    if (self._isim_minimized || tabbar_mode() != 1 || !inTabCapsule([self _isim_capsule], p)) return nil;
+    __IsimTabButton *last = nil;
+    for (__IsimTabButton *b in _buttons) {
+        if (b.hidden || b.compact) continue;
+        last = b;
+        if (p.x < CGRectGetMaxX(b.frame)) return b;
+    }
+    return last;
+}
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
     UIView *v = [super hitTest:p withEvent:e];
-    return v == self && self._isim_minimized && tabbar_mode() == 1 && !CGRectContainsPoint([self _isim_capsule], p) && !CGRectContainsPoint([self _isim_prominentCircle], p) ? nil : v;
+    if (!_bg || tabbar_mode() != 1 || (v != self && ![v isKindOfClass:[__IsimTabButton class]])) return v;
+    BOOL role = self._isim_prominentItem && inTabCapsule([self _isim_prominentCircle], p);
+    if (!role && !inTabCapsule([self _isim_capsule], p)) return nil;
+    if (v != self) return v;
+    if (!role && !self._isim_minimized) return [self _isim_tabAt:p] ?: v;
+    for (__IsimTabButton *button in _buttons)
+        if (!button.hidden && button.prominent == role) return button;
+    return v;
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    if (gesture != _scrub) return [super gestureRecognizerShouldBegin:gesture];
+    CGPoint d = [_scrub translationInView:self];
+    if (self.hidden || self._isim_minimized || fabs(d.x) <= fabs(d.y)) return NO;
+    /* The button that got the press is still tracking until the pan begins. */
+    for (__IsimTabButton *b in _buttons)
+        if (b.tracking && !b.compact && !b.hidden && b.item == _selectedItem && b.item.enabled) {
+            _scrubButton = b; _scrubOrigin = b.item;
+            return YES;
+        }
+    return NO;
+}
+/* Preview the destination during a horizontal slide from the selection.
+   Dispatch the ordinary tap only on release over another enabled item. */
+- (void)_isim_scrub:(UIPanGestureRecognizer *)gesture {
+    /* Buttons are reused by position. The original selection must still own the press. */
+    __IsimTabButton *origin = _scrubButton;
+    BOOL valid = origin.superview == self && !origin.hidden && !origin.compact && !self.hidden &&
+                 _scrubOrigin.enabled && origin.item == _scrubOrigin && _selectedItem == _scrubOrigin;
+    __IsimTabButton *b = valid ? [self _isim_tabAt:[gesture locationInView:self]] : nil;
+    BOOL moving = valid && (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged);
+    if (!moving) { _scrubButton = nil; _scrubOrigin = nil; }
+    BOOL follows = _sliding && _overTab && moving && b;      /* already under the finger: stay there */
+    _trackingTab = moving && b.enabled ? b : nil;
+    _sliding = moving; _overTab = b != nil; _slideX = [gesture locationInView:self].x;
+    isim_ui_set_needs_display();
+    if (gesture.state == UIGestureRecognizerStateEnded && b.enabled && !b.on) [self _isim_tapped:b];
+    [self _isim_updateLens:!follows];
+}
+/* While a finger holds the selected tab, its pill lifts into a clear lens above the labels that follows the finger along
+   the tabs. Off the bar, where a release selects nothing, and on release it returns to the selected tab. Reduce Motion
+   keeps the flat pill. The spring is the segmented control's. */
+- (void)_isim_updateLens:(BOOL)animated {
+    /* The pan cancels the button's highlight just before its first action. Keep the lift in flight. */
+    if (_scrub.state == UIGestureRecognizerStateBegan && !_sliding) return;
+    __IsimTabButton *on = nil, *first = nil, *last = nil;
+    for (__IsimTabButton *b in _buttons) {
+        b.lifted = NO;
+        if (b.hidden || b.compact) continue;
+        if (!first) first = b;
+        last = b;
+        if (b.item == _selectedItem) on = b;
+    }
+    if (!on || tabbar_mode() != 1) { _lens.hidden = YES; return; }
+    BOOL lift = (_sliding || on.highlighted) && !UIAccessibilityIsReduceMotionEnabled();
+    on.lifted = lift;
+    if (!lift && (!_lens || _lens.hidden)) return;
+    CGRect f = CGRectInset(on.frame, -_overhang, 0);
+    if (!_lens) { _lens = [UIView new]; _lens.translatesAutoresizingMaskIntoConstraints = NO; _lens.hidden = YES; }
+    UIView *lens = _lens;
+    if (lens.hidden) isim_ui_without_animation(^{ lens.frame = f; lens.alpha = 0; lens.hidden = NO; });
+    if (lift && _sliding && _overTab) f.origin.x = MAX(CGRectGetMidX(first.frame), MIN(_slideX, CGRectGetMidX(last.frame))) - f.size.width / 2;
+    if (lift) f = CGRectInset(f, -8, -8);
+    if (CGRectEqualToRect(lens.frame, f) && lens.alpha == lift) return;      /* there, or on its way: let that animation finish */
+    void (^move)(void) = ^{ lens.frame = f; lens.alpha = lift; };
+    if (!animated) { isim_ui_without_animation(move); return; }
+    isim_ui_animate(.3, 0, 0, 1, .85, 0, move, ^(BOOL done) { if (done && !lens.alpha) lens.hidden = YES; });
 }
 - (void)set_isim_prominentItem:(UITabBarItem *)i { if (i == __isim_prominentItem) return; __isim_prominentItem = i; [self setNeedsLayout]; isim_ui_set_needs_display(); }
 - (void)set_isim_minimized:(BOOL)m { if (m == __isim_minimized) return; __isim_minimized = m; [self setNeedsLayout]; isim_ui_set_needs_display(); }
 - (void)_isim_drawContent {
+    if (!_bg) return;                 /* SwiftUI owns the content */
     int mode = tabbar_mode();
     if (mode == 1) {
-        CGRect c = [self _isim_capsule]; isim_ui_draw_glass(c, c.size.height / 2, nil, 0);
+        CGRect c = [self _isim_capsule], lens = CGRectZero; CGFloat lift = 0;
+        if (_lens) lens = [_lens _isim_presentedFrame:&lift radius:NULL];
+        _drawnLift = lift = MAX(0, MIN(1, lift));
+        if (lift > 0) {                       /* the whole bar grows a little around a held tab, until _isim_drawOverlay */
+            double k = self._isim_prominentItem ? 1 : 1 + .04 * lift, x = CGRectGetMidX(c), y = CGRectGetMidY(c);
+            isim_gfx_save();
+            isim_gfx_translate(x, y); isim_gfx_scale(k, k); isim_gfx_translate(-x, -y);
+        }
+        /* The selection's pill goes under all labels: a wide one must never blur the neighbouring item's text or badge. It
+           fades as the lens lifts. */
+        CGRect pill = CGRectZero;
+        for (__IsimTabButton *b in _buttons) {
+            if (lift == 1) break;             /* all lens: no pill is left */
+            if (b.hidden || b.compact || (_trackingTab ? b != _trackingTab : !b.on)) continue;
+            pill = lift > 0 ? lens : CGRectInset(b.frame, -_overhang, 0);
+            break;
+        }
+        isim_ui_draw_glass(c, c.size.height / 2, nil, 0);
+        if (!CGRectIsEmpty(pill)) isim_gfx_glass_shapes(1, (double[]){ pill.origin.x, pill.origin.y, pill.size.width, pill.size.height, pill.size.height / 2 }, NULL, NULL, 1 - lift, isim_ui_style() == UIUserInterfaceStyleDark ? 33 : 32);
         if (self._isim_prominentItem && [_items containsObject:self._isim_prominentItem]) { CGRect p = [self _isim_prominentCircle]; isim_ui_draw_glass(p, 31, nil, 0); }
     }
     else if (mode == 3) isim_ui_draw_glass(self.bounds, self.bounds.size.height / 2, nil, 0);
@@ -1405,7 +1915,18 @@ static UIImage *tiled(UIImage *i) {   /* (declared above) */
         isim_gfx_stroke_rounded(0, 0, s.width, s.height, s.height / 2, 0.5, edge);
     }
 }
+/* the lens goes over the icons, titles and badges */
+- (void)_isim_drawOverlay {
+    if (_drawnLift <= 0) return;
+    CGRect r = [_lens _isim_presentedFrame:NULL radius:NULL];
+    double q[] = { r.origin.x, r.origin.y, r.size.width, r.size.height, r.size.height / 2 };
+    isim_gfx_glass_shapes(1, q, NULL, NULL, _drawnLift, 2 | 16 | (isim_ui_style() == UIUserInterfaceStyleDark ? 1 : 0));
+    isim_gfx_restore();
+    _drawnLift = 0;
+}
 - (void)_isim_tapped:(__IsimTabButton *)b {
+    /* A touch retains its original view even if the bar or button goes away before release. */
+    if (!b.item.enabled || b.hidden || b.superview != self || self.hidden || !self.window || ![_items containsObject:b.item]) return;
     if (b.compact && !b.prominent && self._isim_expand) { self._isim_expand(); return; }
     self.selectedItem = b.item;
     if ([self.delegate respondsToSelector:@selector(tabBar:didSelectItem:)]) [self.delegate tabBar:self didSelectItem:b.item];
@@ -1434,7 +1955,17 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     if (!i) { i = [[UITabBarItem alloc] initWithTitle:self.title image:nil tag:0]; objc_setAssociatedObject(self, &kTabBarItem, i, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     return i;
 }
-- (void)setTabBarItem:(UITabBarItem *)i { objc_setAssociatedObject(self, &kTabBarItem, i, OBJC_ASSOCIATION_RETAIN_NONATOMIC); bar_item_changed(i); }
+- (void)setTabBarItem:(UITabBarItem *)i {
+    UITabBarItem *old = objc_getAssociatedObject(self, &kTabBarItem);
+    objc_setAssociatedObject(self, &kTabBarItem, i, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (old && old != i) {
+        UITabBarController *tabs = self.tabBarController;
+        /* A controller pushed onto the More navigation stack still owns its tab. */
+        if (tabs && (self.parentViewController == tabs || [tabs.viewControllers indexOfObjectIdenticalTo:self] != NSNotFound))
+            [tabs _isim_refreshTabItems];
+    }
+    bar_item_changed(i);
+}
 - (BOOL)hidesBottomBarWhenPushed { return [objc_getAssociatedObject(self, &kHidesBottom) boolValue]; }
 - (void)setHidesBottomBarWhenPushed:(BOOL)h { objc_setAssociatedObject(self, &kHidesBottom, @(h), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
 - (BOOL)isEditing { return [objc_getAssociatedObject(self, &kEditing) boolValue]; }
@@ -1458,11 +1989,21 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
 @end
 
 /* ================= UINavigationController ================= */
+@interface UINavigationController (IsimPop)
+- (BOOL)_isim_canBeginPop:(UIPanGestureRecognizer *)pan;
+@end
 @interface __IsimContainerView : UIView
 @property (nonatomic, weak) UIViewController *owner;
 @end
 @implementation __IsimContainerView
 - (void)layoutSubviews { [super layoutSubviews]; [(id)self.owner _isim_layoutContainer]; }
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if ([self.owner isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)self.owner;
+        if (g == nav.interactivePopGestureRecognizer) return [nav _isim_canBeginPop:(UIPanGestureRecognizer *)g];
+    }
+    return [super gestureRecognizerShouldBegin:g];
+}
 @end
 
 @interface UINavigationController (IsimBarHiding)
@@ -1501,7 +2042,8 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     self.view = v;
     [v addSubview:_bar]; [v addSubview:_toolbar];
     _popPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(_isim_swipe:)];
-    _popPan.cancelsTouchesInView = NO;
+    _popPan.maximumNumberOfTouches = 1;
+    [_popPan _isim_setExclusive:YES];
     [v addGestureRecognizer:_popPan];
     [self _isim_installBarHiding:v];                    /* UINavigationExtras: hidesBarsOnTap / OnSwipe */
     if (self.topViewController) [self _isim_install:self.topViewController];
@@ -1512,7 +2054,11 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
 - (UIToolbar *)toolbar { return _toolbar; }
 - (NSArray *)viewControllers { return [_stack copy]; }
 - (UIViewController *)topViewController { return _stack.lastObject; }
-- (UIViewController *)visibleViewController { UIViewController *t = self.topViewController; return t.presentedViewController ?: t; }
+- (UIViewController *)visibleViewController {               /* presented by this controller or one in its stack, not by another tab */
+    UIViewController *t = self.topViewController, *p = t.presentedViewController;
+    for (UIViewController *x = p.presentingViewController; x; x = x.parentViewController) if (x == self) return p;
+    return t;
+}
 - (NSArray<UIViewController *> *)_isim_visibleChildren { UIViewController *t = self.topViewController; return t ? @[t] : @[]; }
 - (NSString *)title { return [super title] ?: self.topViewController.title; }
 - (void)setNavigationBarHidden:(BOOL)h { [self setNavigationBarHidden:h animated:NO]; }
@@ -1520,8 +2066,8 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
 - (void)setToolbarHidden:(BOOL)h { [self setToolbarHidden:h animated:NO]; }
 - (void)setToolbarHidden:(BOOL)h animated:(BOOL)a { _toolbarHidden = h; _toolbar.hidden = h; [self.viewIfLoaded setNeedsLayout]; [self _isim_updateInsets]; }
 
-/* the bar's height below the status bar: 44, plus 52 for a large title (72 with a large subtitle) */
-- (CGFloat)_isim_barContent { return (_navigationBarHidden ? 0 : 44 + ([_bar _isim_topIsLarge] ? [_bar _isim_largeHeight] : 0)) + [self _isim_searchBarHeight]; }
+/* the bar's height below the status bar: 54 with glass or 44 otherwise, plus 52 for a large title (72 with a large subtitle) */
+- (CGFloat)_isim_barContent { return (_navigationBarHidden ? 0 : nav_row_height() + ([_bar _isim_topIsLarge] ? [_bar _isim_largeHeight] : 0)) + [self _isim_searchBarHeight]; }
 /* the toolbar shows when not hidden, and on iPhone under iOS 26 for an integrated search (not while it is active:
    the field is then above the keyboard) */
 - (BOOL)_isim_toolbarShown {
@@ -1529,7 +2075,21 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     UINavigationItem *ni = self.topViewController.navigationItem;
     return search_spot(ni, self, _bar) == SEARCH_TOOLBAR && !ni.searchController.active;
 }
-- (CGFloat)_isim_toolbarContent { return [self _isim_toolbarShown] ? 44 : 0; }
+/* an integrated search field alone in the toolbar of a portrait iPhone with a home indicator (measured on iOS 27.3.1):
+   48 pt high, 28 pt from the sides and the bottom of the screen, with 52 pt of safe area above the home indicator */
+- (BOOL)_isim_loneSearchField {
+    UIViewController *top = self.topViewController; UINavigationItem *ni = top.navigationItem; UIView *host = self.viewIfLoaded;
+    if (!glass_phone_bar() || search_spot(ni, self, _bar) != SEARCH_TOOLBAR || ni.preferredSearchBarPlacement == UINavigationItemSearchBarPlacementIntegratedButton) return NO;
+    if (_bar.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact) return NO;
+    for (UIBarButtonItem *it in top.toolbarItems) if (!it.hidden && it != [ni _isim_searchPlacementItemIfAny] && ![it _isim_isFlexible] && ![it _isim_isFixed]) return NO;
+    return (host.window ? isim_ui_safe_insets_for_rect(host, [host convertRect:host.bounds toView:nil]).bottom : isim_ui_device()->safe_bottom) > 0;
+}
+- (CGFloat)_isim_toolbarHeight { return [self _isim_loneSearchField] ? 52 : 44; }
+- (CGFloat)_isim_toolbarContent {
+    CGFloat search = [self.topViewController.navigationItem.searchController _isim_bottomSearchInset];
+    if (search > 0) return search;
+    return [self _isim_toolbarShown] ? [self _isim_toolbarHeight] : 0;
+}
 - (void)_isim_updateInsets {
     if (_minimizedItem && _minimizedItem != self.topViewController.navigationItem) { _minimizedItem = nil; _bar.alpha = 1; _bar.userInteractionEnabled = YES; }   /* another item on top */
     CGFloat top = [self _isim_barMinimizedAdjustingSafeArea] ? 0 : [self _isim_barContent];
@@ -1547,7 +2107,16 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     for (UIView *s in v.subviews) { UIScrollView *f = [self _isim_findScroll:s depth:d + 1]; if (f) return f; }
     return nil;
 }
-- (void)_isim_scrolled:(NSNotification *)n { if (n.object == _tracked) { [self _isim_layoutBar]; [self _isim_updateMinimization]; } }
+- (void)_isim_scrolled:(NSNotification *)n {
+    if (!_tracked.window && [n.object window] && [n.object isDescendantOfView:self.topViewController.viewIfLoaded]) [self.view setNeedsLayout];     /* added after the last layout */
+    if (n.object == _tracked) {
+        UIScrollView *sv = _tracked; CGFloat title = _bar._isim_largeExtra;
+        [self _isim_layoutBar];
+        /* An app that jumps past a large title loses its inset at once, and UIKit moves the offset by as much. */
+        if (title > 0 && _bar.window && title >= [_bar _isim_largeHeight] - .5 && _bar._isim_largeExtra <= 0 && _bar._isim_topIsLarge &&
+            !sv.isTracking && !sv.isDragging && !sv.isDecelerating && !sv.isScrollAnimating) sv.contentOffset = CGPointMake(sv.contentOffset.x, sv.contentOffset.y + title);
+        [self _isim_updateMinimization]; }
+}
 /* iOS 27 navigationBarMinimization: dragging the content down (onScrollDown) or up (onScrollUp) away from the top fades
    the bar away; the reverse drag brings it back (restorationBehavior .atScrollEdge: only back at the top); with
    safeAreaAdjustment .enabled the content's top safe area gives up the bar's height while it is minimized */
@@ -1590,8 +2159,15 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     CGFloat L = [_bar _isim_largeHeight], extra = large ? fmin(L, fmax(0, L - y)) : 0;
     _bar._isim_safeTop = safeTop; _bar._isim_largeExtra = extra; _bar._isim_searchExtra = search;
     _bar._isim_scrolledEdge = large ? y > L - 0.5 : y > 0.5;
+    NSMutableArray *stops = [NSMutableArray array];
+    if (!_navigationBarHidden && !self.topViewController.navigationItem.searchController.active) {
+        CGFloat gone = searchH > 0 && self.topViewController.navigationItem.hidesSearchBarWhenScrolling ? searchH : 0;
+        if (gone > 0) [stops addObject:@(gone)];
+        if (large) [stops addObject:@(gone + L)];
+    }
+    [sv _isim_setBarStops:stops];
     _bar._isim_edgeScrollView = sv; if (_toolbar) _toolbar._isim_edgeScrollView = sv;
-    _bar.frame = CGRectMake(0, 0, W, safeTop + 44 + extra + search);
+    _bar.frame = CGRectMake(0, safeTop, W, nav_row_height() + extra + search);       /* below the status bar, as on the phone */
     [_bar setNeedsLayout]; [_bar layoutIfNeeded];
 }
 - (void)_isim_layoutContainer {
@@ -1607,17 +2183,20 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     _toolbar.items = [self _isim_toolbarItemsWithSearch:self.topViewController.toolbarItems];    /* UISearch.m */
     BOOL searching = search_spot(self.topViewController.navigationItem, self, _bar) == SEARCH_TOOLBAR && self.topViewController.navigationItem.searchController.active;
     _toolbar.hidden = ![self _isim_toolbarShown] || searching;
-    _toolbar.frame = CGRectMake(0, H - 44 - safeBottom, W, 44 + safeBottom);
+    CGFloat bottomH = [self _isim_toolbarHeight];
+    _toolbar._isim_loneSearch = bottomH > 44;
+    _toolbar.frame = CGRectMake(0, H - bottomH - safeBottom, W, bottomH + safeBottom);
     [host bringSubviewToFront:_bar]; [host bringSubviewToFront:_toolbar];
     if (!_transitioning && !_swiping) for (UIViewController *vc in _stack) if (vc == self.topViewController) vc.viewIfLoaded.frame = host.bounds;
 }
 
 /* ---- push / pop ---- */
-- (void)_isim_transitionFrom:(UIViewController *)from to:(UIViewController *)to push:(BOOL)push animated:(BOOL)animated done:(void (^)(void))done {
+- (void)_isim_transitionFrom:(UIViewController *)from to:(UIViewController *)to push:(BOOL)push animated:(BOOL)animated continuingSwipe:(BOOL)swipe done:(void (^)(void))done {
     UIView *host = self.viewIfLoaded;
+    if (swipe) _transitioning = YES;
     if ([self.delegate respondsToSelector:@selector(navigationController:willShowViewController:animated:)]) [self.delegate navigationController:self willShowViewController:to animated:animated];
     BOOL visible = [self _isim_isVisible];
-    if (to && host) [self _isim_install:to];
+    if (to && host && !swipe) [self _isim_install:to];       /* a swipe has already installed both views */
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
     [self.tabBarController _isim_updateTabBar];
     if (visible) { [to _isim_appear:YES]; }
@@ -1647,6 +2226,14 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
         finish = ^(BOOL f) { inner(f); isim_ui_perf_signpost(sp, 0, (__bridge void *)self); };
     }
     CGFloat W = host.bounds.size.width;
+    if (swipe) {
+        /* Continue from the finger, sharing ordinary pop's insets, lifecycle, delegate and stale-completion guards. */
+        CGFloat side = [host _isim_isRTL] ? -1 : 1;
+        [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            from.view.frame = CGRectOffset(host.bounds, side * W, 0); to.view.frame = host.bounds;
+        } completion:finish];
+        return;
+    }
     /* iOS 18 zoom (preferredTransition): the pushed view grows from its source view / shrinks back into it */
     extern BOOL isim_ui_zoom_transition(UIViewController *zoomed, UIViewController *source, UIView *zv, UIView *host, BOOL appearing, void (^done)(void));
     UIViewController *zoomed = push ? to : from;
@@ -1675,36 +2262,51 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
         _dim.alpha = push ? 0.08 : 0;
     } completion:finish];
 }
+/* A programmatic stack change owns the views now. A later move/up must not operate on a different pair. */
+- (void)_isim_interruptSwipe {
+    if (!_swiping) return;
+    _swiping = NO;
+    if (_stack.count > 1) [_stack[_stack.count - 2].viewIfLoaded removeFromSuperview];
+    self.topViewController.viewIfLoaded.frame = self.view.bounds;
+    _popPan.enabled = NO; _popPan.enabled = YES;
+}
 - (void)pushViewController:(UIViewController *)vc animated:(BOOL)animated {
     if (!vc || [_stack containsObject:vc] || [vc isKindOfClass:[UITabBarController class]]) return;
+    [self _isim_interruptSwipe];
     UIViewController *from = self.topViewController;
     [self addChildViewController:vc];
     [_stack addObject:vc];
     [self _isim_updateInsets];
-    [self _isim_transitionFrom:from to:vc push:YES animated:animated done:^{ [vc didMoveToParentViewController:self]; }];
+    [self _isim_transitionFrom:from to:vc push:YES animated:animated continuingSwipe:NO done:^{ [vc didMoveToParentViewController:self]; }];
 }
 - (UIViewController *)popViewControllerAnimated:(BOOL)animated {
+    [self _isim_interruptSwipe];
+    return [self _isim_popAnimated:animated continuingSwipe:NO];
+}
+- (UIViewController *)_isim_popAnimated:(BOOL)animated continuingSwipe:(BOOL)swipe {
     if (_stack.count < 2) return nil;
     UIViewController *top = self.topViewController;
     [_stack removeLastObject];
     [top willMoveToParentViewController:nil];
-    [self _isim_transitionFrom:top to:self.topViewController push:NO animated:animated done:^{ [top removeFromParentViewController]; }];
+    [self _isim_transitionFrom:top to:self.topViewController push:NO animated:animated continuingSwipe:swipe done:^{ [top removeFromParentViewController]; }];
     return top;
 }
 - (NSArray *)popToViewController:(UIViewController *)vc animated:(BOOL)animated {
     NSUInteger i = [_stack indexOfObjectIdenticalTo:vc];
     if (i == NSNotFound || i == _stack.count - 1) return @[];
+    [self _isim_interruptSwipe];
     NSArray *removed = [_stack subarrayWithRange:NSMakeRange(i + 1, _stack.count - i - 1)];
     UIViewController *top = self.topViewController;
     while (_stack.count > i + 1) [_stack removeLastObject];
     for (UIViewController *r in removed) if (r != top) { [r willMoveToParentViewController:nil]; [r removeFromParentViewController]; }
     [top willMoveToParentViewController:nil];
-    [self _isim_transitionFrom:top to:vc push:NO animated:animated done:^{ [top removeFromParentViewController]; }];
+    [self _isim_transitionFrom:top to:vc push:NO animated:animated continuingSwipe:NO done:^{ [top removeFromParentViewController]; }];
     return removed;
 }
 - (NSArray *)popToRootViewControllerAnimated:(BOOL)a { return _stack.count ? [self popToViewController:_stack.firstObject animated:a] : @[]; }
 - (void)setViewControllers:(NSArray *)vcs { [self setViewControllers:vcs animated:NO]; }
 - (void)setViewControllers:(NSArray *)vcs animated:(BOOL)animated {
+    [self _isim_interruptSwipe];
     UIViewController *from = self.topViewController;
     for (UIViewController *old in [_stack copy]) if (![vcs containsObject:old]) { [old willMoveToParentViewController:nil]; if (old != from) [old.viewIfLoaded removeFromSuperview]; [old removeFromParentViewController]; }
     for (UIViewController *n in vcs) if (n.parentViewController != self) [self addChildViewController:n];
@@ -1713,25 +2315,33 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
     [self _isim_updateInsets];
     UIViewController *to = self.topViewController;
     if (from == to) { [self.viewIfLoaded setNeedsLayout]; return; }
-    [self _isim_transitionFrom:from to:to push:push animated:animated done:^{ for (UIViewController *n in vcs) [n didMoveToParentViewController:self]; }];
+    [self _isim_transitionFrom:from to:to push:push animated:animated continuingSwipe:NO done:^{ for (UIViewController *n in vcs) [n didMoveToParentViewController:self]; }];
 }
 
 /* ---- interactive pop: a swipe that starts at the leading edge (the right one, right to left) ---- */
+- (BOOL)_isim_canBeginPop:(UIPanGestureRecognizer *)pan {
+    UIView *host = self.view;
+    if (_stack.count < 2 || _transitioning || _swiping || host.bounds.size.width <= 0) return NO;
+    /* Decide before the pan resets its translation at Began. A vertical scroll may drift far sideways later. */
+    CGPoint t = [pan translationInView:host];
+    CGFloat startX = [pan _isim_downLocationInView:host].x;
+    return [host _isim_isRTL] ? startX > CGRectGetMaxX(host.bounds) - 30 && -t.x > fabs(t.y)
+                              : startX < CGRectGetMinX(host.bounds) + 30 && t.x > fabs(t.y);
+}
 - (void)_isim_swipe:(UIPanGestureRecognizer *)g {
     UIView *host = self.view;
     CGFloat s = [self.view _isim_isRTL] ? -1 : 1;
     CGFloat W = host.bounds.size.width, dx = s * [g translationInView:host].x;
     if (g.state == UIGestureRecognizerStateBegan) {
-        /* from the edge where the finger went down: on a busy frame the pan can begin well inside the screen */
-        CGFloat startX = [g _isim_downLocationInView:host].x;
-        _swiping = (s > 0 ? startX < 30 : startX > W - 30) && _stack.count > 1 && !_transitioning;
-        if (!_swiping) return;
+        if (_stack.count < 2 || _transitioning) return;
+        _swiping = YES;
         UIViewController *below = _stack[_stack.count - 2];
         [self _isim_install:below];
         [host insertSubview:below.view belowSubview:self.topViewController.view];
         [UIView performWithoutAnimation:^{ below.view.frame = CGRectOffset(host.bounds, -s * W * 0.3, 0); }];
     }
-    if (!_swiping) return;
+    if (!_swiping || _stack.count < 2) return;
+    if (W <= 0) { [self _isim_interruptSwipe]; return; }
     UIViewController *top = self.topViewController, *below = _stack[_stack.count - 2];
     CGFloat d = fmax(0, fmin(W, dx));
     if (g.state == UIGestureRecognizerStateChanged || g.state == UIGestureRecognizerStateBegan) {
@@ -1742,28 +2352,19 @@ static char kToolbarItems, kTabBarItem, kHidesBottom, kEditing, kEditItem;
         return;
     }
     _swiping = NO;
-    BOOL complete = g.state == UIGestureRecognizerStateEnded && (d > W / 3 || s * [g velocityInView:host].x > 600);
+    CGFloat speed = s * [g velocityInView:host].x;
+    BOOL complete = g.state == UIGestureRecognizerStateEnded && (fabs(speed) > 600 ? speed > 0 : d > W / 3);
     if (complete) {
-        [_stack removeLastObject];
-        [top willMoveToParentViewController:nil];
-        _transitioning = YES;
-        BOOL visible = [self _isim_isVisible];
-        if (visible) [below _isim_appear:YES];
-        [self.view setNeedsLayout]; [self _isim_layoutBar];
-        [self.tabBarController _isim_updateTabBar];
-        [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-            top.view.frame = CGRectOffset(host.bounds, s * W, 0); below.view.frame = host.bounds;
-        } completion:^(BOOL f) {
-            _transitioning = NO;
-            [top.view removeFromSuperview]; if (visible) { [top _isim_appear:NO]; [below _isim_didAppear]; }
-            [top removeFromParentViewController];
-            if ([self.delegate respondsToSelector:@selector(navigationController:didShowViewController:animated:)]) [self.delegate navigationController:self didShowViewController:below animated:YES];
-            [self.view setNeedsLayout];
-        }];
+        [self _isim_popAnimated:YES continuingSwipe:YES];
     } else {
+        NSUInteger generation = ++_transitionGen;
+        _transitioning = YES; _transitionFrom = below;
         [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:1 initialSpringVelocity:0 options:0 animations:^{
             top.view.frame = host.bounds; below.view.frame = CGRectOffset(host.bounds, -s * W * 0.3, 0);
-        } completion:^(BOOL f) { [below.view removeFromSuperview]; }];
+        } completion:^(BOOL f) {
+            if (generation == _transitionGen) _transitioning = NO;
+            if (below != self.topViewController && !(_transitioning && below == _transitionFrom)) [below.viewIfLoaded removeFromSuperview];
+        }];
     }
 }
 @end
@@ -2041,6 +2642,8 @@ static char kMoreNav, kMoreBorrowed;
     if (a == _bottomAccessory) return;
     if (_bottomAccessory.contentView.superview == _accessoryView) [_bottomAccessory.contentView removeFromSuperview];
     _bottomAccessory = a;
+    _bar._isim_hasAccessory = a != nil;
+    [_bar setNeedsLayout];
     if (a && !_accessoryView) { _accessoryView = [__IsimTabAccessoryView new]; _accessoryView.accessibilityIdentifier = @"tab-accessory"; }
     if (a) [_accessoryView addSubview:a.contentView];
     [self _isim_updateAccessoryEnvironment];
@@ -2109,6 +2712,10 @@ static char kMoreNav, kMoreBorrowed;
     for (UIViewController *old in _vcs) if (![vcs containsObject:old]) { [old willMoveToParentViewController:nil]; [old.viewIfLoaded removeFromSuperview]; [old removeFromParentViewController]; }
     _vcs = [vcs copy] ?: @[];
     for (UIViewController *n in _vcs) if (n.parentViewController != self) { [self addChildViewController:n]; [n didMoveToParentViewController:self]; }
+    [self _isim_refreshTabItems];
+    [self _isim_showSelected];
+}
+- (void)_isim_refreshTabItems {
     NSMutableArray *items = [NSMutableArray array]; for (UIViewController *c in _vcs) [items addObject:c.tabBarItem];
     BOOL more = [self _isim_usesMore];
     if (more) { [items removeObjectsInRange:NSMakeRange(4, items.count - 4)]; [items addObject:self.moreNavigationController.tabBarItem]; }
@@ -2117,7 +2724,6 @@ static char kMoreNav, kMoreBorrowed;
     if (_sel >= _vcs.count) _sel = 0;
     _bar.selectedItem = [self _isim_moreSelected] ? self.moreNavigationController.tabBarItem : _vcs.count ? ((UIViewController *)_vcs[_sel]).tabBarItem : nil;
     [self.moreNavigationController.viewControllers.firstObject _isim_reloadMore];
-    [self _isim_showSelected];
 }
 /* in the tab bar or the sidebar (UITab.hasVisiblePlacement) */
 - (BOOL)_isim_tabIsPlaced:(UITab *)t {
@@ -2484,7 +3090,8 @@ static char kSidebarShown;
     CGFloat accessory = _bottomAccessory && !hide && isim_ui_glass() ? 56 : 0;   /* iOS 26: the accessory above the bar */
     NSArray *all = _vcs; UIViewController *more = objc_getAssociatedObject(self, &kMoreNav);
     if (more) all = [all arrayByAddingObject:more];
-    for (UIViewController *c in all) c.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 0, (hide || mode >= 2 ? 0 : 49) + accessory, 0);
+    CGFloat bottom = mode == 1 ? MAX(49, 70 - isim_ui_device()->safe_bottom) : 49;
+    for (UIViewController *c in all) c.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 0, (hide || mode >= 2 ? 0 : bottom) + accessory, 0);
     [self.viewIfLoaded setNeedsLayout];
 }
 - (void)_isim_layoutContainer {
@@ -2497,7 +3104,10 @@ static char kSidebarShown;
         NSUInteger n = MAX(1, MIN(_bar.items.count, 5));
         CGFloat bw = fmin(W - 240, 8 + n * 112);
         _bar.frame = CGRectMake(round((W - bw) / 2), safeTop + 3, bw, 44);
-    } else _bar.frame = CGRectMake(0, H - 49 - safeBottom, W, 49 + safeBottom);
+    } else {
+        CGFloat height = tabbar_mode() == 1 ? MAX(70, 49 + safeBottom) : 49 + safeBottom;
+        _bar.frame = CGRectMake(0, H - height, W, height);
+    }
     [host bringSubviewToFront:_bar];
     CGFloat side = [self _isim_sidebarWidth];
     self.selectedViewController.viewIfLoaded.frame = CGRectMake(side, 0, W - side, H);

@@ -8,11 +8,11 @@ import re
 
 import pytest
 
-from isimtest import close, count_px, rgb
+from isimtest import close, count_px, ios_major, rgb
 
 
 @pytest.mark.os_matrix
-def test_quartz(launch):
+def test_quartz(launch, ios):
     app = launch("HelloQuartz")
     for line in ("header %PDF-", "cgpdfcontext ", "ctframe lines", "color spaces", "context ctm", "cgfont named",
                  "pattern uncolored", "masking left", "cgpdf objects", "cg extras", "background drawing"):
@@ -28,7 +28,8 @@ def test_quartz(launch):
 
     assert has("bottom [255, 0, 0, 255] top [0, 0, 0, 0]"), "bitmap context: y-up fill lands in memory"
     assert has("background drawing 1000/1000"), "drawing on a background thread while frames render (#717)"
-    assert has("bitmap app write kept [0, 255, 0, 255] blended [0, 127, 128, 255]"), \
+    # Half blue over green gives 127.5 for each channel. Round only the final mix.
+    assert has("bitmap app write kept [0, 255, 0, 255] blended [0, 128, 128, 255]"), \
         "bitmap context: app writes are drawn on"
     assert has("bitmap bgra [0, 128, 255, 255]") and has("bitmap gray 128 ctm 1.0,1.0"), \
         "bitmap context: BGRA and gray layouts"
@@ -71,7 +72,8 @@ def test_quartz(launch):
         count_px(shot, (70, 350, 120, 60), lambda c: c[0] < 102) > 0.03 * 120 * 60, "Core Text frame wraps"
     assert has("header %PDF-"), "UIGraphicsPDFRenderer writes a PDF"
     assert has("cgpdfcontext true bytes, %PDF %PDF"), "CGPDFContext writes a PDF"
-    assert not has("CGPDFDocument unavailable") and has("pdf read pages 2 box 200x100") and close(shot, 170, 165, (48, 176, 199)), \
+    teal = (0, 195, 208) if ios_major(ios) >= 26 else (48, 176, 199)
+    assert not has("CGPDFDocument unavailable") and has("pdf read pages 2 box 200x100") and close(shot, 170, 165, teal), \
         "CGPDFDocument reads and draws pages through the packaged poppler runtime"
     m = re.search(r"cgpdf roundtrip fill \[(\d+), (\d+), (\d+), (\d+)\] shadow \[(\d+), (\d+), (\d+), (\d+)\] fade \[(\d+), (\d+), (\d+), (\d+)\] clear \[(\d+), (\d+), (\d+), (\d+)\] page 1 rotation 0 transform 0.5", log)
     assert m and int(m.group(3)) > 200 and int(m.group(4)) > 200 and int(m.group(8)) > int(m.group(12)) > int(m.group(16)), \

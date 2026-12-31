@@ -9,9 +9,10 @@ import UIKit
 
 public struct SearchFieldPlacement: Sendable {
     let id: Int
+    var always = false
     public static let automatic = SearchFieldPlacement(id: 0), toolbar = SearchFieldPlacement(id: 1), sidebar = SearchFieldPlacement(id: 2)
     public static let navigationBarDrawer = SearchFieldPlacement(id: 3)
-    public static func navigationBarDrawer(displayMode: NavigationBarDrawerDisplayMode) -> SearchFieldPlacement { SearchFieldPlacement(id: 3) }
+    public static func navigationBarDrawer(displayMode: NavigationBarDrawerDisplayMode) -> SearchFieldPlacement { SearchFieldPlacement(id: 3, always: displayMode.id == 1) }
     public struct NavigationBarDrawerDisplayMode: Sendable { let id: Int; public static let automatic = Self(id: 0), always = Self(id: 1) }
 }
 public struct DismissSearchAction {
@@ -38,6 +39,16 @@ extension EnvironmentValues {
     var focus: _FocusLink?
     /// searchToolbarBehavior(.minimize) (iOS 26): a magnifier button until searching
     var minimize = false
+    /// iPhone, iOS 26: the field stands at the bottom of the screen (as UIKit's automatic placement has it outside of tabs)
+    var atBottom = false
+    /// An automatic search drawer in a regular iPhone tab starts tucked under the large title on iOS 27.
+    var startsCollapsed = false
+    /// navigationBarDrawer(displayMode: .always): the field stays under the bar
+    var always = false
+    /// in the drawer, how much of it the content has scrolled away
+    func collapsed(_ y: CGFloat) -> CGFloat { atBottom || always || scopeNode != nil || searching.wrappedValue ? 0 : min(max(y, 0), Self.room) }
+    /// the drawer's height below the title, as in a UINavigationBar: the field one point down in it
+    static let room: CGFloat = 52
     init(text: Binding<String>, prompt: String, path: String, searching: Binding<Bool>, graph: _Graph) {
         self.text = text; self.prompt = prompt; self.path = path; self.searching = searching; self.graph = graph
     }
@@ -52,19 +63,19 @@ final class _SubmitBox: _AnyStorage { let action: () -> Void; init(_ a: @escapin
 
 extension View {
     public func searchable(text: Binding<String>, isPresented: Binding<Bool>? = nil, placement: SearchFieldPlacement = .automatic, prompt: Text? = nil) -> some View {
-        _searchable(text, isPresented, prompt?.string ?? "Search")
+        _searchable(text, isPresented, prompt?.string ?? "Search")._env { $0._searchPlacement = placement }
     }
     public func searchable(text: Binding<String>, placement: SearchFieldPlacement = .automatic, prompt: LocalizedStringKey) -> some View {
-        _searchable(text, nil, prompt.resolved())
+        _searchable(text, nil, prompt.resolved())._env { $0._searchPlacement = placement }
     }
     @_disfavoredOverload public func searchable<S: StringProtocol>(text: Binding<String>, placement: SearchFieldPlacement = .automatic, prompt: S) -> some View {
-        _searchable(text, nil, String(prompt))
+        _searchable(text, nil, String(prompt))._env { $0._searchPlacement = placement }
     }
     public func searchable(text: Binding<String>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic, prompt: LocalizedStringKey) -> some View {
-        _searchable(text, isPresented, prompt.resolved())
+        _searchable(text, isPresented, prompt.resolved())._env { $0._searchPlacement = placement }
     }
     @_disfavoredOverload public func searchable(text: Binding<String>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic, prompt: some StringProtocol) -> some View {
-        _searchable(text, isPresented, String(prompt))
+        _searchable(text, isPresented, String(prompt))._env { $0._searchPlacement = placement }
     }
     func _searchable(_ text: Binding<String>, _ isPresented: Binding<Bool>?, _ prompt: String, tokens: (@MainActor (_Context) -> _SearchTokens)? = nil) -> some View {
         _modify { ctx, c in
@@ -78,12 +89,25 @@ extension View {
             let extras = ctx.environment._searchExtras ?? _SearchExtras()
             cfg.focus = ctx.environment._searchFocus
             cfg.minimize = ctx.environment._searchMinimize
+            let placement = ctx.environment._searchPlacement
+            cfg.always = placement.always
+            // A UIKit tab controller hosts each SwiftUI root in its own graph.
+            // Its bar occupies the same space as a standalone bottom search field.
+            let tabs = (g.hostView?.next as? UIViewController)?.tabBarController
+            let inTab = ctx.environment._tabSearchHost != nil || tabs?.tabBar.isHidden == false
+            cfg.startsCollapsed = _isimGlassLook && !_isimPad && _isimDesignMajor >= 27 && placement.id == 0 && !cfg.minimize &&
+                inTab && !ctx.environment._inSearchTab
+            cfg.atBottom = placement.id < 2 && _isimGlassLook && !_isimPad && !inTab
+            // around a NavigationStack it is the search of its first level
+            let outer = ctx.nav == nil && !ctx.environment._inSearchTab ? _OuterSearch(cfg) : nil
             let inner = ctx.child("search").with {
                 $0.isSearching = searching.wrappedValue
                 $0.dismissSearch = DismissSearchAction { text.wrappedValue = ""; searching.wrappedValue = false; UIApplication.shared._isim_firstResponder?.resignFirstResponder() }
                 $0._searchExtras = extras
                 $0._searchFocus = nil
                 $0._searchConfig = cfg
+                $0._searchPlacement = .automatic
+                $0._outerSearch = outer
             }
             cfg.tokens = tokens?(inner.child("tokens"))
             var node = _resolve(c, inner)
@@ -107,8 +131,16 @@ extension View {
                 ctx.nav?.contentIsList = wasList
                 return node
             }
-            if let lv = ctx.nav, lv.contentIsList { lv.search = cfg; return node }         // the List shows the field under its title
-            ctx.nav?.contentIsList = wasList
+            if outer?.taken == true { return node }
+            if ctx.nav == nil { cfg.atBottom = false }
+            if let lv = ctx.nav {                                        // the stack shows the field (_NavStackNode)
+                lv.search = cfg
+                guard !lv.contentIsList else { return node }
+                lv.contentIsList = wasList
+                guard let s = cfg.scopeNode else { return node }
+                let scopes = _PaddingNode(path: ctx.path + "/scopepad", insets: EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16), child: s)
+                return _StackNode(path: ctx.path, axis: .vertical, spacing: 8, alignment: .center, children: [scopes, node])
+            }
             let field = _SearchFieldNode(path: ctx.path + "/field", config: cfg)
             let padded = _PaddingNode(path: ctx.path + "/fieldpad", insets: EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16), child: field)
             var parts: [_Node] = [padded]
@@ -191,6 +223,18 @@ public struct SearchScopeActivation: Sendable {
 }
 /// searchSuggestions / searchScopes for the enclosing (or enclosed) searchable.
 @MainActor final class _SearchExtras { var suggestions: AnyView?; var scopes: AnyView?; var scopeOnText = false }
+/// A searchable around a NavigationStack, until the stack takes it.
+@MainActor final class _OuterSearch {
+    let config: _SearchConfig
+    var taken = false
+    init(_ c: _SearchConfig) { config = c }
+}
+struct _OuterSearchKey: EnvironmentKey { static var defaultValue: _OuterSearch? { nil } }
+struct _SearchPlacementKey: EnvironmentKey { static var defaultValue: SearchFieldPlacement { .automatic } }
+extension EnvironmentValues {
+    var _outerSearch: _OuterSearch? { get { self[_OuterSearchKey.self] } set { self[_OuterSearchKey.self] = newValue } }
+    var _searchPlacement: SearchFieldPlacement { get { self[_SearchPlacementKey.self] } set { self[_SearchPlacementKey.self] = newValue } }
+}
 struct _SearchExtrasKey: EnvironmentKey { static var defaultValue: _SearchExtras? { nil } }
 struct _SearchCompletionKey: EnvironmentKey { static var defaultValue: _SearchConfig? { nil } }
 struct _SearchConfigKey: EnvironmentKey { static var defaultValue: _SearchConfig? { nil } }
@@ -249,65 +293,65 @@ extension View {
     public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, placement: SearchFieldPlacement = .automatic, prompt: Text? = nil,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, nil, nil, prompt?.string ?? "Search") { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, nil, nil, prompt?.string ?? "Search") { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, placement: SearchFieldPlacement = .automatic, prompt: LocalizedStringKey,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, nil, nil, prompt.resolved()) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, nil, nil, prompt.resolved()) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     @_disfavoredOverload public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View, S: StringProtocol>(
         text: Binding<String>, tokens: Binding<C>, placement: SearchFieldPlacement = .automatic, prompt: S,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, nil, nil, String(prompt)) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, nil, nil, String(prompt)) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     // tokens, suggested tokens
     public func searchable<C: MutableCollection & RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, suggestedTokens: Binding<C>, placement: SearchFieldPlacement = .automatic, prompt: Text? = nil,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, suggestedTokens, nil, prompt?.string ?? "Search") { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, suggestedTokens, nil, prompt?.string ?? "Search") { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     public func searchable<C: MutableCollection & RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, suggestedTokens: Binding<C>, placement: SearchFieldPlacement = .automatic, prompt: LocalizedStringKey,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, suggestedTokens, nil, prompt.resolved()) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, suggestedTokens, nil, prompt.resolved()) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     @_disfavoredOverload public func searchable<C: MutableCollection & RandomAccessCollection & RangeReplaceableCollection, T: View, S: StringProtocol>(
         text: Binding<String>, tokens: Binding<C>, suggestedTokens: Binding<C>, placement: SearchFieldPlacement = .automatic, prompt: S,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, suggestedTokens, nil, String(prompt)) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, suggestedTokens, nil, String(prompt)) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     // tokens, isPresented
     public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic, prompt: Text? = nil,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, nil, isPresented, prompt?.string ?? "Search") { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, nil, isPresented, prompt?.string ?? "Search") { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic, prompt: LocalizedStringKey,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, nil, isPresented, prompt.resolved()) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, nil, isPresented, prompt.resolved()) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     @_disfavoredOverload public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View, S: StringProtocol>(
         text: Binding<String>, tokens: Binding<C>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic, prompt: S,
         @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, nil, isPresented, String(prompt)) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, nil, isPresented, String(prompt)) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     // tokens, suggested tokens, isPresented
     public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, suggestedTokens: Binding<C>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic,
         prompt: Text? = nil, @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, suggestedTokens, isPresented, prompt?.string ?? "Search") { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, suggestedTokens, isPresented, prompt?.string ?? "Search") { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View>(
         text: Binding<String>, tokens: Binding<C>, suggestedTokens: Binding<C>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic,
         prompt: LocalizedStringKey, @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, suggestedTokens, isPresented, prompt.resolved()) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, suggestedTokens, isPresented, prompt.resolved()) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     @_disfavoredOverload public func searchable<C: MutableCollection & RandomAccessCollection & RangeReplaceableCollection, T: View, S: StringProtocol>(
         text: Binding<String>, tokens: Binding<C>, suggestedTokens: Binding<C>, isPresented: Binding<Bool>, placement: SearchFieldPlacement = .automatic,
         prompt: S, @ViewBuilder token: @escaping (C.Element) -> T) -> some View where C.Element: Identifiable {
-        _tokenSearchable(text, tokens, suggestedTokens, isPresented, String(prompt)) { token($0.wrappedValue) }
+        _tokenSearchable(text, tokens, suggestedTokens, isPresented, String(prompt)) { token($0.wrappedValue) }._env { $0._searchPlacement = placement }
     }
     // editable tokens (the token view gets a binding to its token)
     public func searchable<C: RandomAccessCollection & RangeReplaceableCollection, T: View>(
@@ -360,9 +404,10 @@ extension UIApplication {
 final class _SearchFieldNode: _Node {
     let config: _SearchConfig
     init(path: String, config: _SearchConfig) { self.config = config; super.init(path: path, children: []) }
-    override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: min(p.width ?? 320, 1e6), height: 36) }
+    override func sizeThatFits(_ p: _Proposal) -> CGSize { CGSize(width: min(p.width ?? 320, 1e6), height: _isimGlassLook ? 44 : 36) }
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { _SUISearchBar(frame: .zero) }
+        v.rtl = isRTL
         v.configure(config)
         return v
     }
@@ -376,17 +421,47 @@ final class _SUISearchBar: UIView {
     /// searchToolbarBehavior(.minimize): the round button the field collapses to
     let minimized = _SUIControl(frame: .zero)
     var config: _SearchConfig?
+    /// At the bottom of the screen (config.atBottom): where the field stands until searching, then it rides on the keyboard.
+    var rest = CGRect.zero
+    let closeGlass = _SUIGlassView(frame: .zero), closeIcon = UIImageView(), minimizedGlass = _SUIGlassView(frame: .zero)
+    private var observer: NSObjectProtocol?
+    private var keyboard = CGRect.zero                         // in the window
+    deinit { if let o = observer { NotificationCenter.default.removeObserver(o) } }
+    func watchKeyboard() {
+        guard observer == nil else { return }
+        observer = NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: nil) { [weak self] n in
+            let end = (n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue ?? .zero
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.keyboard = end
+                if self.config?.atBottom == true { UIView.animate(withDuration: 0.25) { self.float() } }
+            }
+        }
+    }
+    /// 44 points high above the keyboard or the home indicator while searching, with a close button beside it
+    func float() {
+        guard let host = superview else { return }
+        var f = rest
+        if active || field.isFirstResponder {
+            let H = host.bounds.height, top = keyboard.isEmpty ? H : host.convert(keyboard, from: nil).minY
+            let bottom = keyboard.isEmpty || top >= H ? H - host.safeAreaInsets.bottom : top
+            f = CGRect(x: 16, y: bottom - 52, width: host.bounds.width - 32, height: 44)
+        }
+        if frame != f { frame = f; layoutIfNeeded() }
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
         field.font = .systemFont(ofSize: 17); field.returnKeyType = .search; field.accessibilityIdentifier = "search-field"
         addSubview(field)
         let icon = UIImageView(image: UIImage(systemName: "magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17)))
         icon.tintColor = .label; icon.contentMode = .center
+        minimized.addSubview(minimizedGlass); minimizedGlass.isHidden = true
         minimized.addSubview(icon); minimized.backgroundColor = .tertiarySystemFill; minimized.accessibilityIdentifier = "search-minimized"
         minimized.isHidden = true
         minimized.action = { [weak self] in self?.begin(); _ = self?.field.becomeFirstResponder() }
         addSubview(minimized)
         cancelLabel.text = "Cancel"; cancelLabel.textColor = _accentUIColor(); cancelLabel.font = .systemFont(ofSize: 17)
+        cancel.addSubview(closeGlass); cancel.addSubview(closeIcon); closeIcon.contentMode = .center; closeGlass.isHidden = true; closeIcon.isHidden = true
         cancel.addSubview(cancelLabel); cancel.accessibilityIdentifier = "search-cancel"
         addSubview(cancel)
         field.bar = self
@@ -397,14 +472,21 @@ final class _SUISearchBar: UIView {
         config = c
         c.bar = self
         field.placeholder = c.prompt
-        if !field.isFirstResponder, field.text != c.text.wrappedValue { field.text = c.text.wrappedValue }
+        // A binding can clear the query and end the search in the same render.
+        if !field.isFirstResponder || !active, field.text != c.text.wrappedValue { field.text = c.text.wrappedValue }
         let labels = c.tokens?.labels ?? []
         if field.tokenTexts != labels.map(\.text) || field.tokens.count != labels.count {
             field.tokenTexts = labels.map(\.text)
             field.tokens = labels.map { UISearchToken(icon: $0.image, text: $0.text) }
         }
-        // searchFocused: the binding moves the keyboard to or from the field
-        if let f = c.focus {
+        // Ending a bound search can bypass the cancel button. Resign only
+        // this field, after layout, in case focus moved to another control.
+        if !active && field.isFirstResponder {
+            c.graph?.postRender.append { [weak self] in
+                guard let self, !self.active else { return }
+                _ = self.field.resignFirstResponder()
+            }
+        } else if let f = c.focus {
             c.graph?.postRender.append { [weak field] in
                 guard let field else { return }
                 let want = f.get()
@@ -417,18 +499,57 @@ final class _SUISearchBar: UIView {
     var active: Bool { config?.searching.wrappedValue == true }
     override func layoutSubviews() {
         super.layoutSubviews()
+        let bottom = config?.atBottom == true, mini = config?.minimize == true && !active && !field.isFirstResponder
+        minimized.isHidden = !mini; field.isHidden = mini; cancel.isHidden = !active
+        _ = field.perform(NSSelectorFromString("_isim_setOnGlass:"), with: NSNumber(value: bottom))
+        for v in [closeGlass, closeIcon, minimizedGlass] { v.isHidden = !bottom }
+        cancelLabel.isHidden = bottom
+        minimized.backgroundColor = bottom ? .clear : .tertiarySystemFill
+        if bottom {                                          // on glass, a glass close button beside it
+            let H = bounds.height, room = active ? H + 8 : 0
+            field.borderStyle = .none; field.backgroundColor = .clear; field.layer.cornerRadius = 0; field.clipsToBounds = false
+            field.font = .systemFont(ofSize: 17, weight: .medium)
+            field.frame = CGRect(x: 0, y: 0, width: max(0, bounds.width - room), height: H)
+            cancel.frame = CGRect(x: bounds.width - H, y: 0, width: H, height: H)
+            closeGlass.frame = cancel.bounds; closeGlass.radius = H / 2; closeIcon.frame = cancel.bounds
+            closeIcon.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium, scale: .large))
+            closeIcon.tintColor = .label
+            minimized.frame = CGRect(x: bounds.width - H, y: 0, width: H, height: H)
+            minimizedGlass.frame = minimized.bounds; minimizedGlass.radius = H / 2
+            minimized.subviews.last?.frame = minimized.bounds
+            mirror()
+            return
+        }
         let cw: CGFloat = active ? ceil(cancelLabel.sizeThatFits(CGSize(width: 200, height: 40)).width) + 12 : 0
-        cancel.isHidden = !active
         cancel.frame = CGRect(x: bounds.width - cw, y: 0, width: cw, height: bounds.height)
         cancelLabel.frame = CGRect(x: 12, y: 0, width: cw - 12, height: bounds.height)
         field.frame = CGRect(x: 0, y: 0, width: max(0, bounds.width - cw), height: bounds.height)
         // minimized (not searching): a round magnifier button at the leading edge instead of the field
-        let mini = config?.minimize == true && !active && !field.isFirstResponder
-        minimized.isHidden = !mini; field.isHidden = mini
+        if _isimGlassLook {                                 // iOS 26: a capsule
+            field.borderStyle = .none; field.backgroundColor = .tertiarySystemFill
+            field.layer.cornerRadius = bounds.height / 2; field.clipsToBounds = true
+        }
         minimized.frame = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.height)
         minimized.layer.cornerRadius = bounds.height / 2
-        minimized.subviews.first?.frame = minimized.bounds
+        minimized.subviews.last?.frame = minimized.bounds
+        mirror()
     }
+    /// The layout direction of the environment, which need not be the app's: the field starts on the right and the buttons are on the left.
+    var rtl = false {
+        didSet {
+            let side: UISemanticContentAttribute = rtl ? .forceRightToLeft : .forceLeftToRight
+            guard field.semanticContentAttribute != side else { return }      // (at first it follows the app)
+            field.semanticContentAttribute = side
+            setNeedsLayout()
+        }
+    }
+    private func mirror() {
+        guard rtl else { return }
+        for v in [field, cancel, minimized] { v.frame = v.frame._mirrored(true, in: bounds.width) }
+        cancelLabel.frame = cancelLabel.frame._mirrored(true, in: cancel.bounds.width)
+    }
+    /// in the drawer: partly scrolled away, what is in the field goes first
+    func shrink(to height: CGFloat) { field.alpha = min(1, max(0, height / 18 - 1)); isHidden = height <= 0 }
     func begin() { if config?.searching.wrappedValue != true { config?.searching.wrappedValue = true } }
     func end() {
         field.text = ""

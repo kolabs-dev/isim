@@ -36,13 +36,23 @@ def test_text(launch):
     assert re.search(r"id=timer text=(5:00|4:5[0-9])", first), f"Text(timerInterval:) starts at 5:00: {timer(first)}"
     assert "id=formatter text=1,234.50" in first, "Text(_:formatter:)"
     assert "id=upper text=SHOUTING" in first, "textCase(.uppercase)"
-    assert re.search(r"UIView \(0 1[0-9.]*; 88 x 1\)", after(first, "id=underline", 2)) and \
-        "UIView (" in after(first, "id=strike", 2), "underline / strikethrough lines"
+    # Each rule spans the entire run, including any fractional adjustment to its width.
+    def rule(ident):
+        block = after(first, f"id={ident}", 2)
+        label = re.search(r"UILabel \(0 0; ([0-9.]+) x 21\)", block)
+        line = re.search(r"UIView \(0 ([0-9.]+); ([0-9.]+) x 1\)", block)
+        assert label and line, block
+        assert width(first, ident) == float(label[1]) == float(line[2]) > 0
+        return float(line[1])
+
+    assert 7 < rule("strike") < 14 < rule("underline") < 21
     assert "UILabel (17 0; 12 x 21) text=P" in after(first, "id=kerned", 2), "kerning spaces the characters"
     assert "UILabel (0 -8; 7 x 15) text=2" in first, "baselineOffset raises the run"
-    assert "text=The quick…lazy dog" in first, "truncationMode(.middle)"
-    assert re.search(r"UILabel \(0 21; [0-9.]+ x 21\) text=sentence", after(first, "id=wrapped", 6)), \
-        "mixed-style text wraps by words"
+    assert "UILabel (0 0; 160 x 21) text=The quick…lazy dog" in after(first, "id=middle", 1), "truncationMode(.middle)"
+    wrapped = after(first, "id=wrapped", 6)
+    assert re.search(r"UILabel \([0-9.]+ 0; [0-9.]+ x 21\) text=long$", wrapped, re.M)
+    assert re.search(r"UILabel \(0 21; [0-9.]+ x 21\) text=sentence$", wrapped, re.M), \
+        "mixed-style text wraps between words and keeps runs on a common baseline"
     s, m, l = (width(first, f"star-{k}") for k in ("small", "medium", "large"))
     assert s and m and l and s < m < l, f"imageScale small < medium < large: {s} {m} {l}"
     assert "id=format-number text=1,234.5" in first and "id=format-percent text=25%" in first and \

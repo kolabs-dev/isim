@@ -44,17 +44,33 @@ struct _ListLook {
     var hidesBackground = false
     var sectionSpacing: CGFloat?
     var rowSpacing: CGFloat?
-    var minRowHeight: CGFloat = 44
+    /// defaultMinListRowHeight, when the app sets it
+    var customMinRowHeight: CGFloat?
+    /// one line of body text at the list's text size. The accessibility sizes keep the largest standard size's minimum,
+    /// which their text outgrows
+    var bodyLine: CGFloat = 22
+    var minRowHeight: CGFloat { customMinRowHeight ?? (glassGrouped ? 2 * rowPadding + bodyLine : 44) }
     var minHeaderHeight: CGFloat?
     var plainLike: Bool { kind == 1 || kind == 3 }
     var grouped: Bool { kind == 0 || kind == 2 || kind == 5 }
-    var sidebar: Bool { kind == 4 }
+    var sidebar: Bool { kind == 4 && !sidebarCards }
+    /// from iOS 26 a phone draws a sidebar list as an inset grouped one, whose expandable headers keep their chevrons
+    var sidebarCards: Bool { kind == 4 && _isimGlassLook && MainActor.assumeIsolated { UIDevice.current.userInterfaceIdiom == .phone } }
+    /// iOS 26: plain and grouped rows run the width of the screen, their content inside the bars' margin
+    var glassWide: Bool { glassGrouped && (kind == 1 || kind == 2) }
     /// the card's horizontal margin: inset grouped / inset / sidebar rows are inset from the edges
-    var margin: CGFloat { kind == 1 || kind == 2 ? 0 : kind == 4 ? 10 : 20 }
-    var cornerRadius: CGFloat { kind == 1 || kind == 2 ? 0 : 10 }
+    @MainActor func margin(_ width: CGFloat) -> CGFloat { kind == 1 || kind == 2 ? 0 : sidebar ? 10 : glassGrouped ? _barMargin(width) : 20 }
+    /// the space above and below a row's content
+    var rowPadding: CGFloat { glassGrouped ? 15 : 11 }
+    /// iOS 26: every style has taller rows, headline headers and inset separators
+    var glassGrouped: Bool { _isimGlassLook && !sidebar }
+    var cornerRadius: CGFloat { kind == 1 || kind == 2 ? 0 : glassGrouped ? 26 : 10 }
     var background: UIColor { hidesBackground ? .clear : plainLike ? .systemBackground : .systemGroupedBackground }
     var cardColor: UIColor { plainLike || sidebar ? .clear : .secondarySystemGroupedBackground }
 }
+/// The line between the rows of an iOS 26 inset grouped list: 1 pt, inset at both ends.
+let _glassSeparator = UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 84 / 255, green: 84 / 255, blue: 88 / 255, alpha: 0.5)
+                                                               : UIColor(red: 60 / 255, green: 60 / 255, blue: 67 / 255, alpha: 0.118) }
 struct _ListLookKey: EnvironmentKey { static var defaultValue: _ListLook { _ListLook() } }
 struct _HeaderProminenceKey: EnvironmentKey { static var defaultValue: Prominence { .standard } }
 struct _ListItemTintKey: EnvironmentKey { static var defaultValue: Color? { nil } }
@@ -64,7 +80,7 @@ extension EnvironmentValues {
     public var headerProminence: Prominence { get { self[_HeaderProminenceKey.self] } set { self[_HeaderProminenceKey.self] = newValue } }
     var _listItemTint: Color? { get { self[_ListItemTintKey.self] } set { self[_ListItemTintKey.self] = newValue } }
     var _sectionSpacing: CGFloat? { get { self[_SectionSpacingKey.self] } set { self[_SectionSpacingKey.self] = newValue } }
-    public var defaultMinListRowHeight: CGFloat { get { self[_ListLookKey.self].minRowHeight } set { self[_ListLookKey.self].minRowHeight = newValue } }
+    public var defaultMinListRowHeight: CGFloat { get { self[_ListLookKey.self].minRowHeight } set { self[_ListLookKey.self].customMinRowHeight = newValue } }
     public var defaultMinListHeaderHeight: CGFloat? { get { self[_ListLookKey.self].minHeaderHeight } set { self[_ListLookKey.self].minHeaderHeight = newValue } }
 }
 

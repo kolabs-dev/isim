@@ -24,7 +24,7 @@ public protocol InsettableShape: Shape {
     nonisolated func inset(by amount: CGFloat) -> InsetShape
 }
 
-enum _ShapeKind { case rect, rounded(CGFloat), circle, capsule }
+enum _ShapeKind { case rect, rounded(CGFloat, continuous: Bool), circle, capsule }
 /// Built-in shapes that render as a view with a corner radius when filled with a color.
 protocol _ShapeInfo { var _kind: _ShapeKind { get } }
 /// Shapes whose inset outline is not just the outline of the inset rect (rounded corners shrink).
@@ -51,19 +51,20 @@ public struct RoundedRectangle: Sendable {
     }
     public func inset(by amount: CGFloat) -> _InsetShape<RoundedRectangle> { _InsetShape(base: self, amount: amount) }
     public var animatableData: CGSize.AnimatableData { get { cornerSize.animatableData } set { cornerSize.animatableData = newValue } }
-    var _kind: _ShapeKind { .rounded(cornerSize.width) }
+    var _kind: _ShapeKind { .rounded(cornerSize.width, continuous: style == .continuous && cornerSize.width == cornerSize.height) }
 }
 extension RoundedRectangle: InsettableShape, _ShapeInfo, _InsetPath, _PrimitiveView {
     public var body: Never { fatalError() }
     func _makeNode(_ ctx: _Context) -> _Node { _ShapeView(shape: self, style: ForegroundStyle())._makeNode(ctx) }
 }
 public enum RoundedCornerStyle: Hashable, Sendable { case circular, continuous }
+func _inscribedSquare(_ rect: CGRect) -> CGRect {
+    let d = min(rect.width, rect.height)
+    return CGRect(x: rect.midX - d / 2, y: rect.midY - d / 2, width: d, height: d)
+}
 public struct Circle: Sendable {
     public init() {}
-    public func path(in rect: CGRect) -> Path {
-        let d = min(rect.width, rect.height)
-        return Path(ellipseIn: CGRect(x: rect.midX - d / 2, y: rect.midY - d / 2, width: d, height: d))
-    }
+    public func path(in rect: CGRect) -> Path { Path(ellipseIn: _inscribedSquare(rect)) }
     public func inset(by amount: CGFloat) -> _InsetShape<Circle> { _InsetShape(base: self, amount: amount) }
     var _kind: _ShapeKind { .circle }
 }
@@ -76,7 +77,7 @@ public struct Capsule: Sendable {
     public init(style: RoundedCornerStyle = .continuous) { self.style = style }
     public func path(in rect: CGRect) -> Path { Path(roundedRect: rect, cornerRadius: min(rect.width, rect.height) / 2, style: style) }
     public func inset(by amount: CGFloat) -> _InsetShape<Capsule> { _InsetShape(base: self, amount: amount) }
-    var _kind: _ShapeKind { .capsule }
+    var _kind: _ShapeKind { style == .continuous ? .capsule : .rounded(.greatestFiniteMagnitude, continuous: false) }
 }
 extension Capsule: InsettableShape, _ShapeInfo, _PrimitiveView {
     public var body: Never { fatalError() }
@@ -141,10 +142,10 @@ extension View {
 func _concentricPath(_ c: _ContainerShape, rect: CGRect, container size: CGSize, extra: CGFloat) -> Path {
     let d = max(0, min(rect.minX, rect.minY, size.width - rect.maxX, size.height - rect.maxY)) + extra
     let local = CGRect(origin: .zero, size: rect.size).insetBy(dx: extra, dy: extra)
-    func rounded(_ r: CGFloat) -> Path { Path(roundedRect: local, cornerRadius: min(max(0, r - d), min(local.width, local.height) / 2)) }
+    func rounded(_ r: CGFloat, _ style: RoundedCornerStyle = .continuous) -> Path { Path(roundedRect: local, cornerRadius: min(max(0, r - d), min(local.width, local.height) / 2), style: style) }
     switch c.kind {
     case .rect?: return Path(local)
-    case .rounded(let r)?: return rounded(r)
+    case .rounded(let r, let cont)?: return rounded(r, cont ? .continuous : .circular)
     case .circle?, .capsule?: return rounded(min(size.width, size.height) / 2)
     case nil:
         // another shape: the container's shape inset by the distance, in the view's coordinates
@@ -170,8 +171,11 @@ extension _InsetShape: InsettableShape {}
 /// A type-erased shape.
 public struct AnyShape: @unchecked Sendable {
     let make: @Sendable (CGRect) -> Path
+    // Glass draws built-in outlines directly, without constructing a Path.
+    let kind: _ShapeKind?
     public init<S: Shape>(_ shape: S) {
         if let a = shape as? AnyShape { self = a; return }
+        kind = (shape as? _ShapeInfo)?._kind
         make = { r in shape.path(in: r) }
     }
     public func path(in rect: CGRect) -> Path { make(rect) }
@@ -201,9 +205,18 @@ public struct _StrokedShape<S: Shape>: Sendable {
     }
 }
 extension _StrokedShape: Shape {}
-protocol _StrokeInfo { var _strokeStyle: StrokeStyle { get }; func _basePath(in rect: CGRect) -> Path }
+protocol _StrokeInfo {
+    var _strokeStyle: StrokeStyle { get }
+    var _strokeKind: _ShapeKind? { get }
+    func _basePath(in rect: CGRect) -> Path
+}
 extension _StrokedShape: _StrokeInfo {
     var _strokeStyle: StrokeStyle { style }
+    var _strokeKind: _ShapeKind? {
+        // A rounded layer has one radius. Keep the actual path of an elliptical corner.
+        if let r = shape as? RoundedRectangle, r.cornerSize.width != r.cornerSize.height { return nil }
+        return (shape as? _ShapeInfo)?._kind
+    }
     func _basePath(in rect: CGRect) -> Path { shape.path(in: rect) }
 }
 public struct OffsetShape<Content: Shape>: Sendable {
@@ -359,6 +372,20 @@ extension ShapeStyle where Self == Material {
     public static var ultraThickMaterial: Material { .ultraThick }
     public static var bar: Material { .bar }
 }
+// Rounding the full rectangle gives a capsule. For a circle keep the
+// proposed layout box but centre the fill in its inscribed square.
+@MainActor private func _shapeFill(_ v: UIView, _ kind: _ShapeKind, _ size: CGSize, _ g: _Graph, _ key: String) -> UIView {
+    v.isUserInteractionEnabled = false
+    v.layer.cornerRadius = _radius(kind, size)
+    v.layer.cornerCurve = _cornerCurve(kind)
+    if case .circle = kind, size.width != size.height {
+        let box = g.view(key + "/circle") { _PassthroughView() }
+        if v.superview !== box { box.addSubview(v) }
+        v.frame = _inscribedSquare(CGRect(origin: .zero, size: size))
+        return box
+    }
+    return v
+}
 final class _MaterialNode: _Node {
     let kind: _ShapeKind, material: Material
     init(path: String, kind: _ShapeKind, material: Material) { self.kind = kind; self.material = material; super.init(path: path, children: []) }
@@ -366,9 +393,7 @@ final class _MaterialNode: _Node {
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { UIVisualEffectView(effect: nil) }
         if (v.effect as? UIBlurEffect)?._isim_style != material.style { v.effect = UIBlurEffect(style: material.style) }
-        v.isUserInteractionEnabled = false
-        v.layer.cornerRadius = _radius(kind, frame.size)
-        return v
+        return _shapeFill(v, kind, frame.size, g, viewKey)
     }
 }
 
@@ -380,16 +405,20 @@ final class _ShapeNode: _Node {
     override func mountView(_ g: _Graph) -> UIView {
         let v = g.view(viewKey) { UIView() }
         v.backgroundColor = color.uiColor
-        v.isUserInteractionEnabled = false
-        v.layer.cornerRadius = _radius(kind, frame.size)
-        return v
+        return _shapeFill(v, kind, frame.size, g, viewKey)
     }
 }
 func _radius(_ k: _ShapeKind, _ s: CGSize) -> CGFloat {
     switch k {
     case .rect: return 0
-    case .rounded(let r): return min(r, min(s.width, s.height) / 2)
+    case .rounded(let r, _): return min(r, min(s.width, s.height) / 2)
     case .circle, .capsule: return min(s.width, s.height) / 2
+    }
+}
+func _cornerCurve(_ k: _ShapeKind) -> CALayerCornerCurve {
+    switch k {
+    case .rounded(_, true), .capsule: return .continuous                // a capsule eases into its long edges
+    default: return .circular
     }
 }
 
@@ -399,9 +428,16 @@ final class _ClipNode: _WrapperNode {
     override func sizeThatFits(_ p: _Proposal) -> CGSize { child.sizeThatFits(p) }
     override func place(_ rect: CGRect) { frame = rect; child.place(CGRect(origin: .zero, size: rect.size)) }
     override func mountView(_ g: _Graph) -> UIView {
+        if case .circle = kind, frame.width != frame.height {
+            let v = g.view(viewKey) { _SUIPathClipView(frame: .zero) }
+            v.clipPath = Circle().path(in: CGRect(origin: .zero, size: frame.size))
+            v.clipsToBounds = true
+            return v
+        }
         let v = g.view(viewKey) { _PassthroughView() }
         v.clipsToBounds = true
         v.layer.cornerRadius = _radius(kind, frame.size)
+        v.layer.cornerCurve = _cornerCurve(kind)
         return v
     }
 }

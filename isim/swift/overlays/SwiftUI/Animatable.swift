@@ -139,10 +139,10 @@ extension Animation {
         if zeta < 1 {
             let w0 = 6.9 / (zeta * dur), wd = w0 * (1 - zeta * zeta).squareRoot()
             let e = Foundation.exp(-zeta * w0 * t)
-            return 1 - e * (Foundation.cos(wd * t) + (zeta * w0 - v0 * w0) / wd * Foundation.sin(wd * t))
+            return 1 - e * (Foundation.cos(wd * t) + (zeta * w0 - v0) / wd * Foundation.sin(wd * t))
         }
         let w0 = 9.2 / dur, e = Foundation.exp(-w0 * t)
-        return 1 - e * (1 + (w0 - v0 * w0) * t)
+        return 1 - e * (1 + (w0 - v0) * t)
     }
     func _curve(_ x: Double, elapsed: Double) -> Double {
         switch curve {

@@ -16,9 +16,14 @@ const UIScrollViewDecelerationRate UIScrollViewDecelerationRateNormal = 0.998, U
 @interface __IsimScrollExtras : NSObject
 @property (nonatomic) BOOL lock, noBounceX, noBounceY, scrollAnimating, toTop, noAutoIndicators, cannotCancel, noDelay, noTransferX, noTransferY, noKeyboard;
 @property (nonatomic) int lockAxis;                   /* 0 undecided, 1 x, 2 y */
+@property (nonatomic) BOOL physicsOffset;
+@property (nonatomic) double indicatorWake;
+@property (nonatomic) CGPoint snapShift;
+@property (nonatomic) NSUInteger stopGeneration;
 @property (nonatomic) UIScrollViewIndicatorStyle indicatorStyle;
 @property (nonatomic) CGPoint alignment;
 @property (nonatomic, strong) UIGestureRecognizer *press;
+@property (nonatomic, copy) NSArray<NSNumber *> *barStops;
 @end
 /* performance intervals as signposts (UIKitPrivate.h) */
 void isim_ui_perf_signpost(const char *name, int begin, const void *obj) {
@@ -63,6 +68,11 @@ static int tracking_views;
 static void update_tracking(UIScrollView *s, BOOL active) {
     if (active == s->_countsTracking) return;
     s->_countsTracking = active;
+    /* Hold the indicators through a stationary drag and any deceleration.
+       Release can leave the offset unchanged, so request the expiry draw here. */
+    if (active) ex_if(s).indicatorWake = 0;   /* ignore the pending wake from an earlier release */
+    else s->_indicatorUntil = fmax(s->_indicatorUntil, isim_time() + 0.5);
+    isim_ui_set_needs_display();
     tracking_views += active ? 1 : -1;
     isim_runloop_set_main_mode(tracking_views > 0 ? UITrackingRunLoopMode : NSDefaultRunLoopMode);
 }
@@ -79,14 +89,27 @@ static void update_tracking(UIScrollView *s, BOOL active) {
     return self;
 }
 - (UIPanGestureRecognizer *)panGestureRecognizer { return _pan; }
+- (void)setScrollEnabled:(BOOL)enabled {
+    if (_scrollEnabled == enabled) return;
+    _scrollEnabled = enabled;
+    _pan.enabled = enabled;
+    if (!enabled) {
+        if (_decelerating) [self _stopAnimation];
+        [self _isim_stopDragging];
+    }
+}
 
 /* ---- geometry ---- */
 - (CGPoint)contentOffset { return self.bounds.origin; }
 /* nonzero while the scrolling physics (a drag, deceleration, a bounce, an animation's frames) sets the offset: those
    steps keep exact values (rounding each one would stall a bounce a pixel short of its rest); still through
    -setContentOffset:, so KVO and subclasses see every step, as on iOS */
-static int physics_offset;
-- (void)_isim_physicsOffset:(CGPoint)o { physics_offset++; self.contentOffset = o; physics_offset--; }
+- (void)_isim_physicsOffset:(CGPoint)o {
+    __IsimScrollExtras *e = ex(self);
+    e.physicsOffset = YES;
+    self.contentOffset = o;
+    e.physicsOffset = NO;
+}
 - (CGPoint)_isim_pixelAligned:(CGPoint)o {
     CGFloat scale = self.traitCollection.displayScale;
     if (!(scale > 0)) scale = UIScreen.mainScreen.scale;
@@ -97,7 +120,23 @@ static int physics_offset;
     _userScrolled = YES;                       /* an explicit position sticks (only an untouched view rests at the top) */
     /* as on iOS, a set offset lands on the device's pixel grid (1/3 pt at 3x), so reading it back can differ from the
        value set */
-    if (!physics_offset) o = [self _isim_pixelAligned:o];
+    /* Consume the flag before notifying observers: a delegate's own write, even on the same view, is external. */
+    __IsimScrollExtras *e = ex_if(self);
+    if (e.physicsOffset) e.physicsOffset = NO;
+    else {
+        if (e.scrollAnimating) [self _stopAnimation];
+        o = [self _isim_pixelAligned:o];
+        /* A growing list can adjust its origin from scrollViewDidScroll:.
+           Free motion already integrates from the current offset. Carry
+           the same correction into a captured drag or page destination.
+           The explicit animated: API still interrupts every kind of motion. */
+        if (_dragging || _decelerating) {
+            CGPoint old = self.contentOffset;
+            double dx = o.x - old.x, dy = o.y - old.y;
+            if (_dragging) _dragStart = CGPointMake(_dragStart.x + dx, _dragStart.y + dy);
+            if (_decelerating) e.snapShift = CGPointMake(e.snapShift.x + dx, e.snapShift.y + dy);
+        }
+    }
     [self _isim_applyOffset:o];
 }
 - (void)_isim_applyOffset:(CGPoint)o {
@@ -118,11 +157,11 @@ static int physics_offset;
     __weak UIScrollView *weakSelf = self;
     ex(self).scrollAnimating = YES;
     _anim = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) {
-        UIScrollView *s = weakSelf;
-        double k = fmin(1, (isim_time() - start) / 0.3); k = 1 - pow(1 - k, 3);
+        UIScrollView *s = weakSelf; if (!s || s->_anim != t) return;
+        double k = fmin(1, (isim_time() - start) / 0.3); k = .5 - .5 * cos(M_PI * k);     /* as on a phone, to .1 % */
         [s _isim_physicsOffset:CGPointMake(from.x + (o.x - from.x) * k, from.y + (o.y - from.y) * k)];
-        if (k >= 1) {
-            BOOL toTop = ex(s).toTop; ex(s).toTop = NO;
+        if (k >= 1 && s->_anim == t) {                 /* scrollViewDidScroll: can replace this animation */
+            BOOL toTop = ex(s).toTop;
             [s _stopAnimation];
             id<UIScrollViewDelegate> d = s.delegate;
             if (toTop) { if ([d respondsToSelector:@selector(scrollViewDidScrollToTop:)]) [d scrollViewDidScrollToTop:s]; }
@@ -144,7 +183,7 @@ static int physics_offset;
     }
     return a;
 }
-- (UIEdgeInsets)safeAreaInsets {
+- (UIEdgeInsets)_isim_currentSafeAreaInsets {
     /* the safe area of a scroll view is measured on its frame (independent of scrolling) */
     UIView *sup = self.superview;
     if (!self.window || !sup) return UIEdgeInsetsZero;
@@ -168,6 +207,16 @@ static int physics_offset;
 }
 - (BOOL)_canScrollX { return _alwaysBounceHorizontal || [self _maxOffset].x > [self _minOffset].x; }
 - (BOOL)_canScrollY { return _alwaysBounceVertical || [self _maxOffset].y > [self _minOffset].y; }
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (g != _pan) return [super gestureRecognizerShouldBegin:g];
+    if (!_scrollEnabled) return NO;
+    if (g.numberOfTouches > 1 && self.pinchGestureRecognizer) return YES;
+    /* Touch pans have already cleared an available axis. A discrete
+       wheel event must choose a direction on its first delta. */
+    if (g.numberOfTouches) return [self _canScrollX] || [self _canScrollY];
+    CGPoint t = [_pan translationInView:self];
+    return fabs(t.x) > fabs(t.y) ? [self _canScrollX] : [self _canScrollY];
+}
 - (void)_clampIfIdle {
     if (_dragging || _decelerating || _anim) return;
     if (!_userScrolled) { [self _isim_applyOffset:[self _clamped:[self _minOffset]]]; return; }     /* rest at the top until scrolled or positioned */
@@ -208,9 +257,13 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
     else if (o.y < mn.y) o.y = mn.y + rubber(o.y - mn.y, b.height); else if (o.y > mx.y) o.y = mx.y + rubber(o.y - mx.y, b.height);
     return o;
 }
+/* The projected target and every frame use the same continuous exponential decay. */
+static double scroll_decay_rate(double rate) {
+    return -1000 * log(rate > 0 && rate < 1 ? rate : UIScrollViewDecelerationRateNormal);
+}
 - (void)_isim_pan:(UIPanGestureRecognizer *)g { [self _isim_panStep:g]; [self _isim_updateTracking]; }
 - (void)_isim_panStep:(UIPanGestureRecognizer *)g {
-    if (!_scrollEnabled) return;
+    if (!_scrollEnabled || (!_dragging && g.state != UIGestureRecognizerStateBegan)) return;
     if ([self respondsToSelector:@selector(isZooming)] && self.zooming) {      /* the pinch moves the content (UIScrollViewZoom.m) */
         BOOL ending = g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled;
         [g setTranslation:CGPointZero inView:self]; _dragStart = self.contentOffset; _dragging = _tracking = !ending; _userScrolled = YES;
@@ -224,8 +277,9 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
         _dragStart = self.contentOffset; ex_if(self).lockAxis = 0;
         if (_keyboardDismissMode == UIScrollViewKeyboardDismissModeOnDrag || _keyboardDismissMode == UIScrollViewKeyboardDismissModeOnDragWithAccessory)
             [isim_ui_first_responder() resignFirstResponder];
-        if ([d respondsToSelector:@selector(scrollViewWillBeginDragging:)]) [d scrollViewWillBeginDragging:self];
         isim_ui_perf_signpost("ScrollDragging", 1, (__bridge void *)self);
+        if ([d respondsToSelector:@selector(scrollViewWillBeginDragging:)]) [d scrollViewWillBeginDragging:self];
+        if (!_dragging) return;
         /* fall through */
     case UIGestureRecognizerStateChanged: {
         /* interactive: the keyboard goes away when the finger drags down into it (adapted: it does not follow the finger) */
@@ -242,16 +296,15 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
         }
         CGPoint o = CGPointMake(_dragStart.x - ([self _canScrollX] ? t.x : 0), _dragStart.y - ([self _canScrollY] ? t.y : 0));
         [self _isim_physicsOffset:[self _rubberBanded:o]];
-        _indicatorUntil = isim_time() + 0.5;
         break; }
     case UIGestureRecognizerStateEnded: case UIGestureRecognizerStateCancelled: {
         _dragging = _tracking = NO;
-        CGPoint v = [g velocityInView:self];
+        CGPoint v = g.state == UIGestureRecognizerStateCancelled || _decelerationRate <= 0 ? CGPointZero : [g velocityInView:self];
         _velocity = CGPointMake([self _canScrollX] ? -v.x : 0, [self _canScrollY] ? -v.y : 0);
         int lockAxis = ex_if(self).lock ? ex_if(self).lockAxis : 0;
         if (lockAxis == 1) _velocity.y = 0; else if (lockAxis == 2) _velocity.x = 0;
         /* where deceleration would stop: v / (-1000 ln rate) past the current offset */
-        CGPoint o = self.contentOffset; double kk = -1000 * log(_decelerationRate);
+        CGPoint o = self.contentOffset; double kk = scroll_decay_rate(_decelerationRate);
         CGPoint natural = [self _clamped:CGPointMake(o.x + _velocity.x / kk, o.y + _velocity.y / kk)], target = natural;
         if (_pagingEnabled) {
             CGSize page = self.bounds.size;
@@ -265,33 +318,49 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
             }
             target = [self _clamped:target];
         }
+        CGPoint free = target;
+        if (!_pagingEnabled) target.y = [self _isim_barStop:target.y];
+        BOOL barRests = target.y != free.y;
         CGPoint proposed = target;
+        NSUInteger generation = ex(self).stopGeneration;
         if ([d respondsToSelector:@selector(scrollViewWillEndDragging:withVelocity:targetContentOffset:)])
             [d scrollViewWillEndDragging:self withVelocity:CGPointMake(_velocity.x / 1000, _velocity.y / 1000) targetContentOffset:&target];   /* points per millisecond */
+        target = [self _clamped:target];
         BOOL snap = _pagingEnabled || !CGPointEqualToPoint(proposed, target) || !CGPointEqualToPoint(target, natural);
         BOOL decel = snap ? !CGPointEqualToPoint(target, o) : (hypot(_velocity.x, _velocity.y) > 30 || !CGPointEqualToPoint([self _clamped:o], o));
+        if (generation != ex(self).stopGeneration || !_scrollEnabled) decel = NO;
         isim_ui_perf_signpost("ScrollDragging", 0, (__bridge void *)self);
         if ([d respondsToSelector:@selector(scrollViewDidEndDragging:willDecelerate:)]) [d scrollViewDidEndDragging:self willDecelerate:decel];
-        if (snap && decel) [self _snapTo:target];
-        else if (decel) [self _startDeceleration];
+        if (!decel || generation != ex(self).stopGeneration || !_scrollEnabled) return;
+        if (snap) {
+            /* A fling that ends at a stop of the bar keeps its speed. */
+            double way = target.y - o.y, speed = barRests && CGPointEqualToPoint(proposed, target) && way * _velocity.y > 0 ? fabs(_velocity.y) : 0;
+            [self _snapTo:target in:speed > 0 ? fmax(.35, fmin(1.5, 3 * fabs(way) / speed)) : .35];
+        }
+        else [self _startDeceleration];
         break; }
     default: break;
     }
 }
-- (void)_startDeceleration {
+- (void)_isim_beginDeceleration:(NSTimer *)timer {
+    _anim = timer;
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
     _decelerating = YES; update_tracking(self, YES);
+    isim_ui_perf_signpost("ScrollDeceleration", 1, (__bridge void *)self);
+    /* The delegate can synchronously stop or replace the timer. */
     id<UIScrollViewDelegate> d = _delegate;
     if ([d respondsToSelector:@selector(scrollViewWillBeginDecelerating:)]) [d scrollViewWillBeginDecelerating:self];
-    isim_ui_perf_signpost("ScrollDeceleration", 1, (__bridge void *)self);
+}
+- (void)_startDeceleration {
     _lastTick = isim_time();
     __weak UIScrollView *weakSelf = self;
-    _anim = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { [weakSelf _decelStep]; }];
-    [NSRunLoop.mainRunLoop addTimer:_anim forMode:NSRunLoopCommonModes];
+    [self _isim_beginDeceleration:[NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { [weakSelf _decelStep:t]; }]];
 }
-- (void)_decelStep {
+- (void)_decelStep:(NSTimer *)timer {
+    if (_anim != timer) return;
     double now = isim_time(), dt = fmin(now - _lastTick, 0.05); _lastTick = now;
     CGPoint o = self.contentOffset, c = [self _clamped:o];
-    double decay = pow(_decelerationRate, dt * 1000);
+    double k = scroll_decay_rate(_decelerationRate), decay = exp(-k * dt), travel = -expm1(-k * dt) / k;
     for (int axis = 0; axis < 2; axis++) {
         double *v = axis ? &_velocity.y : &_velocity.x, *p = axis ? &o.y : &o.x, lim = axis ? c.y : c.x;
         if (*p != lim) {                                   /* outside: spring back (critically damped) */
@@ -299,51 +368,101 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
             *v = 0; *p += (lim - *p) * k;
             if (fabs(*p - lim) < 0.5) *p = lim;
         } else {
-            *p += *v * dt; *v *= decay;
+            *p += *v * travel; *v *= decay;
             CGPoint cc = [self _clamped:o];
             double clim = axis ? cc.y : cc.x;
             if (*p != clim && (!_bounces || (axis ? ex_if(self).noBounceY : ex_if(self).noBounceX))) { *p = clim; *v = 0; }
         }
     }
+    /* Resolve the sub-point tail at the projected rest position instead of losing distance at a speed cutoff. */
+    BOOL done = hypot(_velocity.x, _velocity.y) < fmin(8, k * 0.5) && CGPointEqualToPoint([self _clamped:o], o);
+    if (done) o = [self _clamped:CGPointMake(o.x + _velocity.x / k, o.y + _velocity.y / k)];
     [self _isim_physicsOffset:o];
-    _indicatorUntil = now + 0.5;
-    CGPoint nc = [self _clamped:o];
-    if (hypot(_velocity.x, _velocity.y) < 8 && CGPointEqualToPoint(nc, o)) {
+    if (_anim != timer) return;
+    if (done) {
         [self _stopAnimation];
-        _decelerating = NO;
-        isim_ui_perf_signpost("ScrollDeceleration", 0, (__bridge void *)self);
         id<UIScrollViewDelegate> d = _delegate;
         if ([d respondsToSelector:@selector(scrollViewDidEndDecelerating:)]) [d scrollViewDidEndDecelerating:self];
     }
 }
+/* A navigation bar above the content has stops: how far the content is scrolled when the bar's search field is gone, and its
+   large title. When a drag would leave it between two of them, the nearer one is taken. */
+- (void)_isim_setBarStops:(NSArray<NSNumber *> *)stops { if (stops.count || ex_if(self).barStops) ex(self).barStops = stops; }
+- (CGFloat)_isim_barStop:(CGFloat)y {
+    CGFloat top = -self.adjustedContentInset.top, from = 0, last = [self _clamped:CGPointMake(0, CGFLOAT_MAX)].y - top;
+    for (NSNumber *n in ex_if(self).barStops) {
+        CGFloat to = n.doubleValue, at = y - top;
+        if (at > from && at < to) return top + (at - from < (to - from) / 2 || to > last + .01 ? from : to);
+        from = to;
+    }
+    return y;
+}
 /* paging / adjusted targets: a short ease-out glide to the target, reported as deceleration */
-- (void)_snapTo:(CGPoint)target {
-    _decelerating = YES; update_tracking(self, YES);
-    id<UIScrollViewDelegate> d = _delegate;
-    if ([d respondsToSelector:@selector(scrollViewWillBeginDecelerating:)]) [d scrollViewWillBeginDecelerating:self];
-    isim_ui_perf_signpost("ScrollDeceleration", 1, (__bridge void *)self);
-    CGPoint from = self.contentOffset; double start = isim_time(), dur = 0.35;
+- (void)_snapTo:(CGPoint)target in:(double)dur {
+    ex(self).snapShift = CGPointZero;
+    CGPoint from = self.contentOffset; double start = isim_time();
     __weak UIScrollView *weakSelf = self;
-    _anim = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) {
-        UIScrollView *s = weakSelf; if (!s) return;
+    [self _isim_beginDeceleration:[NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) {
+        UIScrollView *s = weakSelf; if (!s || s->_anim != t) return;
         double k = fmin(1, (isim_time() - start) / dur); k = 1 - pow(1 - k, 3);
-        [s _isim_applyOffset:CGPointMake(from.x + (target.x - from.x) * k, from.y + (target.y - from.y) * k)];
-        s->_indicatorUntil = isim_time() + 0.5;
+        CGPoint shift = ex_if(s).snapShift;
+        CGPoint end = [s _clamped:CGPointMake(target.x + shift.x, target.y + shift.y)];
+        CGPoint begin = CGPointMake(from.x + shift.x, from.y + shift.y);
+        [s _isim_physicsOffset:CGPointMake(begin.x + (end.x - begin.x) * k, begin.y + (end.y - begin.y) * k)];
+        if (s->_anim != t) return;
         if (k >= 1) {
-            [s _stopAnimation]; s->_decelerating = NO;
-            isim_ui_perf_signpost("ScrollDeceleration", 0, (__bridge void *)s);
+            [s _stopAnimation];
             id<UIScrollViewDelegate> dd = s.delegate;
             if ([dd respondsToSelector:@selector(scrollViewDidEndDecelerating:)]) [dd scrollViewDidEndDecelerating:s];
         }
-    }];
-    [NSRunLoop.mainRunLoop addTimer:_anim forMode:NSRunLoopCommonModes];
+    }]];
 }
-- (void)_stopAnimation { [_anim invalidate]; _anim = nil; ex_if(self).scrollAnimating = NO; if (_countsTracking && !self.isDragging) update_tracking(self, NO); }
+- (void)_stopAnimation {
+    [_anim invalidate]; _anim = nil;
+    __IsimScrollExtras *e = ex_if(self);
+    e.scrollAnimating = e.toTop = NO;
+    e.snapShift = CGPointZero;
+    e.stopGeneration++;
+    if (_decelerating) {
+        _decelerating = NO;
+        _velocity = CGPointZero;
+        isim_ui_perf_signpost("ScrollDeceleration", 0, (__bridge void *)self);
+    }
+    [self _isim_updateTracking];
+}
+- (void)_isim_stopDragging {
+    if (!_dragging) return;
+    _dragging = _tracking = NO;
+    if (_pan.enabled) { _pan.enabled = NO; _pan.enabled = YES; }
+    isim_ui_perf_signpost("ScrollDragging", 0, (__bridge void *)self);
+    [self _isim_updateTracking];
+}
 - (void)dealloc { [_anim invalidate]; if (_countsTracking) { tracking_views--; isim_runloop_set_main_mode(tracking_views > 0 ? UITrackingRunLoopMode : NSDefaultRunLoopMode); } }
 
 /* ---- indicators ---- */
+- (void)setShowsVerticalScrollIndicator:(BOOL)show {
+    if (_showsVerticalScrollIndicator == show) return;
+    _showsVerticalScrollIndicator = show;
+    isim_ui_set_needs_display();
+}
+- (void)setShowsHorizontalScrollIndicator:(BOOL)show {
+    if (_showsHorizontalScrollIndicator == show) return;
+    _showsHorizontalScrollIndicator = show;
+    isim_ui_set_needs_display();
+}
+- (void)setVerticalScrollIndicatorInsets:(UIEdgeInsets)i {
+    if (UIEdgeInsetsEqualToEdgeInsets(_verticalScrollIndicatorInsets, i)) return;
+    _verticalScrollIndicatorInsets = i;
+    isim_ui_set_needs_display();
+}
+- (void)setHorizontalScrollIndicatorInsets:(UIEdgeInsets)i {
+    if (UIEdgeInsetsEqualToEdgeInsets(_horizontalScrollIndicatorInsets, i)) return;
+    _horizontalScrollIndicatorInsets = i;
+    isim_ui_set_needs_display();
+}
 - (void)_isim_drawOverlay {
-    if (isim_time() > _indicatorUntil) return;
+    double remaining = _indicatorUntil - isim_time();
+    if (!_countsTracking && remaining <= 0) return;
     CGSize b = self.bounds.size; CGPoint o = self.contentOffset; UIEdgeInsets a = self.adjustedContentInset;
     double col[4] = { 0, 0, 0, 0.35 };
     UIScrollViewIndicatorStyle is = ex_if(self).indicatorStyle;
@@ -355,18 +474,38 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
         UIEdgeInsets sa = self.safeAreaInsets;
         vi.top -= sa.top; vi.bottom -= sa.bottom; hi.left -= sa.left; hi.right -= sa.right; hi.bottom -= sa.bottom;
     }
+    BOOL drewIndicator = NO;
     if (_showsVerticalScrollIndicator && contentH > viewH + 0.5) {
         double track = viewH - a.top - a.bottom - vi.top - vi.bottom - 6, len = fmax(36, track * viewH / contentH);
         double pos = (o.y + a.top) / (contentH - viewH); pos = fmin(fmax(pos, 0), 1);
+        drewIndicator = YES;
         isim_gfx_fill_rounded(o.x + b.width - 6 - vi.right, o.y + a.top + vi.top + 3 + (track - len) * pos, 3, len, 1.5, col);
     }
     double contentW = _contentSize.width + a.left + a.right;
     if (_showsHorizontalScrollIndicator && contentW > b.width + 0.5) {
         double track = b.width - hi.left - hi.right - 6, len = fmax(36, track * b.width / contentW);
         double pos = (o.x + a.left) / (contentW - b.width); pos = fmin(fmax(pos, 0), 1);
+        drewIndicator = YES;
         isim_gfx_fill_rounded(o.x + hi.left + 3 + (track - len) * pos, o.y + b.height - a.bottom - hi.bottom - 6, len, 3, 1.5, col);
     }
-    dispatch_async(dispatch_get_main_queue(), ^{ isim_ui_set_needs_display(); });   /* keep redrawing until it fades */
+    if (_countsTracking) return;
+    if (!drewIndicator) {
+        ex_if(self).indicatorWake = 0;  /* hidden or no longer scrollable, including after a flash */
+        return;
+    }
+    /* Wake once to clear the indicators. A later flash may extend the deadline. */
+    __IsimScrollExtras *e = ex(self);
+    double deadline = _indicatorUntil;
+    if (!e.indicatorWake || deadline < e.indicatorWake) {
+        e.indicatorWake = deadline;
+        __weak __IsimScrollExtras *pending = e;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __IsimScrollExtras *state = pending;
+            if (state.indicatorWake != deadline) return;
+            state.indicatorWake = 0;
+            isim_ui_set_needs_display();
+        });
+    }
 }
 
 /* ---- the documentation sweep's members (#9) ---- */
@@ -379,12 +518,9 @@ static double rubber(double overshoot, double dim) { double c = 0.55; return (1 
 - (void)setBouncesVertically:(BOOL)b { ex(self).noBounceY = !b; }
 - (BOOL)isScrollAnimating { return ex_if(self).scrollAnimating; }
 - (void)stopScrollingAndZooming {
-    ex_if(self).toTop = NO;
     [self _stopAnimation];
-    if (_decelerating) { _decelerating = NO; _velocity = CGPointZero; }
-    if (_dragging) { _pan.enabled = NO; _pan.enabled = YES; _dragging = _tracking = NO; }    /* (the finger's drag ends) */
+    [self _isim_stopDragging];
     [self _isim_stopZoomAnimation];
-    if (!_dragging && !_decelerating) update_tracking(self, NO);
     NSLog(@"isim: scroll view stopped at %@", NSStringFromCGPoint(self.contentOffset));
 }
 - (UIScrollViewIndicatorStyle)indicatorStyle { return ex_if(self).indicatorStyle; }
@@ -529,7 +665,8 @@ int isim_ui_edge_effect_mode(UIScrollView *sv, BOOL bottom) {
     if (!sv || !objc_getAssociatedObject(sv, &k_edges)) return 0;
     UIScrollEdgeEffect *e = bottom ? sv.bottomEdgeEffect : sv.topEdgeEffect;
     if (e.hidden) return 2;
-    return [(id)e.style _isim_kind] == 2 ? 1 : 0;
+    int kind = [(id)e.style _isim_kind];
+    return kind == 2 ? 1 : kind == 1 ? 3 : 0;
 }
 
 /* ================= scroll edge element containers (iOS 26) ================= */

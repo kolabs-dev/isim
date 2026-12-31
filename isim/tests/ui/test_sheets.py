@@ -3,7 +3,58 @@ sheet, a popover kept by presentationCompactAdaptation(.popover), a detent sheet
 presentationBackgroundInteraction(.enabled) (the page behind takes taps), interactiveDismissDisabled on a detent sheet
 (taps outside and drags do not close it). iPad: an anchored popover with its arrow, presentationSizing(.form), the
 inspector as a trailing column, a zoom fullScreenCover. Port of tests/ui/sheets.sh and sheets_check.py."""
-from isimtest import rgb, screen_frames, visible
+import pytest
+
+from isimtest import ios_major, rgb, screen_frames, visible
+
+
+@pytest.mark.os_matrix
+def test_phone_detent_layout(launch, ios):
+    app = launch("HelloSheets", device="iphone15", animations=False)
+    app.wait_tap_id("open-interactive")
+    app.wait_view(visible("interactive-text"))
+    frames = screen_frames(app.wait_still())
+    width, height, safe = 393, 852, 34
+    # The sample requests .height(200). The view tree reports layout frames before transforms.
+    card = frames["sheet-card"]
+    assert card[2:] == (width, 200 + safe)
+    if ios_major(ios) >= 26:
+        scale = (width - 16) / width
+        assert card[1] == pytest.approx(height - 8 - card[3] * (1 + scale) / 2, abs=.1)
+        _, y, _, h = frames["interactive-text"]
+        assert y + h / 2 == pytest.approx(card[1] + 100, abs=.5)
+        grab = frames["sheet-grabber"]
+        assert grab[1] == pytest.approx(height - 8 - (card[3] - 6) * scale, abs=.3)
+        assert grab[2] == pytest.approx(60 * scale, abs=.1)
+    else:
+        assert card[1] == height - card[3]                        # attached on older systems
+    app.wait_tap_id("bump")
+    app.wait_log(r"bump 1")                                     # an undimmed sheet passes taps through
+    app.send("swipeid sheet-grabber 0 -220 0.5")
+    expected = 459 if ios_major(ios) >= 26 else height / 2
+    app.wait_view(lambda d: screen_frames(d).get("sheet-card", (0,) * 4)[3] == expected,
+                  what="drag from fixed height to medium")
+    assert app.quit() == 0
+
+
+@pytest.mark.os_matrix
+def test_sheet_selection(launch, ios):
+    app = launch("HelloLists", device="iphone15", animations=False, env={"ISIM_APPEARANCE": "dark"})
+    app.wait_tap_id("tab-More")
+    app.wait_tap_id("open-sheet")
+    app.wait_view(r"id=detent-name text=medium")
+    if ios_major(ios) >= 26:
+        app.wait_shot(lambda image: 25 <= rgb(image, 60, 680)[0] <= 60, "dark floating material over the page")
+    app.send("swipeid sheet-grabber 0 -310 0.6")
+    frames = screen_frames(app.wait_view(r"id=detent-name text=large"))
+    top = 59 if ios_major(ios) >= 26 else 69
+    assert frames["sheet-card"] == (0, top, 393, 852 - top)
+    if ios_major(ios) >= 26:
+        app.wait_shot(lambda image: 26 <= rgb(image, 60, 680)[0] <= 30, "elevated opaque large sheet")
+    app.send("swipeid sheet-grabber 0 690 0.6")
+    app.wait_log(r"^sheet dismissed")
+    app.wait_view(visible("sheet-card"), gone=True)
+    assert app.quit() == 0
 
 
 def test_iphone(launch):

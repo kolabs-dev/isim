@@ -15,14 +15,15 @@ def keys(app, *names):
 
 def test_text_editing(launch):
     app = launch("HelloTextEditing")
-    app.wait_log(r"^brown at 134 100")                                   # UITextInput caretRect / positions
+    # Tap the position reported by UITextInput. The system face varies by host.
+    x = int(app.wait_log(r"^brown at (\d+) 100$").group(1))
     app.wait_log(r"^misspelled: Ths->This tst->test teh->the")           # UITextChecker misspellings + guesses
     app.wait_log(r"^completions for .hel.: help,hello")
     app.wait_log(r"^input modes: en-US,emoji")                           # input modes from AppleKeyboards
-    app.tap(134, 100)
+    app.tap(x, 100)
     app.wait_log(r"^caret at 10$")                                       # a tap places the caret at a word boundary
     app.sleep(0.5)                                                       # so the next two taps are a double tap of their own
-    app.tap(134, 100).tap(134, 100)
+    app.tap(x, 100).tap(x, 100)
     app.wait_log(r'^selected "brown" \(10\+5\)')                         # double tap selects the word
     app.wait_log(r"edit menu shown: Cut, Copy, Select All")
     app.wait_tap_id("isim-menu-Copy")

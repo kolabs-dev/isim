@@ -219,7 +219,7 @@ BOOL isim_ui_draw_background_configuration(UIBackgroundConfiguration *cfg, UIVie
         double solid[4] = { 0, 0, 0, 1 };
         isim_gfx_push_group();
         isim_gfx_fill_rounded(r.origin.x, r.origin.y, r.size.width, r.size.height, radius, solid);
-        isim_gfx_pop_group_shadow(c, sh.radius, sh.offset.width, sh.offset.height);
+        isim_gfx_pop_group_shadow(c, 2 * sh.radius, sh.offset.width, sh.offset.height);
     }
     UIColor *bg = cfg.backgroundColor ? [cfg resolvedBackgroundColorForTintColor:view.tintColor] : fallback;
     BOOL drew = NO;

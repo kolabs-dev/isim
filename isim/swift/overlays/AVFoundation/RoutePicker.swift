@@ -30,7 +30,7 @@ final class _RoutePickerController: UIViewController {
         card.frame = CGRect(x: 0, y: 0, width: w, height: 56 + rowH * CGFloat(routes.count) + 10)
         card.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.17, alpha: 0.97) : UIColor(white: 0.97, alpha: 0.97) }
         card.layer.cornerRadius = 26
-        card.layer.shadowOpacity = 0.18; card.layer.shadowRadius = 20; card.layer.shadowOffset = CGSize(width: 0, height: 6)
+        card.layer.shadowOpacity = 0.18; card.layer.shadowRadius = 10; card.layer.shadowOffset = CGSize(width: 0, height: 6)
         card.accessibilityIdentifier = "route-picker"
         view.addSubview(card)
         let title = UILabel(frame: CGRect(x: 0, y: 16, width: w, height: 24))

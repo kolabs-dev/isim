@@ -127,8 +127,24 @@ extension EnvironmentValues {
 }
 /// The system Dynamic Type size (Settings > Accessibility > Display & Text Size > Larger Text)
 @MainActor func _systemDynamicTypeSize() -> DynamicTypeSize {
-    let all: [UIContentSizeCategory] = [.extraSmall, .small, .medium, .large, .extraLarge, .extraExtraLarge, .extraExtraExtraLarge,
-                                        .accessibilityMedium, .accessibilityLarge, .accessibilityExtraLarge, .accessibilityExtraExtraLarge, .accessibilityExtraExtraExtraLarge]
-    let i = all.firstIndex(of: UIApplication.shared.preferredContentSizeCategory) ?? 3
-    return DynamicTypeSize.allCases[i]
+    let category = UIApplication.shared.preferredContentSizeCategory
+    return DynamicTypeSize.allCases.first { $0._uiCategory == category } ?? .large
+}
+extension DynamicTypeSize {
+    var _uiCategory: UIContentSizeCategory {
+        switch self {
+        case .xSmall: return .extraSmall
+        case .small: return .small
+        case .medium: return .medium
+        case .large: return .large
+        case .xLarge: return .extraLarge
+        case .xxLarge: return .extraExtraLarge
+        case .xxxLarge: return .extraExtraExtraLarge
+        case .accessibility1: return .accessibilityMedium
+        case .accessibility2: return .accessibilityLarge
+        case .accessibility3: return .accessibilityExtraLarge
+        case .accessibility4: return .accessibilityExtraExtraLarge
+        case .accessibility5: return .accessibilityExtraExtraExtraLarge
+        }
+    }
 }

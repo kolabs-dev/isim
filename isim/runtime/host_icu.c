@@ -21,6 +21,9 @@ typedef void UEnum, UCollator, UDateFormat, UDTPG, UCal, UNumFmt, UNumFormatter,
 
 static struct {
     /* common */
+    void *(*brkOpen)(int, const char *, const UChar *, int32_t, UErr *);
+    int32_t (*brkNext)(void *);
+    void (*brkClose)(void *);
     int32_t *(*dummy)(void);
     UChar *(*strFromUTF8)(UChar *, int32_t, int32_t *, const char *, int32_t, UErr *);
     char *(*strToUTF8)(char *, int32_t, int32_t *, const UChar *, int32_t, UErr *);
@@ -158,6 +161,7 @@ static void load(void) {
     if (!uc || !i18n) return;
 #define C(f, n) *(void **)&U.f = sym(uc, n, v)
 #define I(f, n) *(void **)&U.f = sym(i18n, n, v)
+    C(brkOpen, "ubrk_open"); C(brkNext, "ubrk_next"); C(brkClose, "ubrk_close");
     C(strFromUTF8, "u_strFromUTF8"); C(strToUTF8, "u_strToUTF8"); C(locDisplayName, "uloc_getDisplayName");
     C(locDisplayLanguage, "uloc_getDisplayLanguage"); C(locDisplayCountry, "uloc_getDisplayCountry");
     C(locDisplayScript, "uloc_getDisplayScript"); C(locDisplayKeywordValue, "uloc_getDisplayKeywordValue");
@@ -254,6 +258,22 @@ static void cache_put(const char *key, void *obj, void (*close)(void *)) {
 }
 
 ISIM_GUEST_ABI int isim_icu_version(void) { return ready(); }
+
+/* Return line boundaries in UTF-16 units. A private iterator keeps the
+   supplied text valid for its entire lifetime. */
+int host_thai_breaks(const uint16_t *text, int n, int *ends) {
+    if (!ready() || !U.brkOpen || !U.brkNext || !U.brkClose) return 0;
+    UErr e = 0;
+    void *brk = U.brkOpen(2 /* UBRK_LINE */, "th", text, n, &e);
+    if (!brk) return 0;
+    int count = 0;
+    if (!FAIL(e)) {
+        for (int end; count < n && (end = U.brkNext(brk)) > 0 && end <= n; )
+            ends[count++] = end;
+    }
+    U.brkClose(brk);
+    return count;
+}
 
 /* ---- collation (NSString compare:options:range:locale:, localizedCompare:, localizedStandardCompare:) ----
  * flags: 1 case-insensitive, 2 diacritic-insensitive, 4 numeric, 8 width-insensitive. Returns -1, 0, 1, or -2. */

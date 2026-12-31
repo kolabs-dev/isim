@@ -136,6 +136,7 @@ enum { SYM_MODE_UNSPECIFIED, SYM_MODE_MONOCHROME, SYM_MODE_HIERARCHICAL, SYM_MOD
     UIImageRenderingMode _mode;
     BOOL _symbol;
     double _unitW, _unitH;              /* symbols: size per 1pt */
+    double _baseline;                   /* symbols: above the bottom, NAN if unknown (zero is a valid offset) */
     UIImageSymbolConfiguration *_config;
     UIColor *_tint;
     NSString *_name;
@@ -176,7 +177,7 @@ enum { SYM_MODE_UNSPECIFIED, SYM_MODE_MONOCHROME, SYM_MODE_HIERARCHICAL, SYM_MOD
 - (UIImage *)_copy {
     UIImage *i = [UIImage new];
     i->_data = _data; i->_size = _size; i->_scale = _scale; i->_mode = _mode; i->_symbol = _symbol;
-    i->_unitW = _unitW; i->_unitH = _unitH; i->_config = _config; i->_tint = _tint; i->_name = _name; i->_crop = _crop;
+    i->_unitW = _unitW; i->_unitH = _unitH; i->_baseline = _baseline; i->_config = _config; i->_tint = _tint; i->_name = _name; i->_crop = _crop;
     i->_flipsRTL = _flipsRTL;
     i->_orient = _orient; i->_caps = _caps; i->_rmode = _rmode; i->_resizable = _resizable; i->_frames = _frames; i->_duration = _duration;
     i->_asset = _asset;
@@ -186,13 +187,15 @@ enum { SYM_MODE_UNSPECIFIED, SYM_MODE_MONOCHROME, SYM_MODE_HIERARCHICAL, SYM_MOD
 }
 - (UIImageAsset *)imageAsset { return _asset; }
 - (void)_isim_setAsset:(UIImageAsset *)a { _asset = a; }
-/* the variant of this image's asset for the traits, keeping this image's rendering mode and tint */
+/* Keep rendering, resizing and RTL options when changing appearance variants. */
 - (UIImage *)_isim_resolvedForTraits:(UITraitCollection *)t {
     if (!_asset) return self;
     UIImage *v = [_asset imageWithTraitCollection:t];
     if (!v || v == self || v->_data == _data) return self;
-    if (v->_mode == _mode && v->_tint == _tint && !_resizable) return v;
+    if (v->_mode == _mode && v->_tint == _tint && !_resizable)
+        return _flipsRTL && !v->_flipsRTL ? [v imageFlippedForRightToLeftLayoutDirection] : v;
     UIImage *c = [v _copy]; c->_mode = _mode; c->_tint = _tint; c->_caps = _caps; c->_rmode = _rmode; c->_resizable = _resizable;
+    if (_flipsRTL) c->_flipsRTL = YES;
     return c;
 }
 
@@ -238,7 +241,6 @@ static UIImage *image_from_handle(int h, double w, double hgt, CGFloat scale) {
     return (CGImageRef)CFAutorelease(cg);
 }
 - (UIImageOrientation)imageOrientation { return _orient; }
-static BOOL swaps(UIImageOrientation o) { return o == UIImageOrientationLeft || o == UIImageOrientationRight || o == UIImageOrientationLeftMirrored || o == UIImageOrientationRightMirrored; }
 - (UIImage *)imageWithHorizontallyFlippedOrientation {
     static const UIImageOrientation flip[] = { UIImageOrientationUpMirrored, UIImageOrientationDownMirrored, UIImageOrientationLeftMirrored, UIImageOrientationRightMirrored,
                                               UIImageOrientationUp, UIImageOrientationDown, UIImageOrientationLeft, UIImageOrientationRight };
@@ -364,19 +366,49 @@ static CGFloat scale_from_name(NSString *path) {
     i->_symbol = YES; i->_unitW = w; i->_unitH = h; i->_scale = isim_ui_device()->scale; i->_name = name;
     i->_mode = UIImageRenderingModeAlwaysTemplate;
     i->_config = [config isKindOfClass:[UIImageSymbolConfiguration class]] ? (UIImageSymbolConfiguration *)config : nil;
+    // Forward and backward follow the view's reading direction. Left and right are absolute.
+    i->_flipsRTL = [name isEqualToString:@"chevron.forward"] || [name isEqualToString:@"chevron.backward"] ||
+                   [name isEqualToString:@"arrow.forward"] || [name isEqualToString:@"arrow.backward"];
     [i _isim_updateSymbolSize];
     return i;
 }
 - (void)_isim_updateSymbolSize {
     CGFloat pt = _config._isim_pointSize > 0 ? _config._isim_pointSize : 17;
     CGFloat k = _config._isim_scale == UIImageSymbolScaleSmall ? 0.8 : _config._isim_scale == UIImageSymbolScaleLarge ? 1.3 : 1;
-    _size = CGSizeMake(round(_unitW * pt * k), round(_unitH * pt * k));
+    double known[3];
+    _baseline = NAN;
+    if (!isim_ui_glass()) {
+        if (isim_image_symbol_size(_data.handle, pt * k, 0, 0, known))
+            _size = CGSizeMake(round(known[0]), round(known[1]));
+        else
+            _size = CGSizeMake(round(_unitW * pt * k), round(_unitH * pt * k));
+        return;
+    }
+    CGFloat dp = _scale ?: 1;
+    if (isim_image_symbol_size(_data.handle, pt, (int)_config._isim_weight, k < 1 ? 1 : k > 1 ? 3 : 2, known)) {
+        _size = CGSizeMake(round(known[0] * dp) / dp, round(known[1] * dp) / dp); _baseline = round(known[2] * dp) / dp;
+        return;
+    }
+    /* iOS 26: heavier symbols are a little larger; whole pixels, with a hair of room around the drawing */
+    static const CGFloat grow[] = { 1, .98, .985, .99, 1, 1.012, 1.025, 1.04, 1.055, 1.07 };
+    NSInteger weight = _config._isim_weight;
+    if (weight > 0 && weight <= 9) k *= grow[weight];
+    CGFloat px = _scale ?: 1;
+    _size = CGSizeMake(round((_unitW * pt * k + .5) * px) / px, round((_unitH * pt * k + 2 / 3.) * px) / px);
 }
 
 - (CGFloat)scale { return _scale ?: 1; }
 - (CGSize)size { return _size; }
 - (UIImageRenderingMode)renderingMode { return _mode; }
 - (BOOL)isSymbolImage { return _symbol; }
+- (BOOL)_isim_hasSymbolMetrics { return _symbol && isfinite(_baseline); }
+- (CGFloat)_isim_symbolBaseline { return [self _isim_hasSymbolMetrics] ? _baseline : 0; }
+/* How far the middle of the alignment rect is below the top of the image. */
+- (CGFloat)_isim_middle {
+    if (![self _isim_hasSymbolMetrics]) return self.size.height / 2;
+    UIEdgeInsets i = self.alignmentRectInsets;
+    return (self.size.height + i.top - i.bottom) / 2;
+}
 - (UIImageSymbolConfiguration *)symbolConfiguration { return _config; }
 - (BOOL)_isim_isTemplate { return _mode == UIImageRenderingModeAlwaysTemplate; }
 - (NSString *)_isim_symbolName { return _symbol ? _name : nil; }
@@ -412,35 +444,77 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
     });
     return t;
 }
-/* the colours of a symbol's layers (primary, secondary) in its configuration's rendering mode; nil: monochrome */
+/* A filled enclosure uses the tertiary style
+   when present; a two-colour palette repeats its last colour for that position. */
+static BOOL filled_enclosure(NSString *name) {
+    return [name hasSuffix:@".circle.fill"] || [name hasSuffix:@".square.fill"] ||
+           [name hasSuffix:@".triangle.fill"] || [name hasSuffix:@".rectangle.fill"];
+}
+/* Resolve the visible groups, retaining the caller’s alpha. nil: monochrome. */
 - (NSArray<UIColor *> *)_isim_layerColors:(UIColor *)tint {
     int mode = [_config _isim_renderingMode];
     NSArray<UIColor *> *colors = [_config _isim_renderingColors];
-    switch (mode) {
-    case SYM_MODE_HIERARCHICAL: {                       /* adapted: the secondary layer at half opacity */
-        UIColor *base = colors.firstObject ?: tint;
-        return @[base, [base colorWithAlphaComponent:CGColorGetAlpha(base.CGColor) * 0.5]];
+    /* A device display is a translucent pane unless a single-colour
+       template was explicitly requested. Use the resolved foreground
+       opacity, including an alpha inherited from the surrounding view. */
+    if ((mode == SYM_MODE_UNSPECIFIED || mode == SYM_MODE_HIERARCHICAL) &&
+        isim_ui_glass() && [_name isEqualToString:@"iphone"]) {
+        UIColor *ink = colors.firstObject ?: tint;
+        return @[ink, [ink colorWithAlphaComponent:CGColorGetAlpha(ink.CGColor) * .25]];
     }
+    switch (mode) {
+    case SYM_MODE_HIERARCHICAL:
     case SYM_MODE_PALETTE:
+        /* Hierarchical tints use the same style slots as explicit palettes. */
+        if (mode == SYM_MODE_HIERARCHICAL) {
+            UIColor *base = colors.firstObject ?: tint;
+            CGFloat a = CGColorGetAlpha(base.CGColor);
+            colors = @[base, [base colorWithAlphaComponent:a * .5], [base colorWithAlphaComponent:a * .25]];
+        }
         if (!colors.count) return nil;
-        return colors.count > 1 ? @[colors[0], colors[1]] : @[colors[0], colors[0]];
+        if (colors.count >= 3 && isim_ui_glass() && filled_enclosure(_name)) return @[colors[0], colors[2]];
+        return colors;
     case SYM_MODE_MULTICOLOR:
+        if (isim_ui_glass()) {
+            if ([_name isEqualToString:@"bell.badge"] || [_name isEqualToString:@"bell.badge.fill"])
+                return @[UIColor.systemRedColor, tint];
+            if ([_name isEqualToString:@"person.badge.plus"] || [_name isEqualToString:@"folder.badge.plus"])
+                return @[UIColor.systemGreenColor, tint, UIColor.whiteColor];
+            if ([_name isEqualToString:@"calendar.badge.clock"])
+                return @[UIColor.systemGrayColor, UIColor.systemRedColor, UIColor.whiteColor];
+            if ([_name isEqualToString:@"exclamationmark.triangle.fill"])
+                return @[UIColor.whiteColor, UIColor.systemYellowColor];
+            if ([_name isEqualToString:@"battery.100percent.bolt"] || [_name isEqualToString:@"battery.100.bolt"])
+                return @[UIColor.labelColor, UIColor.systemGreenColor];
+            /* Match only known weather drawings. A fallback such as the single
+               Adwaita cloud.sun.bolt would otherwise turn solid white. */
+            if ([_name hasPrefix:@"cloud."] || [_name hasPrefix:@"sun."]) {
+                NSString *sky = [_name hasSuffix:@".fill"] ? [_name substringToIndex:_name.length - 5] : _name;
+                UIColor *cloud = UIColor.whiteColor, *rain = UIColor.systemCyanColor;
+                if ([sky isEqualToString:@"sun.haze"]) return @[cloud, UIColor.systemYellowColor];
+                if ([sky isEqualToString:@"cloud.sun"] || [sky isEqualToString:@"cloud.sun.rain"])
+                    return @[cloud, UIColor.systemYellowColor, rain];
+                if ([sky isEqualToString:@"cloud.moon"] || [sky isEqualToString:@"cloud.moon.rain"])
+                    return @[cloud, cloud, rain];
+                if ([sky isEqualToString:@"cloud.rain"] || [sky isEqualToString:@"cloud.bolt"] ||
+                    [sky isEqualToString:@"cloud.bolt.rain"]) return @[cloud, rain];
+            }
+        }
         return multicolor_table()[_name ?: @""];
     default: return nil;
     }
 }
 - (void)_isim_drawInRect:(CGRect)r tint:(UIColor *)tint alpha:(CGFloat)alpha nearest:(BOOL)nearest {
+    if (_asset) {                                       /* dynamic image: the variant for the traits it is drawn with */
+        UIImage *v = [self _isim_resolvedForTraits:isim_ui_current_traits()];
+        if (v != self) { [v _isim_drawInRect:r tint:tint alpha:alpha nearest:nearest]; return; }
+    }
     if (_flipsRTL && isim_ui_drawing_rtl) {
         UIImage *m = [self imageWithHorizontallyFlippedOrientation]; m->_flipsRTL = NO;
         [m _isim_drawInRect:r tint:tint alpha:alpha nearest:nearest];
         return;
     }
-    if (_asset) {                                       /* dynamic image: the variant for the traits it is drawn with */
-        UIImage *v = [self _isim_resolvedForTraits:isim_ui_current_traits()];
-        if (v != self) { [v _isim_drawInRect:r tint:tint alpha:alpha nearest:nearest]; return; }
-    }
     if (_frames.count) { [_frames.firstObject _isim_drawInRect:r tint:tint alpha:alpha nearest:nearest]; return; }
-    if (_resizable && !_symbol && _data.handle && [self _isim_drawSlices:r alpha:alpha nearest:nearest]) return;
     if (_orient != UIImageOrientationUp) {
         /* the stored pixels go into the rect turned / mirrored */
         BOOL mirrored = _orient >= UIImageOrientationUpMirrored;
@@ -462,7 +536,9 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
     }
     double rgba[4]; const double *t = NULL;
     UIColor *c = _tint ?: (_mode == UIImageRenderingModeAlwaysTemplate ? (tint ?: UIColor.labelColor) : nil);
-    if (c) { isim_ui_rgba(c, rgba); t = rgba; }
+    if (c) { isim_ui_paint_rgba(c, rgba); t = rgba; }
+    /* Apply orientation to the whole nine-slice drawing, including an RTL reflection. */
+    if (_resizable && !_symbol && _data.handle && [self _isim_drawSlices:r alpha:alpha tint:t]) return;
     if (!t && (nearest || !CGRectIsNull(_crop)) && !_symbol) {
         CGRect src = _crop;
         if (CGRectIsNull(src)) { double w, h; isim_image_pixel_size(_data.handle, &w, &h); src = CGRectMake(0, 0, w, h); }
@@ -471,35 +547,161 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
         return;
     }
     if (_symbol) {
+        int style = (int)_config._isim_weight;
+        if (isim_ui_glass()) {
+            CGFloat pt = _config._isim_pointSize > 0 ? _config._isim_pointSize : 17;
+            style |= (MAX(0, (int)_config._isim_scale) & 3) << 8 | (int)lround(MIN(pt, 4096) * 32) << 10;
+        }
         NSArray<UIColor *> *layers = [self _isim_layerColors:c ?: tint ?: UIColor.labelColor];
         if (layers) {                                   /* hierarchical, palette, multicolor: a colour per layer */
-            double two[8];
-            isim_ui_rgba(layers[0], two); isim_ui_rgba(layers.count > 1 ? layers[1] : layers[0], two + 4);
-            isim_image_draw_symbol_layered(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, two, alpha, (int)_config._isim_weight);
-        } else isim_image_draw_symbol(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, t, alpha, (int)_config._isim_weight);
+            double palette[12];
+            BOOL three = layers.count >= 3 && ([_config _isim_renderingMode] == SYM_MODE_MULTICOLOR ||
+                                                isim_image_symbol_layers(_data.handle) == 3);
+            for (NSUInteger i = 0; i < (three ? 3 : 2); ++i)
+                isim_ui_paint_rgba(i < layers.count ? layers[i] : layers.lastObject, palette + 4 * i);
+            if (three) isim_image_draw_symbol_palette(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, palette, alpha, style);
+            else isim_image_draw_symbol_layered(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, palette, alpha, style);
+        } else isim_image_draw_symbol(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, t, alpha, style);
     }
     else isim_image_draw(_data.handle, r.origin.x, r.origin.y, r.size.width, r.size.height, t, alpha);
 }
+/* Cairo rounds fractional subsurfaces inward, which can discard a whole strip.
+ * Pick integral source pixels without changing the tile period in points. */
+static double slice_pixels(double start, double end, double *origin) {
+    double lo = round(start), hi = round(end);
+    if (hi <= lo) {
+        *origin = floor((start + end) * .5);
+        return 1;
+    }
+    *origin = lo;
+    return hi - lo;
+}
+
+/* Adjacent antialiased fills leave a translucent seam at a fractional device pixel.
+ * Share pixel-aligned interior cuts, preserving the caller's exact outer bounds. */
+static void slice_edges(double d[4], double start, double length, double first, double last,
+                        double source, double scale, double offset) {
+    d[0] = start;
+    d[3] = start + length;
+    double caps = first + last;
+    if (caps >= length || caps >= source) {
+        /* No room for a centre on this axis. Join the caps without overlap. */
+        d[1] = d[2] = last == 0 ? d[3] : start + length * (first / caps);
+    } else {
+        d[1] = start + first;
+        d[2] = d[3] - last;
+    }
+    if (scale == 0) return;
+    for (int i = 1; i <= 2; i++) {
+        if (d[i] <= start || d[i] >= d[3]) continue;
+        /* Break half-pixel ties towards the same source edge after reflection. */
+        double pos = d[i] * scale + offset;
+        double edge = ((scale < 0 ? ceil(pos - .5) : floor(pos + .5)) - offset) / scale;
+        d[i] = MIN(d[3], MAX(start, edge));
+    }
+}
+
+/* Cairo repeats in both directions. When only one axis repeats, a magnified
+ * first or last texel on the other axis must not sample the opposite edge.
+ * Paint those two bands from one row/column each, keeping the tile phase. */
+static void slice_band(int handle, CGRect src, CGRect dst, double tw, double th,
+                       BOOL horizontal, double scale, double offset) {
+    double length = horizontal ? dst.size.height : dst.size.width;
+    double pixels = horizontal ? src.size.height : src.size.width;
+    double start = horizontal ? dst.origin.y : dst.origin.x;
+    double half = .5 * length / pixels, edges[4];
+    slice_edges(edges, start, length, half, half, length, scale, offset);
+    for (int i = 0; i < 3; i++) {
+        double extent = edges[i + 1] - edges[i];
+        if (extent <= 0) continue;
+        CGRect s = src, d = dst;
+        if (i == 1) {
+            isim_gfx_save();
+            double lo = edges[1] == edges[0] ? edges[0] - 1 : edges[1];
+            double hi = edges[2] == edges[3] ? edges[3] + 1 : edges[2];
+            if (horizontal) isim_gfx_clip_rounded(d.origin.x - 1, lo, d.size.width + 2, hi - lo, 0);
+            else isim_gfx_clip_rounded(lo, d.origin.y - 1, hi - lo, d.size.height + 2, 0);
+        } else if (horizontal) {
+            if (i == 2) s.origin.y += pixels - 1;
+            s.size.height = 1; d.origin.y = edges[i]; d.size.height = extent;
+        } else {
+            if (i == 2) s.origin.x += pixels - 1;
+            s.size.width = 1; d.origin.x = edges[i]; d.size.width = extent;
+        }
+        isim_cg_draw_image_tiled(handle, s.origin.x, s.origin.y, s.size.width, s.size.height,
+                                 d.origin.x, d.origin.y, d.size.width, d.size.height, tw, th);
+        if (i == 1) isim_gfx_restore();
+    }
+}
+
 /* nine slices: corners at their size, edges and center stretched or tiled (in points of the image) */
-- (BOOL)_isim_drawSlices:(CGRect)r alpha:(CGFloat)alpha nearest:(BOOL)nearest {
-    UIEdgeInsets c = _caps; CGSize s = _size; CGFloat k = _scale ?: 1;
-    if (swaps(_orient)) return NO;
+- (BOOL)_isim_drawSlices:(CGRect)r alpha:(CGFloat)alpha tint:(const double *)tint {
+    if (r.size.width <= 0 || r.size.height <= 0) return YES;
+    UIEdgeInsets c = _caps; CGFloat k = _scale ?: 1;
     CGRect px = _crop;
     if (CGRectIsNull(px)) { double w, h; isim_image_pixel_size(_data.handle, &w, &h); px = CGRectMake(0, 0, w, h); }
+    /* The CTM already handles orientation. Slice in the stored image's axes. */
+    CGSize s = CGSizeMake(px.size.width / k, px.size.height / k);
+    /* At natural size keep the original sampling grid, even for fractional caps. */
+    if (!tint && CGSizeEqualToSize(s, r.size)) return NO;
+    if (s.width == r.size.width) c.left = c.right = 0;
+    if (s.height == r.size.height) c.top = c.bottom = 0;
     double sx[4] = { 0, c.left, s.width - c.right, s.width }, sy[4] = { 0, c.top, s.height - c.bottom, s.height };
-    double dx[4] = { r.origin.x, r.origin.x + c.left, r.origin.x + r.size.width - c.right, r.origin.x + r.size.width };
-    double dy[4] = { r.origin.y, r.origin.y + c.top, r.origin.y + r.size.height - c.bottom, r.origin.y + r.size.height };
-    if (sx[2] < sx[1] || sy[2] < sy[1]) return NO;
-    BOOL group = alpha < 0.999;
-    if (group) isim_gfx_push_group();
+    if (!(s.width > 0 && s.height > 0)) return YES;
+    if (c.left < 0 || c.right < 0 || c.top < 0 || c.bottom < 0 || sx[2] < sx[1] || sy[2] < sy[1]) return NO;
+    double m[7], dx[4], dy[4];
+    isim_cg_get_ctm(m);
+    BOOL aligned = fabs(m[1]) < 1e-9 && fabs(m[2]) < 1e-9;
+    BOOL turned = fabs(m[0]) < 1e-9 && fabs(m[3]) < 1e-9;
+    double scaleX = aligned ? m[0] : turned ? m[1] : 0, offsetX = turned ? m[5] : m[4];
+    double scaleY = aligned ? m[3] : turned ? m[2] : 0, offsetY = turned ? m[4] : m[5];
+    slice_edges(dx, r.origin.x, r.size.width, c.left, c.right, s.width, scaleX, offsetX);
+    slice_edges(dy, r.origin.y, r.size.height, c.top, c.bottom, s.height, scaleY, offsetY);
+    BOOL group = tint || alpha < 0.999;
+    if (group) {
+        /* Confine even a copy blend to the destination. For orthogonal axes,
+           round the clip outwards so the image alone antialiases its edges. */
+        isim_gfx_save();
+        CGRect clip = r;
+        if (aligned || turned) {
+            CGAffineTransform t = CGAffineTransformMake(m[0], m[1], m[2], m[3], m[4], m[5]);
+            CGRect device = CGRectApplyAffineTransform(r, t);
+            device = CGRectIntegral(CGRectInset(device, 1e-9, 1e-9));
+            clip = CGRectApplyAffineTransform(device, CGAffineTransformInvert(t));
+        }
+        isim_gfx_clip_rounded(clip.origin.x, clip.origin.y, clip.size.width, clip.size.height, 0);
+        isim_gfx_push_group();
+        isim_cg_set_blend(kCGBlendModeNormal);
+    }
     for (int j = 0; j < 3; j++) for (int i = 0; i < 3; i++) {
         double sw = sx[i + 1] - sx[i], sh = sy[j + 1] - sy[j], w = dx[i + 1] - dx[i], h = dy[j + 1] - dy[j];
         if (sw <= 0 || sh <= 0 || w <= 0 || h <= 0) continue;
-        double psx = px.origin.x + sx[i] * k, psy = px.origin.y + sy[j] * k;
+        double psx, psy;
+        double pw = slice_pixels(px.origin.x + sx[i] * k, px.origin.x + sx[i + 1] * k, &psx);
+        double ph = slice_pixels(px.origin.y + sy[j] * k, px.origin.y + sy[j + 1] * k, &psy);
         BOOL stretch = _rmode == UIImageResizingModeStretch || (i != 1 && j != 1);
-        isim_cg_draw_image_tiled(_data.handle, psx, psy, sw * k, sh * k, dx[i], dy[j], w, h, stretch || i != 1 ? w : sw, stretch || j != 1 ? h : sh);
+        double tw = stretch || i != 1 ? w : sw, th = stretch || j != 1 ? h : sh;
+        BOOL padY = tw < w - 1e-9 && th == h && ph > 1 && h * fabs(scaleY) > ph;
+        BOOL padX = th < h - 1e-9 && tw == w && pw > 1 && w * fabs(scaleX) > pw;
+        if (padX || padY) {
+            slice_band(_data.handle, CGRectMake(psx, psy, pw, ph), CGRectMake(dx[i], dy[j], w, h),
+                       tw, th, padY, padY ? scaleY : scaleX, padY ? offsetY : offsetX);
+            continue;
+        }
+        isim_cg_draw_image_tiled(_data.handle, psx, psy, pw, ph, dx[i], dy[j], w, h, tw, th);
     }
-    if (group) isim_gfx_pop_group(alpha);
+    if (tint) {
+        /* Use the assembled crop as an alpha mask. Cover the group so fractional
+           outer edges get their coverage from the image exactly once. */
+        double clip[4];
+        isim_cg_query(2, 0, 0, clip);
+        isim_cg_set_blend(kCGBlendModeSourceIn);
+        isim_gfx_fill_rounded(clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1], 0, tint);
+    }
+    if (group) {
+        isim_gfx_pop_group(alpha);
+        isim_gfx_restore();
+    }
     return YES;
 }
 - (void)drawInRect:(CGRect)r { [self _isim_drawInRect:r tint:nil alpha:1]; }
@@ -514,6 +716,9 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
 @end
 
 /* ---------------- UIImageView ---------------- */
+@protocol IsimSwiftUIImage
+- (CGFloat)_isimRoomBelow;
+@end
 @implementation UIImageView { CADisplayLink *_animLink; double _animStart; NSInteger _isimPrefRange; }
 @dynamic adjustsImageSizeForAccessibilityContentSizeCategory;      /* UIAccessibilityExtras.m */
 /* stored + 2 so that 0 (a new view) reads as unspecified */
@@ -575,6 +780,14 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
     UIImage *i = _highlighted && _highlightedImage ? _highlightedImage : _image;
     return _preferredSymbolConfiguration && i.symbolImage ? [i imageByApplyingSymbolConfiguration:_preferredSymbolConfiguration] : i;
 }
+/* A tint can be the fallback for a layered symbol. Preserve its actual
+   palette, even with a template override or a configured UIImage. */
+- (BOOL)_isim_preservesMaterialColors {
+    /* A highlight or a reused view can change the displayed palette. */
+    UIImage *image = [self _shown];
+    return [image.symbolConfiguration _isim_renderingMode] != SYM_MODE_UNSPECIFIED &&
+           [image _isim_layerColors:self.tintColor].count != 0;
+}
 /* adjustsImageSizeForAccessibilityContentSizeCategory: larger at the accessibility text sizes (UIAccessibilityExtras.m) */
 - (CGSize)intrinsicContentSize {
     extern CGFloat isim_ui_accessibility_image_scale(UIView *);
@@ -603,6 +816,11 @@ static NSDictionary<NSString *, NSArray<UIColor *> *> *multicolor_table(void) {
         if (m == UIViewContentModeBottom || m == UIViewContentModeBottomLeft || m == UIViewContentModeBottomRight) y = b.size.height - s.height;
         if (m == UIViewContentModeLeft || m == UIViewContentModeTopLeft || m == UIViewContentModeBottomLeft) x = 0;
         if (m == UIViewContentModeRight || m == UIViewContentModeTopRight || m == UIViewContentModeBottomRight) x = b.size.width - s.width;
+        BOOL swiftUI = [self respondsToSelector:@selector(_isimRoomBelow)];
+        if (swiftUI) y -= [(id<IsimSwiftUIImage>)self _isimRoomBelow] / 2;
+        if (swiftUI || img.symbolImage) {                               /* on whole pixels of the view, halves right and down */
+            CGFloat u = isim_ui_device()->scale; x = floor(x * u + .5 + 1e-4) / u; y = floor(y * u + .5 + 1e-4) / u;
+        }
         r = CGRectMake(x, y, s.width, s.height);
     } }
     /* symbols keep their aspect even with scaleToFill (as on iOS) */

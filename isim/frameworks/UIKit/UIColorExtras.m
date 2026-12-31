@@ -4,6 +4,7 @@
 #import "UIKitPrivate.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <math.h>
 
 /* ================= pattern colours ================= */
 @interface __IsimPatternColor : UIColor
@@ -60,9 +61,29 @@ UIImage *isim_ui_pattern_image(UIColor *c) { return [c isKindOfClass:[__IsimPatt
 static char kProminence, kExposure;
 static UIColor *with_exposure(UIColor *c, CGFloat linear) { objc_setAssociatedObject(c, &kExposure, @(linear), OBJC_ASSOCIATION_RETAIN_NONATOMIC); return c; }
 
+/* Display P3 and sRGB share the D65 white point and transfer curve. Convert
+ * primaries in linear light (inverse sRGB-to-XYZ times P3-to-XYZ), preserving
+ * extended components. The renderer's clipped RGBA would lose them here. */
+static double p3_linear(double v) {
+    return fabs(v) <= 0.04045 ? v / 12.92 : copysign(pow((fabs(v) + 0.055) / 1.055, 2.4), v);
+}
+static double encode_srgb(double v) {
+    return fabs(v) <= 0.0031308 ? v * 12.92 : copysign(1.055 * pow(fabs(v), 1 / 2.4) - 0.055, v);
+}
+static void p3_to_extended_srgb(double *r, double *g, double *b) {
+    if (*r == *g && *g == *b) return;   /* preserve neutral colours exactly */
+    double lr = p3_linear(*r), lg = p3_linear(*g), lb = p3_linear(*b);
+    *r = encode_srgb( 1.224940176280560 * lr - 0.224940176280560 * lg);
+    *g = encode_srgb(-0.042056954709688 * lr + 1.042056954709688 * lg);
+    *b = encode_srgb(-0.019637554590334 * lr - 0.078636045550632 * lg + 1.098273600140966 * lb);
+}
+
 @implementation UIColor (UIColorExtras)
 - (instancetype)initWithCGColor:(CGColorRef)cg { return [UIColor colorWithCGColor:cg]; }
-- (instancetype)initWithDisplayP3Red:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a { return [self initWithRed:r green:g blue:b alpha:a]; }
+- (instancetype)initWithDisplayP3Red:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a {
+    p3_to_extended_srgb(&r, &g, &b);
+    return [self initWithRed:r green:g blue:b alpha:a];
+}
 + (UIColor *)colorWithPatternImage:(UIImage *)image {
     __IsimPatternColor *c = [[__IsimPatternColor alloc] initWithRed:0 green:0 blue:0 alpha:0];   /* plain fills draw nothing */
     c.patternImage = image;

@@ -437,6 +437,7 @@ static NSRange granularity_range(NSString *str, NSTextSelectionGranularity g, NS
     NSTextSelectionNavigation *_navigation;
     NSMutableDictionary *_providerCache;              /* attachment -> provider kept across fragment rebuilds */
     __IsimTextEngine *_engine;
+    unsigned _fontGeneration;
 }
 @synthesize textContainer = _textContainer;
 + (BOOL)supportsSecureCoding { return YES; }
@@ -489,6 +490,11 @@ static NSRange granularity_range(NSString *str, NSTextSelectionGranularity g, NS
 }
 /* lays out the document (its elements' strings, one after the other) once, and makes a fragment per element */
 - (NSArray<NSTextLayoutFragment *> *)_isimFragments {
+    unsigned generation = isim_font_generation();
+    if (_fontGeneration != generation) {
+        _fontGeneration = generation;
+        if (_fragments) [self _isimInvalidate];
+    }
     if (_fragments) return _fragments;
     NSMutableArray *out = [NSMutableArray array];
     NSTextContentManager *cm = _textContentManager;

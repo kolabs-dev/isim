@@ -324,6 +324,7 @@ struct _DayCell: View {
                 .foregroundStyle(selected ? Color.white : today ? Color.accentColor : enabled ? Color.primary : Color.secondary)
                 .frame(width: 40, height: 40)
                 .background(selected ? Color.accentColor : Color.clear, in: Circle())
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!enabled)

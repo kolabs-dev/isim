@@ -72,7 +72,7 @@ static CGFloat list_content(UIView *content, UIListContentConfiguration *cfg, NS
     if (apply) {
         CGFloat H = content.bounds.size.height, y = (H - (h + m.top + m.bottom)) / 2 + m.top;
         UILabel *tl = views[@"t"]; if (!tl) { tl = [UILabel new]; views[@"t"] = tl; [content addSubview:tl]; }
-        isim_ui_list_label(tl, atext, text, cfg.textProperties); tl.numberOfLines = cfg.textProperties.numberOfLines; tl.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment);
+        tl.textAlignment = isim_ui_list_alignment(cfg.textProperties.alignment); tl.numberOfLines = cfg.textProperties.numberOfLines; isim_ui_list_label(tl, atext, text, cfg.textProperties);
         tl.frame = CGRectMake(x, side ? y + (h - ts.height) / 2 : y, ts.width, ts.height); tl.hidden = !text.length;
         UILabel *dl = views[@"d"]; if (!dl && detail.length) { dl = [UILabel new]; views[@"d"] = dl; [content addSubview:dl]; }
         isim_ui_list_label(dl, adetail, detail, cfg.secondaryTextProperties); dl.numberOfLines = side ? 1 : 0;
@@ -551,7 +551,12 @@ static BOOL acc_leading(UICellAccessory *a) {
         else if ([a isKindOfClass:[UICellAccessoryOutlineDisclosure class]]) { sym = [self _isim_outlineState] == 2 ? @"chevron.down" : @"chevron.right"; h = 13; def = self.tintColor ?: UIColor.systemBlueColor; }
         if (sym) {
             UIImage *im = [UIImage systemImageNamed:sym]; CGSize i = im.size; double k = h / fmax(1, i.height);
-            [im _isim_drawInRect:CGRectMake(right - 12 - i.width * k + 4, (s.height - h) / 2, i.width * k, h) tint:tint ?: def alpha:1];
+            if (isim_ui_glass() && [sym hasPrefix:@"chevron."]) {               /* the symbol's own size */
+                im = [UIImage systemImageNamed:sym withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold scale:UIImageSymbolScaleSmall]];
+                i = im.size; h = i.height; k = 1;
+            }
+            CGFloat u = isim_ui_device()->scale, y = (s.height - h) / 2;
+            [im _isim_drawInRect:CGRectMake(right - 12 - i.width * k + 4, isim_ui_glass() ? ceil(y * u - .51) / u : y, i.width * k, h) tint:tint ?: def alpha:1];
         } else if ([a isKindOfClass:[UICellAccessoryPopUpMenu class]]) {
             NSString *t = popup_title((UICellAccessoryPopUpMenu *)a); UIFont *f = [UIFont systemFontOfSize:17]; CGSize ts = isim_ui_measure(t, f, 300, 1);
             UIImage *ch = [UIImage systemImageNamed:@"chevron.up.chevron.down"]; CGSize ci = ch.size; double k = 14 / fmax(1, ci.height);
@@ -689,6 +694,7 @@ static NSString *attr_key(UICollectionViewLayoutAttributes *a) {
 - (void)prepareForTransitionFromLayout:(UICollectionViewLayout *)l {}
 - (void)finalizeLayoutTransition {}
 /* isim private hooks for the collection view */
+- (BOOL)_isim_updateInsetInputs { return NO; }
 - (BOOL)_isim_setPreferredSize:(CGSize)s forAttributes:(UICollectionViewLayoutAttributes *)a { return NO; }
 - (BOOL)_isim_orthogonalSection:(NSInteger)s band:(CGRect *)band contentWidth:(CGFloat *)w { return NO; }
 - (UICollectionLayoutListConfiguration *)_isim_listConfigForSection:(NSInteger)s { return nil; }
@@ -704,6 +710,7 @@ static NSString *attr_key(UICollectionViewLayoutAttributes *a) {
     NSMutableArray *_headers, *_footers;     /* NSNull for none */
     NSMutableDictionary<NSIndexPath *, NSValue *> *_preferred;
     CGSize _content;
+    UIEdgeInsets _lastCrossInsets, _lastConditionalSafeInsets;
 }
 /* written left to right, mirrored in a right-to-left app (UIKit's flow and compositional layouts do the same) */
 - (BOOL)flipsHorizontallyInOppositeLayoutDirection { return YES; }
@@ -720,6 +727,22 @@ static NSString *attr_key(UICollectionViewLayoutAttributes *a) {
 - (void)setMinimumInteritemSpacing:(CGFloat)v { _minimumInteritemSpacing = v; [self invalidateLayout]; }
 - (void)setHeaderReferenceSize:(CGSize)s { _headerReferenceSize = s; [self invalidateLayout]; }
 - (void)setFooterReferenceSize:(CGSize)s { _footerReferenceSize = s; [self invalidateLayout]; }
+- (BOOL)_isim_updateInsetInputs {
+    UICollectionView *cv = self.collectionView;
+    /* With scrollableAxes, adjustedContentInset depends on our own content size.
+       Track the two inputs separately so fitting a row cannot invalidate itself. */
+    BOOL conditional = cv.contentInsetAdjustmentBehavior == UIScrollViewContentInsetAdjustmentScrollableAxes;
+    UIEdgeInsets inset = conditional ? cv.contentInset : cv.adjustedContentInset;
+    UIEdgeInsets safe = conditional ? cv.safeAreaInsets : UIEdgeInsetsZero;
+    /* Section inset references can distinguish opposite edges with the same total. */
+    if (_scrollDirection == UICollectionViewScrollDirectionVertical) inset.top = inset.bottom = safe.top = safe.bottom = 0;
+    else inset.left = inset.right = safe.left = safe.right = 0;
+    if (UIEdgeInsetsEqualToEdgeInsets(inset, _lastCrossInsets) &&
+        UIEdgeInsetsEqualToEdgeInsets(safe, _lastConditionalSafeInsets)) return NO;
+    _lastCrossInsets = inset;
+    _lastConditionalSafeInsets = safe;
+    return YES;
+}
 - (BOOL)_estimating { return _estimatedItemSize.width > 0 && _estimatedItemSize.height > 0; }
 - (CGSize)_sizeFor:(NSIndexPath *)ip {
     NSValue *p = _preferred[ip]; if (p && [self _estimating]) return p.CGSizeValue;
@@ -1531,7 +1554,13 @@ static NSString *pkey(NSString *kind, NSInteger s, NSInteger i) { return [NSStri
 }
 - (void)_prepareIfNeeded {
     if (!_loaded) { [self _loadCounts]; _collectionViewLayout._isim_valid = NO; }
-    if (!CGSizeEqualToSize(_lastSize, self.bounds.size)) { _lastSize = self.bounds.size; _collectionViewLayout._isim_valid = NO; if ([_collectionViewLayout respondsToSelector:@selector(_isim_forgetPreferredSizes)]) [(id)_collectionViewLayout _isim_forgetPreferredSizes]; }
+    /* The available space can change without a resize, even before the next layoutSubviews. */
+    CGSize size = self.bounds.size;
+    if ([_collectionViewLayout _isim_updateInsetInputs] || !CGSizeEqualToSize(_lastSize, size)) {
+        _lastSize = size;
+        _collectionViewLayout._isim_valid = NO;
+        if ([_collectionViewLayout respondsToSelector:@selector(_isim_forgetPreferredSizes)]) [(id)_collectionViewLayout _isim_forgetPreferredSizes];
+    }
     if (!_collectionViewLayout._isim_valid) {
         _collectionViewLayout.collectionView = self;
         [_collectionViewLayout prepareLayout];

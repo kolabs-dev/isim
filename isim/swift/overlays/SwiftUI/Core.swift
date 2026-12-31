@@ -153,7 +153,9 @@ func _typeName(_ t: Any.Type) -> String { String(describing: t) }
 @MainActor func _resolve(_ view: any View, _ ctx: _Context) -> _Node {
     let n = _resolveView(view, ctx)
     n.source = (view, ctx.path)                // the outermost view that made this node (Subviews.swift)
-    n.isRTL = ctx.environment.layoutDirection == .rightToLeft      // (laid out right to left: Graph.mirrorRTL)
+    // (laid out right to left: Graph.mirrorRTL.) The innermost view that made the node decides: in
+    // HStack { }.environment(\.layoutDirection, .rightToLeft) the stack is right to left, its place in its parent is not
+    if n.direction == nil { n.direction = ctx.environment.layoutDirection }
     return n
 }
 @MainActor private func _resolveView(_ view: any View, _ ctx: _Context) -> _Node {
@@ -300,8 +302,11 @@ public struct EnvironmentValues: CustomStringConvertible {
     public var description: String { "EnvironmentValues(\(values.count) values)" }
 }
 
+/// Any @Environment, whatever its value type.
+protocol _EnvironmentProperty {}
+
 @propertyWrapper
-public struct Environment<Value>: DynamicProperty, _DynamicProperty {
+public struct Environment<Value>: DynamicProperty, _DynamicProperty, _EnvironmentProperty {
     final class Box { var value: Value?; init() {} }
     let read: (EnvironmentValues) -> Value
     let box = Box()
@@ -338,12 +343,14 @@ struct _FontKey: EnvironmentKey { static var defaultValue: Font? { nil } }
 struct _ForegroundKey: EnvironmentKey { static var defaultValue: Color? { nil } }
 struct _TintKey: EnvironmentKey { static var defaultValue: Color? { nil } }
 struct _LineLimitKey: EnvironmentKey { static var defaultValue: (Int?, Int?) { (nil, nil) } }
-struct _MultilineAlignmentKey: EnvironmentKey { static var defaultValue: TextAlignment { .leading } }
+struct _MultilineAlignmentKey: EnvironmentKey { static var defaultValue: TextAlignment? { nil } }
+struct _ButtonTextKey: EnvironmentKey { static var defaultValue: Bool { false } }
 struct _EnabledKey: EnvironmentKey { static var defaultValue: Bool { true } }
 struct _OpenURLKey: EnvironmentKey { static var defaultValue: OpenURLAction { OpenURLAction(handler: { _ in .systemAction }) } }
 struct _DismissKey: EnvironmentKey { static var defaultValue: DismissAction { DismissAction(action: {}) } }
 struct _LocaleKey: EnvironmentKey { static var defaultValue: Locale { Locale.current } }
 struct _ListContextKey: EnvironmentKey { static var defaultValue: Bool { false } }
+struct _ToolbarContextKey: EnvironmentKey { static var defaultValue: Bool { false } }
 struct _TextFieldTraitsKey: EnvironmentKey { static var defaultValue: _TextTraits { _TextTraits() } }
 
 struct _TextTraits {
@@ -362,12 +369,19 @@ extension EnvironmentValues {
     public var openURL: OpenURLAction { get { self[_OpenURLKey.self] } set { self[_OpenURLKey.self] = newValue } }
     public var dismiss: DismissAction { get { self[_DismissKey.self] } set { self[_DismissKey.self] = newValue } }
     public var locale: Locale { get { self[_LocaleKey.self] } set { self[_LocaleKey.self] = newValue } }
-    public var multilineTextAlignment: TextAlignment { get { self[_MultilineAlignmentKey.self] } set { self[_MultilineAlignmentKey.self] = newValue } }
+    public var multilineTextAlignment: TextAlignment { get { self[_MultilineAlignmentKey.self] ?? (_buttonText ? .center : .leading) } set { self[_MultilineAlignmentKey.self] = newValue } }
+    /// a button's text is centred unless told otherwise, except beside an icon and in a list's row
+    var _buttonText: Bool { get { self[_ButtonTextKey.self] } set { self[_ButtonTextKey.self] = newValue } }
     public var lineLimit: Int? { get { self[_LineLimitKey.self].1 } set { self[_LineLimitKey.self] = (nil, newValue) } }
     var _foreground: Color? { get { self[_ForegroundKey.self] } set { self[_ForegroundKey.self] = newValue } }
+    /// the colour of text and symbols that have none of their own: over a material a little of it shows through
+    var _ink: Color { _foreground ?? (backgroundMaterial != nil && _isimGlassLook ? ._primaryOnMaterial : .primary) }
     var _tint: Color? { get { self[_TintKey.self] } set { self[_TintKey.self] = newValue } }
     var _lineRange: (Int?, Int?) { get { self[_LineLimitKey.self] } set { self[_LineLimitKey.self] = newValue } }
     var _inList: Bool { get { self[_ListContextKey.self] } set { self[_ListContextKey.self] = newValue } }
+    var _inToolbar: Bool { get { self[_ToolbarContextKey.self] } set { self[_ToolbarContextKey.self] = newValue } }
+    /// What a button without a style draws its label in: the accent colour, but the label colour in an iOS 26 bar.
+    var _plainAccent: Color { _isimGlassLook && _inToolbar ? ._onBarGlass : .accentColor }
     var _textTraits: _TextTraits { get { self[_TextFieldTraitsKey.self] } set { self[_TextFieldTraitsKey.self] = newValue } }
 }
 

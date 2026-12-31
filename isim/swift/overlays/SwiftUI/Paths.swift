@@ -129,7 +129,7 @@ public struct Path: Equatable, LosslessStringConvertible, @unchecked Sendable {
         let r = rect.standardized
         let rx = min(max(0, cornerSize.width), r.width / 2), ry = min(max(0, cornerSize.height), r.height / 2)
         let c = CGSize(width: rx, height: ry)
-        _addRoundedRect(r, tl: c, tr: c, br: c, bl: c, transform: transform)
+        _addRoundedRect(r, tl: c, tr: c, br: c, bl: c, style: style, transform: transform)
     }
     public mutating func addRoundedRect(in rect: CGRect, cornerRadii: RectangleCornerRadii, style: RoundedCornerStyle = .continuous, transform: CGAffineTransform = .identity) {
         let r = rect.standardized
@@ -139,32 +139,47 @@ public struct Path: Equatable, LosslessStringConvertible, @unchecked Sendable {
         var f: CGFloat = 1
         for (sum, len) in [(top, r.width), (bottom, r.width), (left, r.height), (right, r.height)] where sum > len && sum > 0 { f = min(f, len / sum) }
         func s(_ v: CGFloat) -> CGSize { CGSize(width: max(0, v * f), height: max(0, v * f)) }
-        _addRoundedRect(r, tl: s(cornerRadii.topLeading), tr: s(cornerRadii.topTrailing), br: s(cornerRadii.bottomTrailing), bl: s(cornerRadii.bottomLeading), transform: transform)
+        _addRoundedRect(r, tl: s(cornerRadii.topLeading), tr: s(cornerRadii.topTrailing), br: s(cornerRadii.bottomTrailing), bl: s(cornerRadii.bottomLeading), style: style, transform: transform)
     }
-    mutating func _addRoundedRect(_ r: CGRect, tl: CGSize, tr: CGSize, br: CGSize, bl: CGSize, transform: CGAffineTransform) {
-        let k: CGFloat = 0.5522847498
+    mutating func _addRoundedRect(_ r: CGRect, tl: CGSize, tr: CGSize, br: CGSize, bl: CGSize, style: RoundedCornerStyle, transform: CGAffineTransform) {
+        let k: CGFloat = 0.5522847498, reach: CGFloat = 1.528665
         var p = Path()
-        p.elements.append(.move(to: CGPoint(x: r.minX + tl.width, y: r.minY)))
-        p.elements.append(.line(to: CGPoint(x: r.maxX - tr.width, y: r.minY)))
-        if tr.width > 0 || tr.height > 0 {
-            p.elements.append(.curve(to: CGPoint(x: r.maxX, y: r.minY + tr.height), control1: CGPoint(x: r.maxX - tr.width + tr.width * k, y: r.minY),
-                                     control2: CGPoint(x: r.maxX, y: r.minY + tr.height - tr.height * k)))
+        // How much of iOS's continuous corner fits an edge `along` it: 1 all of it, which starts 1.528665 radii from the corner,
+        // 0 none, a circle. Each edge has its own room, so a capsule eases into its long edges. As the renderer's corner_to does.
+        func ease(_ c: CGSize, _ along: CGFloat) -> CGFloat {
+            style == .continuous && c.width > 0 && c.width == c.height ? max(0, min(1, (along / 2 / c.width - 1) / (reach - 1))) : 0
         }
-        p.elements.append(.line(to: CGPoint(x: r.maxX, y: r.maxY - br.height)))
-        if br.width > 0 || br.height > 0 {
-            p.elements.append(.curve(to: CGPoint(x: r.maxX - br.width, y: r.maxY), control1: CGPoint(x: r.maxX, y: r.maxY - br.height + br.height * k),
-                                     control2: CGPoint(x: r.maxX - br.width + br.width * k, y: r.maxY)))
+        // half a corner of radius 1, from the edge to the middle: along the edge and away from it, from the corner itself
+        func half(_ e: CGFloat) -> [CGPoint] {
+            let round: [(CGFloat, CGFloat)] = [(1, 0), (0.873986, 0), (0.748665, 0.023890), (0.669934, 0.056031), (0.631494, 0.070396), (0.374777, 0.171965)]
+            let eased: [(CGFloat, CGFloat)] = [(reach, 0), (1.516034, 0), (0.880241, 0), (0.743689, 0.047456), (0.631494, 0.074911), (0.372824, 0.169059)]
+            return zip(round, eased).map { CGPoint(x: $0.0 + ($1.0 - $0.0) * e, y: $0.1 + ($1.1 - $0.1) * e) }
         }
-        p.elements.append(.line(to: CGPoint(x: r.minX + bl.width, y: r.maxY)))
-        if bl.width > 0 || bl.height > 0 {
-            p.elements.append(.curve(to: CGPoint(x: r.minX, y: r.maxY - bl.height), control1: CGPoint(x: r.minX + bl.width - bl.width * k, y: r.maxY),
-                                     control2: CGPoint(x: r.minX, y: r.maxY - bl.height + bl.height * k)))
+        // the corner at (kx, ky), entered along u and left along v
+        func corner(_ kx: CGFloat, _ ky: CGFloat, _ ux: CGFloat, _ uy: CGFloat, _ vx: CGFloat, _ vy: CGFloat, _ size: CGSize) {
+            let ru = ux != 0 ? size.width : size.height, rv = ux != 0 ? size.height : size.width
+            let eu = ease(size, ux != 0 ? r.width : r.height), ev = ease(size, ux != 0 ? r.height : r.width)
+            func at(_ s: CGFloat, _ t: CGFloat) -> CGPoint { CGPoint(x: kx + s * ux + t * vx, y: ky + s * uy + t * vy) }
+            guard eu > 0 || ev > 0 else {
+                p.elements.append(.line(to: at(-ru, 0)))
+                if ru > 0 || rv > 0 { p.elements.append(.curve(to: at(0, rv), control1: at(-ru + ru * k, 0), control2: at(0, rv - rv * k))) }
+                return
+            }
+            let a = half(eu), b = half(ev)
+            func on(_ i: Int) -> CGPoint { at(-a[i].x * ru, a[i].y * ru) }
+            func off(_ i: Int) -> CGPoint { at(-b[i].y * ru, b[i].x * ru) }
+            p.elements.append(.line(to: on(0)))
+            p.elements.append(.curve(to: on(3), control1: on(1), control2: on(2)))
+            p.elements.append(.line(to: on(4)))
+            p.elements.append(.curve(to: off(4), control1: on(5), control2: off(5)))
+            p.elements.append(.line(to: off(3)))
+            p.elements.append(.curve(to: off(0), control1: off(2), control2: off(1)))
         }
-        p.elements.append(.line(to: CGPoint(x: r.minX, y: r.minY + tl.height)))
-        if tl.width > 0 || tl.height > 0 {
-            p.elements.append(.curve(to: CGPoint(x: r.minX + tl.width, y: r.minY), control1: CGPoint(x: r.minX, y: r.minY + tl.height - tl.height * k),
-                                     control2: CGPoint(x: r.minX + tl.width - tl.width * k, y: r.minY)))
-        }
+        p.elements.append(.move(to: CGPoint(x: r.minX + tl.width * (1 + (reach - 1) * ease(tl, r.width)), y: r.minY)))
+        corner(r.maxX, r.minY, 1, 0, 0, 1, tr)
+        corner(r.maxX, r.maxY, 0, 1, -1, 0, br)
+        corner(r.minX, r.maxY, -1, 0, 0, -1, bl)
+        corner(r.minX, r.minY, 0, -1, 1, 0, tl)
         p.elements.append(.closeSubpath)
         addPath(p, transform: transform)
     }

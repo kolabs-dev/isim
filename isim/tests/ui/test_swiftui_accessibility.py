@@ -5,7 +5,7 @@ elements, not drawn), a linked group (its elements follow each other), @Accessib
 direct touch actions."""
 import re
 
-from isimtest import screen_frames
+from isimtest import rgb, screen_frames
 
 
 def spoken(app):
@@ -53,7 +53,6 @@ def test_swiftui_accessibility(launch):
     app.send("voiceover down")
     app.wait_log(r'VoiceOver: "Origin"')
 
-    els = None
     app.send("voiceover off")
     app.send("voiceover on")
     app.wait_log(r"VoiceOver on")
@@ -72,11 +71,16 @@ def test_swiftui_accessibility(launch):
     app.wait_log(r"^ax volume 6$")
 
     focus("focus-note", "Focus note, Button")                               # @AccessibilityFocusState
+    # The traversal above already focused and left Note. Wait for this activation
+    # to speak it before focusing Feed, or the pending focus can steal the scroll.
+    focused_true = app.count(r"^ax note focused true$")
+    spoke_note = app.count(r'VoiceOver: "Note"')
+    focused_false = app.count(r"^ax note focused false$")
     app.send("voiceover activate")
-    app.wait_log(r"^ax note focused true$")
-    app.wait_log(r'VoiceOver: "Note"')
+    app.wait_log(r"^ax note focused true$", count=focused_true + 1)
+    app.wait_log(r'VoiceOver: "Note"', count=spoke_note + 1)
     focus("feed", "Feed")
-    app.wait_log(r"^ax note focused false$")
+    app.wait_log(r"^ax note focused false$", count=focused_false + 1)
     app.send("voiceover scroll down")                                         # accessibilityScrollAction
     app.wait_log(r"^ax scroll top$")
     app.send("voiceover scroll up")
@@ -99,7 +103,6 @@ def test_swiftui_accessibility_not_drawn(launch):
     f = screen_frames(tree)
     shot = app.screenshot()
     x, y, w, h = f["chart"]
-    from isimtest import rgb
     c = rgb(shot, int(x + 20), int(y + h / 2))
     assert c[0] > 200 and c[2] < 80, f"the chart is drawn, its synthetic children are not: {c}"
     assert app.quit() == 0

@@ -6,16 +6,56 @@ import isim_host
 
 // MARK: - Paint
 
-struct _Stop { var color: UIColor; var location: Double }
+struct _Stop {
+    var color: UIColor
+    var location: Double
+    var perceptualTexture = false
+    var sourceStops: [_Stop]?
+}
 /// A shape style resolved for a rect, in that rect's coordinates.
 enum _Paint {
     case color(UIColor)
     case linear([_Stop], CGPoint, CGPoint, extend: Int)
     case radial([_Stop], CGPoint, CGFloat, CGFloat, matrix: CGAffineTransform?, extend: Int)
-    case conic([_Stop], CGPoint, Double, Double)
+    case conic([_Stop], CGPoint, Double, Double, stretch: CGFloat = 1)      // stretch: down, from the center
     case image(UIImage, origin: CGPoint, source: CGRect, scale: CGFloat)
 }
 
+/// SwiftUI blends premultiplied colors: towards a clear stop a color only fades, whatever color the clear one has.
+/// The renderer blends the components on their own, so stops of different opacity get the colors between them.
+func _premultiplied(_ s: [_Stop]) -> [_Stop] {
+    var out: [_Stop] = []
+    for (i, stop) in s.enumerated() {
+        if i > 0 {
+            let a = _rgbaOf(s[i - 1].color), b = _rgbaOf(stop.color)
+            func at(_ t: Double) -> _Stop {
+                let alpha = a[3] + (b[3] - a[3]) * t
+                func c(_ k: Int) -> CGFloat { alpha > 0 ? (a[k] * a[3] * (1 - t) + b[k] * b[3] * t) / alpha : a[k] }
+                return _Stop(color: UIColor(red: c(0), green: c(1), blue: c(2), alpha: alpha), location: s[i - 1].location + (stop.location - s[i - 1].location) * t)
+            }
+            if a[3] != b[3], a[0] != b[0] || a[1] != b[1] || a[2] != b[2] {
+                if b[3] == 0 { out.append(_Stop(color: UIColor(red: a[0], green: a[1], blue: a[2], alpha: 0), location: stop.location)) }
+                else if a[3] == 0 { out.append(_Stop(color: UIColor(red: b[0], green: b[1], blue: b[2], alpha: 0), location: s[i - 1].location)) }
+                else {
+                    // A straight blend misses the premultiplied channel by at most |Δalpha Δchannel|/4.
+                    // The color fraction u(t) changes fastest near a nearly clear stop.
+                    let delta = max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
+                    func subdivide(_ t0: Double, _ u0: Double, _ t1: Double, _ u1: Double, _ depth: Int) {
+                        let da = abs(a[3] - b[3]) * (t1 - t0)
+                        guard depth > 0, da > 1.0 / 255, da * delta * (u1 - u0) > 1.0 / 255 else { return }
+                        let t = (t0 + t1) / 2, u = b[3] * t / (a[3] * (1 - t) + b[3] * t)
+                        subdivide(t0, u0, t, u, depth - 1)
+                        out.append(at(t))
+                        subdivide(t, u, t1, u1, depth - 1)
+                    }
+                    subdivide(0, 0, 1, 1, 8)
+                }
+            }
+        }
+        out.append(stop)
+    }
+    return out
+}
 /// Shape styles that paint more than a color (gradients, image paint).
 protocol _PaintStyle {
     @MainActor func _paint(in rect: CGRect, _ env: EnvironmentValues) -> _Paint
@@ -52,18 +92,29 @@ extension BackgroundStyle: _ColorFallback {
 /// foregroundColor(_:) further in wins).
 final class _ForegroundPaintBox { let style: any ShapeStyle; let fallback: Color?; init(_ s: any ShapeStyle, _ f: Color?) { style = s; fallback = f } }
 struct _ForegroundPaintKey: EnvironmentKey { static var defaultValue: _ForegroundPaintBox? { nil } }
+// A color chosen as foreground is paint, even when it happens to match the control tint.
+struct _ExplicitForegroundKey: EnvironmentKey { static var defaultValue: Color? { nil } }
 extension EnvironmentValues {
     var _foregroundPaint: _ForegroundPaintBox? { get { self[_ForegroundPaintKey.self] } set { self[_ForegroundPaintKey.self] = newValue } }
+    var _hasExplicitForeground: Bool {
+        guard let color = self[_ExplicitForegroundKey.self] else { return false }
+        return color == _foreground
+    }
+    mutating func _setControlForeground(_ color: Color) {
+        _foreground = color
+        _foregroundPaint = nil
+        self[_ExplicitForegroundKey.self] = nil
+    }
 }
-/// For foregroundStyle(_:): records styles that are more than a color.
 @MainActor func _recordForeground(_ style: any ShapeStyle, _ env: inout EnvironmentValues) {
     var s = style
     while let a = s as? AnyShapeStyle { s = a.base }
+    env[_ExplicitForegroundKey.self] = s as? Color
     env._foregroundPaint = s is _PaintStyle ? _ForegroundPaintBox(s, env._foreground) : nil
 }
 @MainActor func _foregroundStyle(_ env: EnvironmentValues) -> any ShapeStyle {
     if let b = env._foregroundPaint, b.fallback == env._foreground { return b.style }
-    return env._foreground ?? .primary
+    return env._ink
 }
 
 @MainActor func _unwrapStyle(_ style: any ShapeStyle, _ env: EnvironmentValues) -> any ShapeStyle {
@@ -123,9 +174,13 @@ public struct _ShapeView<Content: Shape, Style: ShapeStyle>: View, _PrimitiveVie
     }
     func _makeNode(_ ctx: _Context) -> _Node {
         let env = ctx.environment
-        var stroke: StrokeStyle?
+        var stroke: StrokeStyle?, strokeKind: _ShapeKind?
         var makePath: (CGRect) -> Path = { [shape] r in shape.path(in: r) }
-        if let s = shape as? _StrokeInfo { stroke = s._strokeStyle; makePath = { r in s._basePath(in: r) } }
+        if let s = shape as? _StrokeInfo {
+            stroke = s._strokeStyle
+            strokeKind = s._strokeKind
+            makePath = { r in s._basePath(in: r) }
+        }
         let resolved = _unwrapStyle(style, env)
         if let m = resolved as? Material {
             return _MaterialNode(path: ctx.path, kind: (shape as? _ShapeInfo)?._kind ?? .rect, material: m)
@@ -156,7 +211,8 @@ public struct _ShapeView<Content: Shape, Style: ShapeStyle>: View, _PrimitiveVie
             }
             return n
         }
-        return _PathNode(path: ctx.path, ops: { r in [_DrawOp(path: makePath(r), paint: _resolvePaint(resolved, in: r, env), stroke: stroke, eoFill: eo)] })
+        return _PathNode(path: ctx.path, ops: { r in [_DrawOp(path: makePath(r), paint: _resolvePaint(resolved, in: r, env),
+                                                            stroke: stroke, eoFill: eo, strokeKind: strokeKind)] })
     }
 }
 /// How far a ContainerRelativeShape is inset (nil: the shape is not one; strokes of one count too).
@@ -189,6 +245,7 @@ struct _DrawOp {
     var stroke: StrokeStyle?
     var eoFill = false
     var alpha = 1.0
+    var strokeKind: _ShapeKind?
 }
 
 /// A node drawn with draw operations computed for its frame (shapes, gradients).
@@ -243,14 +300,47 @@ func _setStrokeStyle(_ s: StrokeStyle) {
         isim_path_set_line_style(Int32(s.lineCap.rawValue), Int32(s.lineJoin.rawValue), s.miterLimit, d.baseAddress, Int32(dash.count), s.dashPhase)
     }
 }
+/// A built-in stroke uses layer coverage on both sides of its path. On the
+/// private host bridge a negative width centres the stroke, while a positive
+/// width is an inside CALayer border with a hard outer clip.
+private func _drawLayerStroke(_ op: _DrawOp) -> Bool {
+    guard let kind = op.strokeKind, let style = op.stroke, case .color(let ink) = op.paint,
+          style.dash.isEmpty, style.lineJoin == .miter, style.miterLimit >= 2,
+          style.lineWidth > 0, style.lineWidth.isFinite else { return false }
+    let rect = op.path.boundingRect, width = style.lineWidth, half = width / 2
+    // Use the same clamped corner radius as the corresponding layer fill.
+    // _strokeKind already excludes unequal corner radii.
+    let radius = _radius(kind, rect.size)
+    guard rect.width > width, rect.height > width, let m = UIGraphicsGetCurrentContext()?.ctm else { return false }
+    // A layer's square outer edge snaps to whole pixels. Keep an aligned
+    // rectangular stroke centred on its path, and use vectors for ellipses,
+    // tiny details and nonuniform transforms.
+    if radius <= 0 {
+        guard m.b != 0 || m.c != 0 else { return false }
+    } else {
+        guard m.b == 0, m.c == 0, abs(m.a) == abs(m.d),
+              (radius - half) * abs(m.a) >= 1 else { return false }
+    }
+    var rgba = _rgbaOf(ink)
+    rgba[3] *= op.alpha
+    if rgba[3] <= 0 { return true }
+    let previous = isim_gfx_corner_curve(_cornerCurve(kind) == .continuous ? 1 : 0)
+    rgba.withUnsafeBufferPointer { p in
+        isim_gfx_stroke_rounded(rect.minX, rect.minY, rect.width, rect.height, radius, -width, p.baseAddress)
+    }
+    isim_gfx_corner_curve(previous)
+    return true
+}
 /// Draws one operation in the current graphics state.
 func _draw(_ op: _DrawOp) {
     if op.path.isEmpty { return }
     isim_gfx_save()
-    _hostPath(op.path)
-    isim_path_set_fill_rule(op.eoFill ? 1 : 0)
     if let s = op.stroke { _setStrokeStyle(s) }
-    _paintCurrentPath(op.paint, mode: op.stroke == nil ? 0 : 1, lineWidth: op.stroke?.lineWidth ?? 0, alpha: op.alpha, bounds: op.path.boundingRect)
+    if !_drawLayerStroke(op) {
+        _hostPath(op.path)
+        isim_path_set_fill_rule(op.eoFill ? 1 : 0)
+        _paintCurrentPath(op.paint, mode: op.stroke == nil ? 0 : 1, lineWidth: op.stroke?.lineWidth ?? 0, alpha: op.alpha, bounds: op.path.boundingRect)
+    }
     isim_path_begin()
     isim_gfx_restore()
 }
@@ -268,7 +358,17 @@ func _paintCurrentPath(_ paint: _Paint, mode: Int, lineWidth: CGFloat, alpha: Do
         return (locs, rgba)
     }
     func gradient(_ kind: Int32, _ geom: [Double], _ s: [_Stop], extend: Int32, matrix: CGAffineTransform?) {
-        let (locs, rgba) = stops(s)
+        // Bits 0–1 are the extend mode and bit 2 tags perceptual samples.
+        // Higher bits count the original stops appended after the vector
+        // fallback. Both arrays include these stops in their normal length.
+        var extend = s.first?.perceptualTexture == true && extend == 1 ? Int32(5) : extend
+        var (locs, rgba) = stops(_premultiplied(s))
+        if extend == 5, mode != 1, alpha > 0.875, let source = s.first?.sourceStops {
+            let (positions, colors) = stops(source)
+            extend |= Int32(positions.count) << 3
+            locs.append(contentsOf: positions)
+            rgba.append(contentsOf: colors)
+        }
         let m: [Double]? = matrix.map { [$0.a, $0.b, $0.c, $0.d, $0.tx, $0.ty] }
         geom.withUnsafeBufferPointer { g in locs.withUnsafeBufferPointer { l in rgba.withUnsafeBufferPointer { c in
             if let m {
@@ -291,7 +391,8 @@ func _paintCurrentPath(_ paint: _Paint, mode: Int, lineWidth: CGFloat, alpha: Do
         }
     case .linear(let s, let a, let b, let ext): gradient(0, [a.x, a.y, b.x, b.y], s, extend: Int32(ext), matrix: nil)
     case .radial(let s, let c, let r0, let r1, let m, let ext): gradient(1, [c.x, c.y, r0, c.x, c.y, r1], s, extend: Int32(ext), matrix: m)
-    case .conic(let s, let c, let a0, let a1): gradient(2, [c.x, c.y, a0, a1], s, extend: 1, matrix: nil)
+    case .conic(let s, let c, let a0, let a1, let k):
+        gradient(2, [c.x, c.y, a0, a1], s, extend: 1, matrix: k == 1 ? nil : CGAffineTransform(a: 1, b: 0, c: 0, d: k, tx: 0, ty: c.y * (1 - k)))
     case .image(let img, let origin, let source, let scale):
         // tiles of the image (or of its source rect, in unit coordinates) clipped to the path; strokes are not drawn
         let size = img.size

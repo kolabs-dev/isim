@@ -400,7 +400,7 @@ static NSArray *unwrapped(UIViewController *vc) {
     [self.view bringSubviewToFront:_dim];
     [self.view bringSubviewToFront:sv]; [self.view bringSubviewToFront:pv];
     for (UIView *v in @[pv ?: [UIView new], sv ?: [UIView new]]) {
-        v.layer.shadowColor = UIColor.blackColor.CGColor; v.layer.shadowOpacity = over ? 0.25 : 0; v.layer.shadowRadius = 12; v.layer.shadowOffset = CGSizeZero;
+        v.layer.shadowColor = UIColor.blackColor.CGColor; v.layer.shadowOpacity = over ? 0.25 : 0; v.layer.shadowRadius = 6; v.layer.shadowOffset = CGSizeZero;
     }
     _separator.hidden = over || hidden; _separator2.hidden = over || hidden || !triple(self) || !two;
     _separator.frame = CGRectMake(triple(self) && !two ? swd : pw, 0, 0.5, H);

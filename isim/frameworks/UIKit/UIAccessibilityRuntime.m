@@ -67,6 +67,34 @@ NSComparisonResult UIContentSizeCategoryCompareToCategory(UIContentSizeCategory 
     NSInteger x = category_index(a), y = category_index(b); return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame;
 }
 
+/* Size and leading of each text style per category, in points (Human Interface Guidelines, Typography, iOS Dynamic
+   Type sizes; the headline's 51 at 47 pt and caption 1's 27 at 22 pt as measured on an iPhone with iOS 27.3.1). Only the
+   leading's excess over the font's line height, which is negative at large sizes, is added, between lines. */
+static const unsigned char style_metrics[11][12][2] = {
+    { {31,38}, {32,39}, {33,40}, {34,41}, {36,43}, {38,46}, {40,48}, {44,52}, {48,57}, {52,61}, {56,66}, {60,70} },   /* large title */
+    { {25,31}, {26,32}, {27,33}, {28,34}, {30,37}, {32,39}, {34,41}, {38,46}, {43,51}, {48,57}, {53,62}, {58,68} },   /* title 1 */
+    { {19,24}, {20,25}, {21,26}, {22,28}, {24,30}, {26,32}, {28,34}, {34,41}, {39,47}, {44,52}, {50,59}, {56,66} },   /* title 2 */
+    { {17,22}, {18,23}, {19,24}, {20,25}, {22,28}, {24,30}, {26,32}, {31,38}, {37,44}, {43,51}, {49,58}, {55,65} },   /* title 3 */
+    { {14,19}, {15,20}, {16,21}, {17,22}, {19,24}, {21,26}, {23,29}, {28,34}, {33,40}, {40,48}, {47,51}, {53,62} },   /* headline */
+    { {14,19}, {15,20}, {16,21}, {17,22}, {19,24}, {21,26}, {23,29}, {28,34}, {33,40}, {40,48}, {47,56}, {53,62} },   /* body */
+    { {13,18}, {14,19}, {15,20}, {16,21}, {18,23}, {20,25}, {22,28}, {26,32}, {32,39}, {38,46}, {44,52}, {51,60} },   /* callout */
+    { {12,16}, {13,18}, {14,19}, {15,20}, {17,22}, {19,24}, {21,28}, {25,31}, {30,37}, {36,43}, {42,50}, {49,58} },   /* subhead */
+    { {12,16}, {12,16}, {12,16}, {13,18}, {15,20}, {17,22}, {19,24}, {23,29}, {27,33}, {33,40}, {38,46}, {44,52} },   /* footnote */
+    { {11,13}, {11,13}, {11,13}, {12,16}, {14,19}, {16,21}, {18,23}, {22,27}, {26,32}, {32,39}, {37,44}, {43,51} },   /* caption 1 */
+    { {11,13}, {11,13}, {11,13}, {11,13}, {13,18}, {15,20}, {17,22}, {20,25}, {24,30}, {29,35}, {34,41}, {40,48} },   /* caption 2 */
+};
+static const unsigned char *metrics_for_style(NSString *style, NSInteger category) {
+    static NSArray *styles;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        styles = @[UIFontTextStyleLargeTitle, UIFontTextStyleTitle1, UIFontTextStyleTitle2, UIFontTextStyleTitle3, UIFontTextStyleHeadline,
+                   UIFontTextStyleBody, UIFontTextStyleCallout, UIFontTextStyleSubheadline, UIFontTextStyleFootnote,
+                   UIFontTextStyleCaption1, UIFontTextStyleCaption2];
+    });
+    NSUInteger i = style ? [styles indexOfObject:style] : NSNotFound;
+    return i == NSNotFound ? NULL : style_metrics[i][category];
+}
+
 extern NSDictionary *isim_global_preferences(void);
 static BOOL env_flag(const char *name) { const char *v = getenv(name); return v && *v && strcmp(v, "0"); }
 static BOOL pref(NSString *key, const char *env) { return [isim_global_preferences()[key] boolValue] || (env && env_flag(env)); }
@@ -79,6 +107,22 @@ static NSString *settings_category(void) {
 }
 NSString *isim_ui_content_size_category(void) { return settings_category(); }
 CGFloat isim_ui_content_size_multiplier(void) { return body_sizes[category_index(settings_category())] / 17.0; }
+/* a text style's font size, in a category (nil: the current one); the extra large titles scale with the body text (adapted) */
+CGFloat isim_ui_text_style_size(NSString *style, NSString *category) {
+    NSInteger c = category_index(category ?: settings_category());
+    const unsigned char *m = metrics_for_style(style, c);
+    CGFloat large = [style isEqualToString:UIFontTextStyleExtraLargeTitle] ? 48 : [style isEqualToString:UIFontTextStyleExtraLargeTitle2] ? 40 : 17;
+    return m ? m[0] : round(large * body_sizes[c] / 17.0);
+}
+/* the space between lines that a text style's published leading adds to its font's line height; 0 for a size of its own */
+CGFloat isim_ui_text_style_leading(NSString *style, CGFloat size, CGFloat line_height) {
+    if (!isim_ui_glass()) return 0;
+    for (NSInteger c = 0; style && c < 12; c++) {
+        const unsigned char *m = metrics_for_style(style, c);
+        if (m && m[0] == size) return m[1] - line_height;
+    }
+    return 0;
+}
 /* readableContentGuide's maximum width per category: iOS's widths for the standard categories; the accessibility
    categories scale the Large width with the body text size (adapted) */
 CGFloat isim_ui_readable_width(NSString *category) {
@@ -116,6 +160,16 @@ void isim_ui_font_set_text_style(UIFont *f, NSString *style) { if (f) objc_setAs
 static NSString *font_style(UIFont *f) { return f ? objc_getAssociatedObject(f, &k_style) : nil; }
 NSString *isim_ui_font_text_style(UIFont *f) { return font_style(f); }
 
+/* Attributed strings coalesce equal fonts. Runs can match today yet have
+   different text styles, base fonts or point-size caps on the next change. */
+BOOL isim_ui_font_same_scaling(UIFont *a, UIFont *b) {
+    NSString *sa = font_style(a), *sb = font_style(b);
+    if (sa != sb && ![sa isEqualToString:sb]) return NO;
+    if (!sa) return YES;
+    NSArray *ba = objc_getAssociatedObject(a, &k_base), *bb = objc_getAssociatedObject(b, &k_base);
+    return ba == bb || [ba isEqualToArray:bb];
+}
+
 /* UITraitCollection's preferredContentSizeCategory, accessibilityContrast, legibilityWeight: UITraits.m */
 @implementation UIApplication (UIContentSizeCategory)
 - (UIContentSizeCategory)preferredContentSizeCategory { return settings_category(); }
@@ -125,7 +179,7 @@ NSString *isim_ui_font_text_style(UIFont *f) { return font_style(f); }
     UIFont *f = [self preferredFontForTextStyle:style];
     NSString *c = t ? t.preferredContentSizeCategory : nil;
     if (!c || [c isEqualToString:UIContentSizeCategoryUnspecified] || [c isEqualToString:settings_category()]) return f;
-    UIFont *g = [f fontWithSize:round(f.pointSize / isim_ui_content_size_multiplier() * body_sizes[category_index(c)] / 17.0)];
+    UIFont *g = [f fontWithSize:isim_ui_text_style_size(style, c)];
     isim_ui_font_set_text_style(g, style);
     return g;
 }
@@ -140,18 +194,24 @@ static char k_adjusts;
 + (UIFontMetrics *)defaultMetrics { return [[self alloc] initForTextStyle:UIFontTextStyleBody]; }
 + (instancetype)metricsForTextStyle:(UIFontTextStyle)s { return [[self alloc] initForTextStyle:s]; }
 - (instancetype)initForTextStyle:(UIFontTextStyle)s { if ((self = [super init])) _style = [s copy] ?: UIFontTextStyleBody; return self; }
-- (CGFloat)_factorFor:(NSString *)c { if ([c isEqualToString:UIContentSizeCategoryUnspecified]) c = nil; return body_sizes[category_index(c ?: settings_category())] / 17.0; }
+- (CGFloat)_factorFor:(NSString *)c {
+    if ([c isEqualToString:UIContentSizeCategoryUnspecified]) c = nil;
+    return isim_ui_text_style_size(_style, c) / isim_ui_text_style_size(_style, UIContentSizeCategoryLarge);
+}
 - (UIFont *)scaledFontForFont:(UIFont *)f { return [self scaledFontForFont:f maximumPointSize:0]; }
 - (UIFont *)scaledFontForFont:(UIFont *)f maximumPointSize:(CGFloat)max {
-    CGFloat s = round(f.pointSize * [self _factorFor:nil]);
+    return [self scaledFontForFont:f maximumPointSize:max compatibleWithTraitCollection:nil];
+}
+- (UIFont *)scaledFontForFont:(UIFont *)f compatibleWithTraitCollection:(UITraitCollection *)t {
+    return [self scaledFontForFont:f maximumPointSize:0 compatibleWithTraitCollection:t];
+}
+- (UIFont *)scaledFontForFont:(UIFont *)f maximumPointSize:(CGFloat)max compatibleWithTraitCollection:(UITraitCollection *)t {
+    CGFloat s = round(f.pointSize * [self _factorFor:t.preferredContentSizeCategory]);
     if (max > 0) s = MIN(s, max);
     UIFont *g = [f fontWithSize:s];
     isim_ui_font_set_text_style(g, _style);
     objc_setAssociatedObject(g, &k_base, @[f, @(max)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return g;
-}
-- (UIFont *)scaledFontForFont:(UIFont *)f compatibleWithTraitCollection:(UITraitCollection *)t {
-    return [f fontWithSize:round(f.pointSize * [self _factorFor:t.preferredContentSizeCategory])];
 }
 - (CGFloat)scaledValueForValue:(CGFloat)v { return v * [self _factorFor:nil]; }
 - (CGFloat)scaledValueForValue:(CGFloat)v compatibleWithTraitCollection:(UITraitCollection *)t { return v * [self _factorFor:t.preferredContentSizeCategory]; }
@@ -162,12 +222,12 @@ static UIFont *refreshed_font(UIFont *f) {
     if (!style) return nil;
     NSArray *base = objc_getAssociatedObject(f, &k_base);
     if (base) return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:base[0] maximumPointSize:[base[1] doubleValue]];
-    UIFont *g = [UIFont preferredFontForTextStyle:style];
-    return f.pointSize == g.pointSize && f._isim_weight == g._isim_weight ? nil : g;
+    return [f _isim_refreshedWithPreferredFont:[UIFont preferredFontForTextStyle:style]];
 }
 static void adjust_fonts(UIView *v) {
     BOOL adjusts = [v respondsToSelector:@selector(adjustsFontForContentSizeCategory)] && [(id)v adjustsFontForContentSizeCategory];
-    if (adjusts && [v respondsToSelector:@selector(font)]) {
+    if (adjusts && [v isKindOfClass:[UILabel class]]) [(UILabel *)v _isim_mapFonts:^(UIFont *f) { return refreshed_font(f); }];
+    else if (adjusts && [v respondsToSelector:@selector(font)]) {
         UIFont *g = refreshed_font([(id)v font]);
         if (g) { [(id)v setFont:g]; [v invalidateIntrinsicContentSize]; [v setNeedsLayout]; }
     }
@@ -281,7 +341,7 @@ static NSString *default_value(id e) {
     if ([e isKindOfClass:[UISlider class]]) { UISlider *s = e; double f = s.maximumValue > s.minimumValue ? (s.value - s.minimumValue) / (s.maximumValue - s.minimumValue) : 0; return [NSString stringWithFormat:@"%.0f%%", f * 100]; }
     if ([e isKindOfClass:[UITextField class]]) return ((UITextField *)e).text;
     if ([e isKindOfClass:[UITextView class]]) return ((UITextView *)e).text;
-    if ([e isKindOfClass:[UISegmentedControl class]]) { UISegmentedControl *s = e; return s.selectedSegmentIndex >= 0 ? [s titleForSegmentAtIndex:(NSUInteger)s.selectedSegmentIndex] : nil; }
+    if ([e isKindOfClass:[UISegmentedControl class]]) { UISegmentedControl *s = e; return s.selectedSegmentIndex >= 0 && !s.momentary ? [s titleForSegmentAtIndex:(NSUInteger)s.selectedSegmentIndex] : nil; }
     return nil;
 }
 static UIAccessibilityTraits effective_traits(id e) {
@@ -311,6 +371,53 @@ static BOOL is_element(id e) {
     return [super accessibilityFrame];
 }
 @end
+/* SwiftUI buttons and toggles are semantic elements, independent of the UIKit controls used to
+   draw them. Keep one element per control across layout passes. Read its geometry, state and
+   actions from the control so scrolling, transforms and value changes take effect immediately. */
+@interface __IsimSwiftUIControlElement : UIAccessibilityElement
+@end
+@implementation __IsimSwiftUIControlElement
+- (CGRect)accessibilityFrame { return [self.accessibilityContainer accessibilityFrame]; }
+- (CGRect)accessibilityFrameInContainerSpace { return ((UIView *)self.accessibilityContainer).bounds; }
+- (CGPoint)accessibilityActivationPoint { return [self.accessibilityContainer accessibilityActivationPoint]; }
+- (NSString *)accessibilityLabel { return [self.accessibilityContainer accessibilityLabel]; }
+- (NSString *)accessibilityValue { id v = self.accessibilityContainer; return [v accessibilityValue] ?: default_value(v); }
+- (NSString *)accessibilityHint { return [self.accessibilityContainer accessibilityHint]; }
+- (UIAccessibilityTraits)accessibilityTraits { return effective_traits(self.accessibilityContainer); }
+- (BOOL)accessibilityRespondsToUserInteraction { return [self.accessibilityContainer accessibilityRespondsToUserInteraction]; }
+- (NSArray *)accessibilityCustomActions { return [self.accessibilityContainer accessibilityCustomActions]; }
+- (BOOL)accessibilityActivate {
+    UIControl *v = self.accessibilityContainer;
+    if (!v.enabled || v.accessibilityElementsHidden) return NO;
+    BOOL (^action)(void) = objc_getAssociatedObject(v, &k_act_handler);
+    return (action && action()) || [v accessibilityActivate];
+}
+- (BOOL)accessibilityElementIsFocused { return [self.accessibilityContainer accessibilityElementIsFocused]; }
+@end
+
+static __IsimSwiftUIControlElement *control_element(id v) {
+    if (!v) return nil;
+    NSArray *elements = objc_getAssociatedObject(v, &k_elements);
+    return elements.count == 1 && [elements.firstObject isKindOfClass:__IsimSwiftUIControlElement.class] ? elements.firstObject : nil;
+}
+NSString *isim_ui_accessibility_identifier(id e) {
+    return control_element(e).accessibilityIdentifier ?: ([e respondsToSelector:@selector(accessibilityIdentifier)] ? [e accessibilityIdentifier] : nil);
+}
+@implementation UIControl (IsimSwiftUIAccessibility)
+- (void)_isim_setSwiftUIAccessibilityIdentifier:(NSString *)identifier {
+    __IsimSwiftUIControlElement *element = control_element(self);
+    if (!element) {
+        // The control is the container even when no identifier was requested. An
+        // explicit accessibility container supplied by a custom control takes priority.
+        if (self.accessibilityElements) { self.accessibilityIdentifier = identifier; return; }
+        element = [[__IsimSwiftUIControlElement alloc] initWithAccessibilityContainer:self];
+        self.accessibilityElements = @[element];
+        self.isAccessibilityElement = NO;
+    }
+    element.accessibilityIdentifier = identifier;
+}
+@end
+
 @implementation UIAccessibilityCustomAction { NSAttributedString *_isimAttributedName; }
 @synthesize image = _image, category = _category;
 - (instancetype)initWithName:(NSString *)n target:(id)t selector:(SEL)s { if ((self = [super init])) { _name = [n copy]; _target = t; _selector = s; } return self; }
@@ -368,7 +475,11 @@ static NSArray *flatten_groups(NSArray *g) {
 static NSArray *collect(id node, BOOL top) {
     if ([node isKindOfClass:[UIView class]] && !visible(node)) return @[];
     if (!top && [node accessibilityElementsHidden]) return @[];
-    NSArray *explicitElems = [node accessibilityElements];
+    /* Track the backing control internally: it owns the action, rotor and focus handlers.
+       Expose the stable semantic element to accessibility clients and focus notifications. */
+    __IsimSwiftUIControlElement *control = control_element(node);
+    if (control && ![node shouldGroupAccessibilityChildren]) return is_element(control) ? @[node] : @[];
+    NSArray *explicitElems = control ? nil : [node accessibilityElements];
     if (explicitElems) {
         NSMutableArray *g = [NSMutableArray array];
         for (id e in explicitElems) {
@@ -501,7 +612,7 @@ NSString *isim_ui_accessibility_description(id e, BOOL withHint) {
     return s;
 }
 NSString *isim_ui_accessibility_dump(UIView *v) {
-    if (!is_element(v)) return nil;
+    if (!is_element(control_element(v) ?: (id)v)) return nil;
     NSString *d = isim_ui_accessibility_description(v, NO);
     return d.length ? d : nil;
 }
@@ -548,7 +659,7 @@ static __weak id vo_focus;
 static __strong id vo_focus_strong __attribute__((unused));      /* non-view elements (UIAccessibilityElement) are owned by their containers */
 static BOOL vo_was_running;
 
-id isim_ui_voiceover_focus(void) { return vo_focus; }
+id isim_ui_voiceover_focus(void) { id e = vo_focus; return control_element(e) ?: e; }
 @implementation NSObject (UIAccessibilityFocusState)
 - (BOOL)accessibilityElementIsFocused { return UIAccessibilityIsVoiceOverRunning() && vo_focus == self; }
 @end
@@ -568,6 +679,7 @@ static void draw_cursor(void) {
     isim_ui_set_needs_display();
 }
 static void focus(id e, BOOL announce) {
+    if ([e isKindOfClass:__IsimSwiftUIControlElement.class]) e = [e accessibilityContainer];
     id old = vo_focus;
     if (old && old != e) {
         [old accessibilityElementDidLoseFocus];
@@ -579,7 +691,7 @@ static void focus(id e, BOOL announce) {
         [e accessibilityElementDidBecomeFocused];
         void (^h)(BOOL) = objc_getAssociatedObject(e, &k_focus_handler);
         if (h) h(YES);
-        [NSNotificationCenter.defaultCenter postNotificationName:UIAccessibilityElementFocusedNotification object:nil userInfo:@{ UIAccessibilityFocusedElementKey: e }];
+        [NSNotificationCenter.defaultCenter postNotificationName:UIAccessibilityElementFocusedNotification object:nil userInfo:@{ UIAccessibilityFocusedElementKey: control_element(e) ?: e }];
     }
     draw_cursor();
     if (e && announce) speak(isim_ui_accessibility_description(e, YES));
@@ -982,7 +1094,7 @@ void isim_ui_voiceover_command(NSString *c) {
         id found = nil;
         for (id e in isim_ui_accessibility_elements()) {
             for (id x = e; x && !found; x = [x isKindOfClass:[UIView class]] ? [(UIView *)x superview] : [x respondsToSelector:@selector(accessibilityContainer)] ? [x accessibilityContainer] : nil)
-                if ([[x accessibilityIdentifier] isEqualToString:ident]) found = e;
+                if ([isim_ui_accessibility_identifier(x) isEqualToString:ident]) found = e;
             if (found) break;
         }
         if (found) focus(found, YES); else NSLog(@"isim: VoiceOver focus: no element %@", ident);

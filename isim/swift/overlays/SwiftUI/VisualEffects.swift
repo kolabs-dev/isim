@@ -88,6 +88,53 @@ func _vfxSpec(_ ops: [_VFXOp]) -> [Double]? {
     return v
 }
 
+/// Semantic secondary ink and dividers pick up the material's colour.
+/// Keep literal paint and original artwork intact.
+@MainActor func _secondaryVibrancy(_ color: UIColor?, _ env: EnvironmentValues) -> [Double]? {
+    guard color === UIColor.secondaryLabel, var spec = _materialVibrancy(env, divider: false) else { return nil }
+    // Text may contain intrinsic colour glyphs alongside the tinted glyphs.
+    // Record the resolved ink as RGB8, with a leading byte marking it present.
+    spec[30] = _rgba(.secondary, env).prefix(3).reduce(1) { $0 * 256 + ($1 * 255).rounded() }
+    return spec
+}
+
+/// Approximate the material's foreground response with separate luma and
+/// chroma gains. Use the source's opacity only to recover mask coverage.
+@MainActor func _materialVibrancy(_ env: EnvironmentValues, divider: Bool) -> [Double]? {
+    guard _isimGlassLook, let style = env.backgroundMaterial?.style,
+          style == .systemMaterial || style == .systemThinMaterial,
+          env.isEnabled, env.colorSchemeContrast == .standard, !env.accessibilityReduceTransparency,
+          !UIAccessibility.isDarkerSystemColorsEnabled, !UIAccessibility.isReduceTransparencyEnabled else { return nil }
+    let dark = env.colorScheme == .dark
+    let chroma, luminance, lift, opacity: Double
+    if divider {
+        // The same separator response applies to both material weights.
+        chroma = dark ? 5.0 / 3 : 1.75
+        luminance = dark ? 2.0 / 3 : 0.7
+        lift = dark ? 0.30 : 0.04
+        opacity = dark ? 0.6 : 0.29       // _dividerColor
+    } else {
+        let thin = style == .systemThinMaterial
+        chroma = thin ? (dark ? 1 : 1.1) : (dark ? 1.5 : 2)
+        luminance = thin ? 1 : (dark ? 1.0 / 3 : 0.5)
+        lift = thin ? (dark ? 0.42 : -0.35) : (dark ? 0.565 : 0.04)
+        opacity = 0.6                     // secondaryLabel
+    }
+    let (r, g, b) = _ColorMatrix.lum
+    var v = [Double](repeating: 0, count: 32)
+    for channel in 0..<3 {
+        let i = channel * 5
+        v[i] = r * (luminance - chroma)
+        v[i + 1] = g * (luminance - chroma)
+        v[i + 2] = b * (luminance - chroma)
+        v[i + channel] += chroma
+        v[i + 4] = lift
+    }
+    v[18] = 1 / opacity
+    v[29] = 2                   // backdrop RGB, foreground alpha
+    return v
+}
+
 @MainActor func _setVFX(_ v: UIView, _ spec: [Double]?) {
     if let s = spec { s.withUnsafeBufferPointer { v._isim_setVisualEffect($0.baseAddress) } } else { v._isim_setVisualEffect(nil) }
 }
@@ -217,8 +264,7 @@ final class _AlphaMaskNode: _WrapperNode {
     override func place(_ rect: CGRect) {
         frame = rect
         child.place(CGRect(origin: .zero, size: rect.size))
-        let s = mask.sizeThatFits(_Proposal(width: rect.width, height: rect.height))
-        mask.place(_align(CGSize(width: min(s.width, rect.width), height: min(s.height, rect.height)), in: CGRect(origin: .zero, size: rect.size), alignment))
+        mask.place(_align(_sizeIn(rect.size, mask), in: CGRect(origin: .zero, size: rect.size), alignment))
     }
     override func mountView(_ g: _Graph) -> UIView { g.view(viewKey) { _PassthroughView() } }
     override func mountChildren(_ g: _Graph, in view: UIView) {
@@ -394,7 +440,7 @@ extension View {
     while let x = s, !(x is UIScrollView) { s = x.superview }
     guard let sv = s as? UIScrollView, let sup = v.superview, let f0 = (v as? _SUIGeometryEffectView)?.layoutFrame else { return 0 }
     let f = sup.convert(f0, to: sv)
-    let vis = sv.bounds
+    let vis = sv.bounds.inset(by: sv._barInsets)
     let vertical = axis.map { $0 == .vertical } ?? (sv.contentSize.height > sv.bounds.height + 0.5 || sv.contentSize.width <= sv.bounds.width + 0.5)
     let (lo, hi, vlo, vhi) = vertical ? (f.minY, f.maxY, vis.minY, vis.maxY) : (f.minX, f.maxX, vis.minX, vis.maxX)
     let len = max(1, hi - lo)
@@ -523,7 +569,7 @@ final class _SUIGeometryEffectView: _PassthroughViewBase {
                 while let x = s, !(x is UIScrollView) { s = x.superview }
                 guard let sv = s as? UIScrollView else { return sup.convert(layoutFrame, to: nil) }
                 let r = sup.convert(layoutFrame, to: sv)
-                return r.offsetBy(dx: -sv.bounds.minX, dy: -sv.bounds.minY)
+                return r.offsetBy(dx: -sv.bounds.minX, dy: -sv.bounds.minY - sv._barInsets.top)
             }
             return sup.convert(layoutFrame, to: nil)
         @unknown default: return sup.convert(layoutFrame, to: nil)
@@ -613,7 +659,7 @@ extension View {
                 var s: UIView? = v.superview
                 while let x = s, !(x is UIScrollView) { s = x.superview }
                 guard let sv = s, v.bounds.width > 0, v.bounds.height > 0 else { return nil }
-                let f = v.convert(v.bounds, to: sv).intersection(sv.bounds)
+                let f = v.convert(v.bounds, to: sv).intersection(sv.bounds.inset(by: (sv as? UIScrollView)?._barInsets ?? .zero))
                 let frac = f.isNull ? 0 : (f.width * f.height) / (v.bounds.width * v.bounds.height)
                 return frac >= threshold - 1e-6
             } changed: { old, new in if let o = old as? Bool, let n = new as? Bool, o != n { action(n) } }

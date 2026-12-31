@@ -778,6 +778,7 @@ struct _TableBody: View {
                 c.label.font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 if sorted { Image(systemName: first?.order == .reverse ? "chevron.down" : "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(c.comparator == nil || sort == nil)

@@ -1,8 +1,7 @@
 // isim SwiftUI: modal presentations — sheet, fullScreenCover, alert, confirmationDialog — on UIKit
 // (page sheets with swipe-to-dismiss, full-screen covers, UIAlertController alerts and action sheets).
 // Sheet content gets the presenter's environment (environment objects, tint, ...) and a `dismiss` that
-// closes it; it updates when the presenter's state changes. Not implemented: detents (sheets are large),
-// popovers (shown as sheets), text fields inside alerts.
+// closes it. It updates when the presenter's state changes.
 import UIKit
 
 /// Hosts presented SwiftUI content; tells the presenter when UIKit dismissed it (swipe down).
@@ -21,9 +20,24 @@ final class _SUIPresentedHostingController: UIHostingController<AnyView> {
     var controller: UIViewController?
     var popoverDelegate: _PopoverAdaptation?
     var zoomSource: CGRect?
-    let transition = _PresentationTransition()
-    let sheetConfig = _SheetConfig()          // presentationDetents & co (Navigation+More.swift)
+    var transition = _PresentationTransition()
+    var sheetConfig = _SheetConfig()          // presentationDetents & co (Navigation+More.swift)
     var lastContentID: AnyHashable?
+
+    /// Before new content is presented: what the previous content asked for (detents, a zoom, ...) is not the new
+    /// content's. New objects, as the previous content can still render, into its own, while it leaves.
+    func reset() { transition = _PresentationTransition(); sheetConfig = _SheetConfig(); zoomSource = nil }
+
+    // Modifiers resolve inside out. Close an outgoing sheet or alert before another
+    // modifier can attach its new controller to the one that's about to disappear.
+    func schedule(in graph: _Graph, showing: Bool, replacing: Bool = false, _ action: @escaping () -> Void) {
+        guard !graph.measuring else { return }
+        // After dismissals, replace existing items before a new alert can land on the outgoing item.
+        if !showing {
+            if controller != nil { graph.dismissals.insert(action, at: 0) }
+        } else if replacing { graph.postRender.insert(action, at: 0) }
+        else { graph.postRender.append(action) }
+    }
 }
 
 @MainActor func _topController(from view: UIView?) -> UIViewController? {
@@ -31,6 +45,15 @@ final class _SUIPresentedHostingController: UIHostingController<AnyView> {
     var top = window?.rootViewController
     while let p = top?.presentedViewController { top = p }
     return top
+}
+
+private extension _SheetConfig {
+    // Only the floating card uses the system material. UIKit resolves the detent on
+    // every drag and resize, including custom detents that reach the full width.
+    var usesMaterial: Bool {
+        guard let sheet = phoneSheet, background == nil, !UIAccessibility.isReduceTransparencyEnabled else { return false }
+        return sheet.frameOfPresentedViewInContainerView.minX > 0
+    }
 }
 
 /// Environment carried into presented content.
@@ -43,7 +66,32 @@ struct _PresentedContent<Content: View>: View, _PrimitiveView {
         var env = environment
         env.dismiss = DismissAction(action: dismiss)
         env.isPresented = true
+        env._inToolbar = false
+        env[_ToolbarDefaults.self]?.restore(in: &env)
         env.colorScheme = ctx.environment.colorScheme
+        let top = ctx.graph.safeArea.top
+        defer { ctx.graph.safeArea.top = top }
+        if let sheet = env._sheetConfig, sheet.phoneSheet != nil {
+            // Bars start below a visible handle. The root's ordinary safe-area layout stays centred.
+            let grabber = sheet.showsGrabber, locked = sheet.dismissDisabled, material = sheet.usesMaterial
+            env.backgroundMaterial = material ? .regular : nil
+            if grabber { ctx.graph.safeArea.top = max(16, top) }
+            if ctx.graph.measuring {
+                env._sheetConfig = nil
+            } else {
+                // A different branch can remove a modifier entirely. Collect this pass's
+                // preferences from defaults, retaining UIKit's unbound detent selection.
+                sheet.detents = nil; sheet.selection = nil; sheet.indicator = .automatic
+                sheet.background = nil; sheet.cornerRadius = nil; sheet.dismissDisabled = false
+                sheet.backgroundInteraction = false; sheet.undimmedUpThrough = nil
+                ctx.graph.postRender.append { [weak sheet, weak graph = ctx.graph] in
+                    guard let sheet else { return }
+                    if locked && !sheet.dismissDisabled { sheet.phoneSheet?.presentedViewController.isModalInPresentation = false }
+                    sheet.updatePhoneSheet()
+                    if grabber != sheet.showsGrabber || material != sheet.usesMaterial { graph?.invalidate() }
+                }
+            }
+        }
         return _resolve(content, _Context(graph: ctx.graph, path: ctx.path, environment: env, nav: nil))
     }
 }
@@ -105,32 +153,44 @@ extension View {
             g.usedKeys.insert(skey)
             let state = (g.storage[skey] as? _PresentationStateBox)?.state ?? _PresentationState()
             g.storage[skey] = _PresentationStateBox(state)
-            var env = ctx.environment
-            env._sheetConfig = fullScreen ? nil : state.sheetConfig
-            env._presentationTransition = state.transition
+            let environment = ctx.environment
             var node = _resolve(c, ctx.child("pr"))
             if popover != nil { node = _PresentationAnchorNode(path: ctx.path + "/anchor", child: node) }   // the popover's source view
             let anchorKey = node.viewKey
-            g.postRender.append { [weak g] in
-                let wrapped = { AnyView(_PresentedContent(environment: env, dismiss: { setPresented(false) }, content: content())) }
+            let replacing = state.controller != nil && state.lastContentID != id
+            state.schedule(in: g, showing: isPresented, replacing: replacing) { [weak g] in
+                let shown = state.lastContentID == id ? state.controller as? _SUIPresentedHostingController : nil
+                if isPresented, shown == nil { state.reset() }
+                let config = state.sheetConfig, transition = state.transition
+                // content that was replaced can no longer close what took its place
+                let close = { [weak state] in if state?.sheetConfig === config { setPresented(false) } }
+                let wrapped = {
+                    var env = environment
+                    env._sheetConfig = fullScreen ? nil : config
+                    env._presentationTransition = transition
+                    return AnyView(_PresentedContent(environment: env, dismiss: close, content: content()))
+                }
                 if isPresented {
-                    if let hc = state.controller as? _SUIPresentedHostingController, state.lastContentID == id {
+                    if let hc = shown {
                         // presenter state changed: refresh the content
-                        hc.rootView = state.sheetConfig.custom ? AnyView(_DetentSheet(config: state.sheetConfig, content: { wrapped() }, dismiss: { setPresented(false) })) : wrapped()
+                        hc.rootView = config.custom ? AnyView(_DetentSheet(config: config, content: { wrapped() }, dismiss: close)) : wrapped()
                     } else {
-                        if let old = state.controller { old.dismiss(animated: false, completion: nil) }
+                        if let old = state.controller {
+                            // Replacing the item must not clear the replacement's binding or leave its predecessor underneath.
+                            (old as? _SUIPresentedHostingController)?.onUIKitDismiss = nil
+                            old.presentingViewController?.dismiss(animated: false, completion: nil)
+                        }
                         let hc = _SUIPresentedHostingController(rootView: wrapped())
                         hc.modalPresentationStyle = fullScreen ? .fullScreen : .pageSheet
-                        state.transition.kind = .push
                         if let pop = popover, let source = g?.views[anchorKey] {      // popover: anchored, sized to its content
                             _preparePopover(hc, state, pop, source: source, from: g?.hostView)
-                        } else if !fullScreen {        // detents other than .large: isim's own card (Navigation+More.swift)
-                            if !_prepareDetentSheet(hc, state.sheetConfig, from: g?.hostView, content: { wrapped() }, dismiss: { setPresented(false) }) {
-                                _applySizing(hc, state.sheetConfig)          // presentationSizing (iPad)
+                        } else if !fullScreen {        // page sheet or custom detent card (Navigation+More.swift)
+                            if !_prepareDetentSheet(hc, config, from: g?.hostView, content: { wrapped() }, dismiss: close) {
+                                _applySizing(hc, config)          // presentationSizing (iPad)
                             }
                         } else { _prepareZoomCover(hc, state, from: g?.hostView) }
-                        hc.onUIKitDismiss = { [weak state] in
-                            guard let state, state.controller != nil else { return }
+                        hc.onUIKitDismiss = { [weak state, weak hc] in
+                            guard let state, let hc, state.controller === hc else { return }
                             state.controller = nil
                             setPresented(false); onDismiss?()
                         }
@@ -143,8 +203,8 @@ extension View {
                     state.controller = nil
                     (hc as? _SUIPresentedHostingController)?.onUIKitDismiss = nil
                     if state.zoomSource != nil, case .zoom(let key) = state.transition.kind, let src = _ZoomSources.views[key]?.view, src.window != nil {
-                        _zoomOut(hc.view, to: src.convert(src.bounds, to: nil)) { hc.dismiss(animated: false, completion: nil) }
-                    } else { hc.dismiss(animated: true, completion: nil) }
+                        _zoomOut(hc, to: src.convert(src.bounds, to: nil))
+                    } else { hc.presentingViewController?.dismiss(animated: true, completion: nil) }   // this level, even if a child is leaving
                     state.zoomSource = nil
                     onDismiss?()
                 }
@@ -200,6 +260,23 @@ extension View {
         _alert(titleVisibility == .visible ? Text(title) : nil, isPresented: isPresented, style: .actionSheet, actions: actions(), message: message())
     }
 
+    public func confirmationDialog<A: View, T>(_ titleKey: LocalizedStringKey, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A) -> some View {
+        _alert(titleVisibility == .visible ? Text(titleKey) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: nil as EmptyView?)
+    }
+    @_disfavoredOverload public func confirmationDialog<S: StringProtocol, A: View, T>(_ title: S, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A) -> some View {
+        _alert(titleVisibility == .visible ? Text(title) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: nil as EmptyView?)
+    }
+    public func confirmationDialog<A: View, M: View, T>(_ titleKey: LocalizedStringKey, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A, @ViewBuilder message: (T) -> M) -> some View {
+        _alert(titleVisibility == .visible ? Text(titleKey) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: data.map(message))
+    }
+    @_disfavoredOverload public func confirmationDialog<S: StringProtocol, A: View, M: View, T>(_ title: S, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A, @ViewBuilder message: (T) -> M) -> some View {
+        _alert(titleVisibility == .visible ? Text(title) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: data.map(message))
+    }
+
     func _alert<A: View, M: View>(_ title: Text?, isPresented: Binding<Bool>, style: UIAlertController.Style, actions: A?, message: M?) -> some View {
         _modify { ctx, c in
             let skey = ctx.path + "#alert"
@@ -208,7 +285,7 @@ extension View {
             let state = (g.storage[skey] as? _PresentationStateBox)?.state ?? _PresentationState()
             g.storage[skey] = _PresentationStateBox(state)
             let node = _resolve(c, ctx.child("al"))
-            let want = isPresented.wrappedValue
+            let want = isPresented.wrappedValue && actions != nil
             // buttons and message text, evaluated like any view content (localized, with the environment)
             var buttons: [(String, ButtonRole?, () -> Void)] = []
             var fields: [_TextFieldNode] = []
@@ -221,8 +298,11 @@ extension View {
                 if let message { messageText = _collectText(_resolve(message, ctx.child("alert-message"))).joined(separator: "\n") }
             }
             let titleString = title.map { $0.string }
-            g.postRender.append { [weak g] in
-                if want, state.controller == nil {
+            // Only recover an alert detached by this update (e.g. replacing its host item).
+            // A leaving sheet can still render after its own alert was dismissed with it.
+            let wasPresented = state.controller?.presentingViewController != nil
+            state.schedule(in: g, showing: want) { [weak g] in
+                if want, state.controller == nil || (wasPresented && state.controller?.presentingViewController == nil) {
                     let ac = UIAlertController(title: titleString, message: messageText, preferredStyle: style)
                     for f in fields {                  // TextField / SecureField in the actions: the alert's text fields
                         ac.addTextField { tf in

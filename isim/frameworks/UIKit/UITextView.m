@@ -34,6 +34,7 @@ NSNotificationName const UITextViewTextDidEndEditingNotification = @"UITextViewT
     NSMutableArray<NSTextAttachmentViewProvider *> *_placedProviders;
     __IsimTextEngine *_secureEngine; NSString *_secureText;
     CGFloat _measuredWidth;
+    unsigned _fontGeneration;
     NSArray<NSTextCheckingResult *> *_items; NSString *_itemsText; UIDataDetectorTypes _itemsTypes;
 }
 @dynamic supportsAdaptiveImageGlyph;                         /* (IsimAdaptiveImageGlyph) */
@@ -107,6 +108,14 @@ NSNotificationName const UITextViewTextDidEndEditingNotification = @"UITextViewT
     [self _isim_tvChanged];
 }
 - (__IsimTextEngine *)_isim_tvEngine {
+    unsigned generation = isim_font_generation();
+    if (_fontGeneration != generation) {
+        _fontGeneration = generation;
+        _secureEngine = nil;
+        _measuredWidth = -1;  /* remeasure the scroll extent in layout, outside hit tests */
+        if (!self.scrollEnabled) [self invalidateIntrinsicContentSize];
+        [self setNeedsLayout];
+    }
     CGFloat w = [self _isim_tvContainerWidthFor:self.bounds.size.width];
     if (_tc.widthTracksTextView && fabs(_tc.size.width - w) > 0.01) _tc.size = CGSizeMake(w, CGFLOAT_MAX);
     if (_secureTextEntry) {                                       /* bullets */
@@ -274,8 +283,8 @@ NSNotificationName const UITextViewTextDidEndEditingNotification = @"UITextViewT
 }
 - (void)_isim_tvUpdateContent {
     CGFloat w = self.bounds.size.width;
-    _measuredWidth = w;
     CGFloat h = [self _isim_tvTextHeight] + _textContainerInset.top + _textContainerInset.bottom;
+    _measuredWidth = w;
     self.contentSize = CGSizeMake(w, ceil(h));
 }
 - (void)_isim_tvChanged {
@@ -289,7 +298,7 @@ NSNotificationName const UITextViewTextDidEndEditingNotification = @"UITextViewT
    solver must not scroll synchronously, which would re-enter layout through scroll observers) */
 - (void)layoutSubviews {
     [super layoutSubviews];
-    if (self.bounds.size.width != _measuredWidth) [self _isim_tvUpdateContent];
+    if (self.bounds.size.width != _measuredWidth || _fontGeneration != isim_font_generation()) [self _isim_tvUpdateContent];
     if (!_tk1 && _tlm) [_tlm.textViewportLayoutController layoutViewport];
 }
 - (void)setContentOffset:(CGPoint)o {

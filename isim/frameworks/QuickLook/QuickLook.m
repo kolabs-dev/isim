@@ -240,7 +240,7 @@ static long long file_size(NSURL *url) { NSData *d = [NSData dataWithContentsOfF
             }];
             UIImageView *iv = [[UIImageView alloc] initWithImage:img];
             iv.accessibilityIdentifier = [NSString stringWithFormat:@"ql-pdf-page-%lu", (unsigned long)i + 1];
-            iv.layer.shadowOpacity = 0.15; iv.layer.shadowRadius = 4; iv.layer.shadowOffset = CGSizeMake(0, 1);
+            iv.layer.shadowOpacity = 0.15; iv.layer.shadowRadius = 2; iv.layer.shadowOffset = CGSizeMake(0, 1);
             [_content addSubview:iv];
         }
         [_scroll addSubview:_content];

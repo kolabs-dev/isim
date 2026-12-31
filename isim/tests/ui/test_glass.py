@@ -93,20 +93,22 @@ def test_glass_tint(launch, os_version):
 
 
 def test_glass_ios27_edge(launch):
-    """iOS 27's refresh: a darkened edge inside the glass's rim (iOS 26 has none)"""
+    """The early iOS 27 preset darkens the inner edge. The measured 27.3.1 rim already includes it."""
     edges = {}
-    for v in ("26.0", "27.0"):
+    for v in ("26.0", "27.0", "27.3.1"):
         app = launch("HelloGlass", os_version=v)
         app.wait_log(r"^glass ready$")
         app.wait_still()
         c = app.wait_for(id="circle0")
-        img = app.screenshot(f"edge{v[:2]}")
+        img = app.screenshot(f"edge{v}")
         cx, cy = c.x + c.w / 2, c.y + c.h / 2
         # just inside the bottom rim (the top one is lit), against the middle of the circle
         edges[v] = (sum(rgb(img, cx, c.y + c.h - 3)), sum(rgb(img, cx, cy + 10)))
         assert app.quit() == 0
+    measured = edges["27.3.1"][1] - edges["27.3.1"][0]
     d26 = edges["26.0"][1] - edges["26.0"][0]
     d27 = edges["27.0"][1] - edges["27.0"][0]
+    assert d27 > measured + 15, f"27.3.1 should not double-shade the rim: {edges}"
     assert d27 > d26 + 15, f"iOS 27's edge is darker than the body, more than iOS 26's: {edges}"
 
 
@@ -120,9 +122,9 @@ def test_liquid_glass_settings(launch, device_data, os_version):
     if os_version.startswith("27"):
         dev.wait_tap_id("settings-appearance")
         dev.wait_tap_id("settings-liquid-glass")
-        slider = dev.wait_for(label=r"^Clear, Tinted$")                # the list row: Clear, the slider, Tinted
+        slider = dev.wait_for(id="settings-glass-slider", type="slider")
         y = slider.y + slider.h / 2
-        dev.drag(slider.x + slider.w / 2, y, slider.x + slider.w - 60, y)
+        dev.drag(slider.x + slider.w / 2, y, slider.x + slider.w - 5, y)
     else:
         dev.wait_tap_id("settings-display")
         dev.wait_tap_id("settings-liquid-glass")

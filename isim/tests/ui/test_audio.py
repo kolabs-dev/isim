@@ -130,7 +130,8 @@ def test_audio_now_playing(launch):
     dev.wait_log(r"isim shell: Now Playing Test Tone — isim \(Audio\) 0\.0/30\.0 s rate 1")
     dev.wait_tap_id("speak")                                       # the app is up
     dev.send("controlcenter")
-    cc = dev.wait_dump(r"id=cc-nowplaying text=Test Tone — isim").string
+    # The shell prints the title before the three buttons. Wait through the last button.
+    cc = dev.wait_dump(r"(?s)id=cc-nowplaying text=Test Tone — isim.*?id=cc-np-next").string
     dev.screenshot("control-center-now-playing")
     dev.tap_id("cc-np-play")                                        # playing: the button pauses
     dev.wait_log(r"HelloAudio: remote pause")

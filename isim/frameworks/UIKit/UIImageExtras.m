@@ -7,6 +7,7 @@
 
 @interface UIImage (IsimCopy)
 - (UIImage *)_copy;
+- (BOOL)_isim_hasSymbolMetrics;
 @end
 
 static char kInsets, kBaseline;
@@ -47,17 +48,40 @@ void isim_ui_image_copy_extras(UIImage *from, UIImage *to) {
     for (UIImage *f in a.images) [frames addObject:[f resizableImageWithCapInsets:caps resizingMode:m]];
     return [UIImage animatedImageWithImages:frames duration:d];
 }
-- (UIEdgeInsets)alignmentRectInsets { NSValue *v = objc_getAssociatedObject(self, &kInsets); return v ? v.UIEdgeInsetsValue : UIEdgeInsetsZero; }
+/* A symbol aligns like its font. The ascent and descent round separately
+   around the image baseline, even when the ink extends past either edge.
+   Without a measured baseline, centre the image in that same line box. */
+static UIEdgeInsets symbol_alignment(UIImage *image, CGFloat *baseline) {
+    CGFloat pt = image.symbolConfiguration._isim_pointSize, px = image.scale;
+    UIFont *font = [UIFont systemFontOfSize:pt > 0 ? pt : 17];
+    CGFloat ascent = round(font.ascender * px), descent = -round(font.descender * px);
+    CGFloat height = round(image.size.height * px);
+    CGFloat below = [image _isim_hasSymbolMetrics] ? round(image._isim_symbolBaseline * px) : round((height - ascent + descent) / 2);
+    if (baseline) *baseline = below / px;
+    return UIEdgeInsetsMake((height - below - ascent) / px, 0, (below - descent) / px, 0);
+}
+- (UIEdgeInsets)alignmentRectInsets {
+    NSValue *v = objc_getAssociatedObject(self, &kInsets);
+    if (v) return v.UIEdgeInsetsValue;
+    if (!self.isSymbolImage || !isim_ui_glass()) return UIEdgeInsetsZero;
+    return symbol_alignment(self, NULL);
+}
 - (UIImage *)imageWithAlignmentRectInsets:(UIEdgeInsets)insets {
     UIImage *i = [self _copy];
     objc_setAssociatedObject(i, &kInsets, [NSValue valueWithUIEdgeInsets:insets], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return i;
 }
-/* symbols have their font's baseline (the descent at their point size); other images none until given one */
+/* Use the symbol baseline when known, estimating from the font otherwise. */
 - (NSNumber *)_isimBaseline {
     NSNumber *b = objc_getAssociatedObject(self, &kBaseline);
     if (b) return [b isKindOfClass:[NSNull class]] ? nil : b;
+    if ([self _isim_hasSymbolMetrics]) return @(self._isim_symbolBaseline);
     if (self.isSymbolImage) {
+        if (isim_ui_glass()) {
+            CGFloat baseline;
+            symbol_alignment(self, &baseline);
+            return @(baseline);
+        }
         CGFloat pt = self.size.height > 0 ? self.size.height : 17;
         return @(round(-[UIFont systemFontOfSize:pt].descender * 0.5 * 2) / 2);
     }

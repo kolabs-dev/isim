@@ -36,10 +36,20 @@ extension View {
         }
     }
 }
+/// A SwiftUI control may host one virtual accessibility element. Its attached modifiers,
+/// focus binding and rotor entries belong to that control, ahead of its visual label.
+@MainActor private func _axElementHost(_ view: UIView) -> Bool {
+    if view.isAccessibilityElement { return true }
+    guard view._usesSwiftUIControlElement, !view.shouldGroupAccessibilityChildren, !view.accessibilityElementsHidden,
+          let elements = view.accessibilityElements, elements.count == 1,
+          let element = elements[0] as? UIAccessibilityElement else { return false }
+    return element.isAccessibilityElement && element.accessibilityContainer as? UIView === view
+}
+
 /// A view's accessibility element: itself, or the first view inside it that is one (else itself).
 @MainActor func _axTargetView(_ v: UIView) -> UIView {
     func find(_ x: UIView) -> UIView? {
-        if x.isAccessibilityElement { return x }
+        if _axElementHost(x) { return x }
         for s in x.subviews { if let f = find(s) { return f } }
         return nil
     }
@@ -560,8 +570,8 @@ final class _AXRotorTargets {
 }
 /// The accessibility element of a view: itself, or the first element inside it.
 @MainActor func _axElement(_ v: UIView) -> NSObject {
-    if v.isAccessibilityElement { return v }
-    for s in v.subviews where !s.isHidden { let e = _axElement(s); if e !== s || s.isAccessibilityElement { return e } }
+    if _axElementHost(v) { return v }
+    for s in v.subviews where !s.isHidden { let e = _axElement(s); if e !== s || _axElementHost(s) { return e } }
     return v
 }
 extension View {

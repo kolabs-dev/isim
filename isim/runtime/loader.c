@@ -30,6 +30,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -97,18 +98,70 @@ static uint32_t main_sdk;
 uint32_t isim_main_executable_sdk(void) { return main_sdk; }
 const char *isim_sysroot(void) { return sysroot; }   /* --root (XCUITest launches apps with the same root) */
 
-static const struct shim dyld_table[];
-static const size_t dyld_table_count;
-const struct shim *host_lib_lookup(const struct host_lib *lib, const char *name) {
-    for (size_t i = 0; i < lib->count; i++)
-        if (!strcmp(lib->table[i].name, name)) { if (lib->load) lib->load(); return &lib->table[i]; }
-    if (lib == &host_libsystem)            /* libdyld lives inside the libSystem umbrella on Darwin */
-        for (size_t i = 0; i < dyld_table_count; i++) if (!strcmp(dyld_table[i].name, name)) return &dyld_table[i];
-    if (lib == &host_libsystem) {
-        const struct shim *s = host_lib_lookup(&host_commoncrypto, name);
-        return s ? s : host_lib_lookup(&host_libsystem_os, name);
+/* libSystem re-exports these tables in order, after its own definitions. */
+static const struct host_lib host_dyld;
+static const struct host_lib *const system_extras[] = { &host_dyld, &host_commoncrypto, &host_libsystem_os };
+
+/* Names are immutable. Keep pointers to the original shims: lazy loaders
+ * (SQLite, zlib, JavaScriptCore) replace their addresses on the first hit. */
+struct shim_index { const struct shim **slots; size_t mask; };
+static struct shim_index host_indices[sizeof host_libs / sizeof *host_libs];
+static struct shim_index extra_indices[sizeof system_extras / sizeof *system_extras];
+static pthread_once_t index_once = PTHREAD_ONCE_INIT;
+
+static size_t sym_hash(const char *s) {
+    size_t h = 1469598103934665603ull;
+    while (*s) h = (h ^ (uint8_t)*s++) * 1099511628211ull;
+    return h;
+}
+
+static void index_shims(struct shim_index *idx, const struct host_lib *lib) {
+    size_t cap = 2;
+    while (cap / 2 < lib->count) {
+        if (cap > SIZE_MAX / 2) return;
+        cap *= 2;
     }
-    return NULL;
+    idx->slots = calloc(cap, sizeof *idx->slots);
+    if (!idx->slots) return;  /* keep the linear lookup */
+    idx->mask = cap - 1;
+    for (size_t i = 0; i < lib->count; i++) {
+        size_t j = sym_hash(lib->table[i].name) & idx->mask;
+        while (idx->slots[j]) j = (j + 1) & idx->mask;
+        idx->slots[j] = &lib->table[i];  /* duplicates probe in declaration order */
+    }
+}
+
+static void index_host_libs(void) {
+    for (size_t i = 0; i < sizeof host_libs / sizeof *host_libs; i++)
+        index_shims(&host_indices[i], host_libs[i]);
+    for (size_t i = 0; i < sizeof system_extras / sizeof *system_extras; i++)
+        index_shims(&extra_indices[i], system_extras[i]);
+}
+
+static const struct shim *find_shim(const struct host_lib *lib, const struct shim_index *idx, const char *name, size_t hash) {
+    const struct shim *s = NULL;
+    if (idx && idx->slots) {
+        size_t j = hash & idx->mask;
+        while ((s = idx->slots[j]) && strcmp(s->name, name)) j = (j + 1) & idx->mask;
+    } else {
+        for (size_t i = 0; i < lib->count; i++)
+            if (!strcmp(lib->table[i].name, name)) { s = &lib->table[i]; break; }
+    }
+    if (s && lib->load) lib->load();
+    return s;
+}
+
+const struct shim *host_lib_lookup(const struct host_lib *lib, const char *name) {
+    pthread_once(&index_once, index_host_libs);
+    size_t hash = sym_hash(name);
+    const struct shim_index *idx = NULL;
+    for (size_t i = 0; i < sizeof host_libs / sizeof *host_libs; i++)
+        if (host_libs[i] == lib) { idx = &host_indices[i]; break; }
+    const struct shim *s = find_shim(lib, idx, name, hash);
+    if (!s && lib == &host_libsystem)
+        for (size_t i = 0; !s && i < sizeof system_extras / sizeof *system_extras; i++)
+            s = find_shim(system_extras[i], &extra_indices[i], name, hash);
+    return s;
 }
 
 static const struct host_lib *host_lib_for(const char *install_name) {
@@ -161,7 +214,6 @@ static int trie_lookup(struct image *im, const uint8_t *trie, uint32_t size, con
     const char *s = sym;
     for (int guard = 0; guard < 4096; guard++) {
         if (p >= end) return 0;
-        const uint8_t *node = p;
         uint64_t term = uleb(&p, end);
         if (*s == 0 && term) {
             uint64_t flags = uleb(&p, end);
@@ -183,16 +235,21 @@ static int trie_lookup(struct image *im, const uint8_t *trie, uint32_t size, con
             else *addr = (uint64_t)(uintptr_t)im->base + off;
             return 1;
         }
-        p = node; uleb(&p, end); p = node + (p - node) + term;     /* skip terminal info */
-        if (p >= end) return 0;
+        if (term >= (uint64_t)(end - p)) return 0;
+        p += term;   /* skip terminal info */
         uint8_t nchild = *p++;
         const uint8_t *next = NULL;
         for (uint8_t c = 0; c < nchild; c++) {
             const char *edge = (const char *)p;
-            size_t elen = strnlen(edge, end - p);
+            size_t elen = strnlen(edge, (size_t)(end - p));
+            if (elen == (size_t)(end - p)) return 0;
             p += elen + 1;
             uint64_t child = uleb(&p, end);
-            if (!next && !strncmp(s, edge, elen)) { next = trie + child; s += elen; }
+            if (elen && (*edge != *s || strncmp(s, edge, elen))) continue;
+            if (child >= size) return 0;
+            next = trie + child;
+            s += elen;
+            break;
         }
         if (!next) return 0;
         p = next;
@@ -221,9 +278,23 @@ static const char *const aliases[][2] = {
     { "_OBJC_METACLASS_$_NSDiffableDataSourceSnapshotReference", "_OBJC_METACLASS_$_NSDiffableDataSourceSnapshotReference" },
 };
 
-void *isim_lookup_symbol(const char *sym) {
+/* Inline short prefixes from the tables, so most misses need no strcmp. */
+static inline int symbol_matches(const char *sym, const char *name) {
+    for (size_t i = 0; i < 3; i++) {
+        if (sym[i] != name[i]) return 0;
+        if (!sym[i]) return 1;
+    }
+    return !strcmp(sym + 3, name + 3);
+}
+
+/* Targets are final. A self-alias still requests a global search before the named dependency. */
+static const char *symbol_alias(const char *sym) {
     for (size_t i = 0; i < sizeof aliases / sizeof *aliases; i++)
-        if (!strcmp(sym, aliases[i][0])) sym = aliases[i][1];
+        if (symbol_matches(sym, aliases[i][0])) return aliases[i][1];
+    return NULL;
+}
+
+static void *lookup_symbol(const char *sym) {
     uint64_t a;
     for (int i = 0; i < nimages; i++) if (image_export(images[i], sym, &a, 0)) return (void *)(uintptr_t)a;
     for (size_t i = 0; i < sizeof host_libs / sizeof *host_libs; i++) {
@@ -231,6 +302,11 @@ void *isim_lookup_symbol(const char *sym) {
         if (s) return s->addr;
     }
     return NULL;
+}
+
+void *isim_lookup_symbol(const char *sym) {
+    const char *alias = symbol_alias(sym);
+    return lookup_symbol(alias ? alias : sym);
 }
 
 /* a symbol defined by a loaded guest image itself, never a host table (objc_exc.c: libc++abi's entry points) */
@@ -251,17 +327,21 @@ static const struct { const char *sym; void *fn; } interposed[] = {
     { "___cxa_rethrow", (void *)isim_cxa_rethrow },
 };
 static uint64_t interpose(struct image *im, const char *sym, uint64_t a) {
-    if (sym[0] != '_' || sym[1] != '_' || sym[2] != '_') return a;
-    struct image *def = image_for_address((void *)(uintptr_t)a);
-    if (!def || def == im) return a;
-    for (size_t i = 0; i < sizeof interposed / sizeof *interposed; i++)
-        if (!strcmp(sym, interposed[i].sym)) return (uint64_t)(uintptr_t)interposed[i].fn;
+    for (size_t i = 0; i < sizeof interposed / sizeof *interposed; i++) {
+        if (!symbol_matches(sym, interposed[i].sym)) continue;
+        struct image *def = image_for_address((void *)(uintptr_t)a);
+        if (def && def != im) return (uint64_t)(uintptr_t)interposed[i].fn;
+        break;
+    }
     return a;
 }
 
 static uint64_t resolve(struct image *im, int ordinal, const char *sym, int weak) {
-    for (size_t i = 0; i < sizeof aliases / sizeof *aliases; i++)
-        if (!strcmp(sym, aliases[i][0])) { void *p = isim_lookup_symbol(sym); if (p) return (uint64_t)(uintptr_t)p; }
+    const char *alias = symbol_alias(sym);
+    if (alias) {
+        void *p = lookup_symbol(alias);
+        if (p) return (uint64_t)(uintptr_t)p;
+    }
     uint64_t a = 0; int found = 0; const char *from = "flat namespace";
     if (ordinal > 0 && ordinal <= im->ndeps) {
         from = im->dep_names[ordinal - 1];
@@ -398,6 +478,17 @@ static void do_chained(struct image *im) {
 static int is_mapped_seg(const struct segment_command_64 *s) { return s->vmsize && (s->initprot || s->maxprot); }
 static int prot_of(uint32_t v) { return (v & 1 ? PROT_READ : 0) | (v & 2 ? PROT_WRITE : 0) | (v & 4 ? PROT_EXEC : 0); }
 
+/* A noexec mount permits a writable private map but rejects mprotect(RX).
+   Keep the original copy path unless executable file mappings are supported. */
+static int can_map_exec(int fd) {
+#ifdef ST_NOEXEC
+    struct statvfs fs;
+    return fstatvfs(fd, &fs) == 0 && !(fs.f_flag & ST_NOEXEC);
+#else
+    return 0;
+#endif
+}
+
 static char *expand_path(struct image *loader, const char *name) {
     char buf[PATH_MAX];
     if (!strncmp(name, "@executable_path/", 17)) {
@@ -445,7 +536,8 @@ static struct image *map_image(const char *path, int want_type) {
     im->path = realpath(path, NULL); if (!im->path) im->path = strdup(path);
     im->file_size = st.st_size;
     im->file = mmap(NULL, im->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
+    /* Recoverable dlopen errors can longjmp past cleanup. Only defer the close during startup. */
+    if (dl_fail) { close(fd); fd = -1; }
     if (im->file == MAP_FAILED) isim_fatal("%s: mmap failed", path);
     im->mh = (const void *)im->file;
     if (im->file_size < sizeof *im->mh || im->mh->magic != MH_MAGIC_64)
@@ -491,15 +583,30 @@ static struct image *map_image(const char *path, int want_type) {
     if (base == MAP_FAILED) isim_fatal("%s: address reservation failed", path);
     im->slide = (uint64_t)(uintptr_t)base - lo;
     im->span = hi - lo;
+    const size_t page = (size_t)getpagesize();
     for (int i = 0; i < im->nsegs; i++) {
         struct segment_command_64 *s = im->segs[i];
         if (!is_mapped_seg(s)) continue;
         void *at = (void *)(uintptr_t)(s->vmaddr + im->slide);
-        if (mmap(at, s->vmsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        /* Keep whole file-backed pages mapped MAP_PRIVATE from disk. Untouched
+           code and data pages avoid eager copies and RSS; fixups COW only modified
+           pages, while the final fragment and zero-fill remain anonymous. */
+        size_t shared = 0;
+        if (fd >= 0 && s->fileoff % page == 0 &&
+            s->filesize <= s->vmsize && s->fileoff <= im->file_size && s->filesize <= im->file_size - s->fileoff) {
+            size_t bytes = s->filesize - s->filesize % page;
+            if (bytes && (!(prot_of(s->initprot) & PROT_EXEC) || can_map_exec(fd)) &&
+                mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, s->fileoff) != MAP_FAILED)
+                shared = bytes;
+        }
+        uint8_t *tail = (uint8_t *)at + shared;
+        if (s->vmsize > shared &&
+            mmap(tail, s->vmsize - shared, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
             isim_fatal("%s: segment map failed", path);
-        if (s->filesize) memcpy(at, im->file + s->fileoff, s->filesize);
+        if (s->filesize > shared) memcpy(tail, im->file + s->fileoff + shared, s->filesize - shared);
         if (s->fileoff == 0 && s->filesize) im->base = at;
     }
+    if (fd >= 0) close(fd);
     if (!im->base) isim_fatal("%s: no segment maps the Mach-O header", path);
     if (isim_verbose) fprintf(stderr, "isim: mapped %s at %p\n", im->path, im->base);
     if (nimages >= MAX_IMAGES) isim_fatal("too many images");
@@ -638,10 +745,10 @@ static void print_exports(const char *lib) {
         if (strcmp(host_libs[i]->install_name, lib)) continue;
         for (size_t j = 0; j < host_libs[i]->count; j++) printf("%s %s\n", host_libs[i]->table[j].name, host_libs[i]->table[j].status);
         if (host_libs[i] == &host_libsystem)
-            for (size_t j = 0; j < dyld_table_count; j++) printf("%s %s\n", dyld_table[j].name, dyld_table[j].status);
-        if (host_libs[i] == &host_libsystem)
-            for (const struct host_lib *x = &host_commoncrypto; x; x = x == &host_commoncrypto ? &host_libsystem_os : NULL)
+            for (size_t k = 0; k < sizeof system_extras / sizeof *system_extras; k++) {
+                const struct host_lib *x = system_extras[k];
                 for (size_t j = 0; j < x->count; j++) printf("%s %s\n", x->table[j].name, x->table[j].status);
+            }
         return;
     }
     fprintf(stderr, "unknown host library %s\n", lib);
@@ -1343,7 +1450,15 @@ static const struct shim dyld_table[] = {
     D("_dlopen_preflight", d_dlopen_preflight), D("_backtrace", d_backtrace), D("_backtrace_symbols", d_backtrace_symbols),
     D("_backtrace_symbols_fd", d_backtrace_symbols_fd),
 };
-static const size_t dyld_table_count = sizeof dyld_table / sizeof *dyld_table;
+static const struct host_lib host_dyld = { NULL, dyld_table, sizeof dyld_table / sizeof *dyld_table, NULL };
+
+static void protect_image(const struct image *im) {
+    for (int i = 0; i < im->nsegs; i++) {
+        const struct segment_command_64 *s = im->segs[i];
+        if (is_mapped_seg(s) && mprotect((void *)(uintptr_t)(s->vmaddr + im->slide), s->vmsize, prot_of(s->initprot)) != 0)
+            isim_fatal("%s: mprotect %.16s failed: %s", im->path, s->segname, strerror(errno));
+    }
+}
 
 static void link_new_images(int first, int gargc, char **gargv) {
     for (int i = first; i < nimages; i++) {
@@ -1362,11 +1477,7 @@ static void link_new_images(int first, int gargc, char **gargv) {
     struct image *order[MAX_IMAGES]; struct objc_image *oimgs = calloc(n ? n : 1, sizeof *oimgs);
     for (int i = 0; i < n; i++) order[i] = images[nimages - 1 - i];
     for (int i = 0; i < n; i++) { oimgs[i] = (struct objc_image){ order[i]->path, img_find_section, order[i] }; objc_rt_map_image(&oimgs[i]); }
-    for (int i = 0; i < n; i++)
-        for (int s = 0; s < order[i]->nsegs; s++) {
-            struct segment_command_64 *sg = order[i]->segs[s];
-            if (is_mapped_seg(sg)) mprotect((void *)(uintptr_t)(sg->vmaddr + order[i]->slide), sg->vmsize, prot_of(sg->initprot));
-        }
+    for (int i = 0; i < n; i++) protect_image(order[i]);
     for (int i = 0; i < n; i++) for (int c = 0; c < nadd_cbs; c++) add_cbs[c](order[i]->base, (intptr_t)order[i]->slide);
     char *apple[] = { NULL };
     char *noargv[] = { NULL };
@@ -1443,11 +1554,7 @@ int main(int argc, char **argv, char **envp) {
         oimgs[i] = (struct objc_image){ order[i]->path, img_find_section, order[i] };
         objc_rt_map_image(&oimgs[i]);
     }
-    for (int i = 0; i < n; i++)
-        for (int s = 0; s < order[i]->nsegs; s++) {
-            struct segment_command_64 *sg = order[i]->segs[s];
-            if (is_mapped_seg(sg)) mprotect((void *)(uintptr_t)(sg->vmaddr + order[i]->slide), sg->vmsize, prot_of(sg->initprot));
-        }
+    for (int i = 0; i < n; i++) protect_image(order[i]);
     if (unresolved_count) fprintf(stderr, "isim: %d unresolved symbol(s); calling them aborts\n", unresolved_count);
 
     char exec_path[PATH_MAX + 32]; snprintf(exec_path, sizeof exec_path, "executable_path=%s", main_image->path);

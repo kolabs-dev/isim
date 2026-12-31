@@ -31,7 +31,10 @@ def test_quicklook_swiftui(launch):
     for part in ("Quick Look", "Plain, bold, italic, underlined and red text.", "monospaced € café", "Blue"):
         assert part in dump, f"the letter's text: {part!r} in {[l for l in dump.splitlines() if 'ql-rich' in l]}"
     assert "rtf1" not in dump and "\\par" not in dump, "no RTF source"
-    shot = app.wait_shot(lambda s: count_px(s, (0, 0, s.width, s.height), blue) > 800, "the big blue word")
+    # During presentation the moving, scaled sheet changes the antialiasing of the small red word.
+    app.wait_still()
+    shot = app.wait_shot_still()
+    assert count_px(shot, (0, 0, shot.width, shot.height), blue) > 800, "the big blue word"
     assert count_px(shot, (0, 0, shot.width, shot.height), red) > 30, "the red word"
     app.drag(350, 450, 50, 450, seconds=0.25)
     app.wait_log(r"QuickLook: item 3 of 3: 3-notes\.txt \(text\)")

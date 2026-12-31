@@ -3,11 +3,7 @@ UIRotationGestureRecognizer and a 2-touch UIPanGestureRecognizer recognized toge
 multipleTouchEnabled view sees both UITouches in UIEvent.allTouches; UIScrollView pinch zooming and double-tap
 zoomToRect (zoomScale, contentSize, zoomed pixels); hover drives UIHoverGestureRecognizer; on iPad a pointer
 interaction gets its region request and the highlight effect. Port of tests/ui/multitouch.sh."""
-from isimtest import rgb, runs_x
-
-
-def orange(c):
-    return c[0] > 230 and 120 < c[1] < 175 and c[2] < 40
+from isimtest import ios_major, rgb, runs_x
 
 
 def squares(img):
@@ -16,10 +12,12 @@ def squares(img):
     return rs[len(rs) // 2] if rs else 0
 
 
-def test_multitouch(launch):
+def test_multitouch(launch, ios):
+    orange = (255, 141, 40) if ios_major(ios) >= 26 else (255, 149, 0)
     app = launch("HelloMultiTouch")
     start = app.screenshot("start")
-    assert not orange(rgb(start, 50, 250)), "the card starts small"
+    assert rgb(start, 50, 250) == (242, 242, 247), "the card starts small"
+    assert runs_x(start, 250, 0, start.width, lambda c: c == orange) == [(121, 281)], "160 pt card"
     a = squares(start)
     assert 19 <= a <= 21, f"checker squares are 20 pt before zooming: {a}"
 
@@ -27,7 +25,9 @@ def test_multitouch(launch):
     s = float(app.wait_log(r"pinch ended scale ([0-9.]+)").group(1))
     assert app.has(r"^pinch began with 2 touches"), "pinch recognizer sees two touches"
     assert 1.9 < s < 2.1, f"pinch scale 2.0 (fingers 100 -> 200 pt): {s}"
-    assert orange(rgb(app.screenshot("pinch"), 50, 250)), "card scaled in pixels"
+    pinch = app.screenshot("pinch")
+    assert rgb(pinch, 50, 250) == orange, "card scaled in pixels"
+    assert runs_x(pinch, 250, 0, pinch.width, lambda c: c == orange) == [(41, 361)], "320 pt card"
 
     app.send("rotate2 201 250 45 0.5")
     d = abs(int(app.wait_log(r"rotation ended (-?[0-9]+) degrees").group(1)))

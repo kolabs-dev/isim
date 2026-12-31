@@ -18,6 +18,7 @@
 @property (nonatomic, readwrite, strong) UIView *view;
 @property (nonatomic) CGPoint loc, prev;
 @property (nonatomic) int isimFinger;
+@property (nonatomic) BOOL isimViewTracking;    /* view received Began, awaiting Ended or Cancelled */
 @property (nonatomic) BOOL isimPencil, isimPointer;
 @property (nonatomic) double isimForce, isimAltitude, isimAzimuth;
 @property (nonatomic, strong) NSNumber *isimEstimationIndex;
@@ -219,6 +220,8 @@ NSNotificationName const UIScreenReferenceDisplayModeStatusDidChangeNotification
     __weak UIViewController *_parent;
     UIViewController *_presented;
     __weak UIViewController *_presenting;
+    NSMutableArray<UIViewController *> *_hosted; __weak UIViewController *_host;    /* presented by a controller further down */
+    BOOL _modal;                                    /* presented, even if the presenter is gone by now */
     UINavigationItem *_navItem;
     int _appearance;   /* 0 none, 1 will appear, 2 appeared */
     UIView *_sheetContainer, *_sheetDim, *_sheetBehind;       /* page-sheet presentation */
@@ -247,6 +250,10 @@ NSNotificationName const UIScreenReferenceDisplayModeStatusDidChangeNotification
 @property (nonatomic, weak) UIViewController *sheetController;
 @end
 @implementation UIViewController
+- (void)dealloc {
+    /* The window can retain the view after its weak controller goes away. */
+    if (!UIEdgeInsetsEqualToEdgeInsets(_additionalSafeAreaInsets, UIEdgeInsetsZero)) [_view _isim_invalidateSafeArea];
+}
 - (instancetype)init { return [self initWithNibName:nil bundle:nil]; }
 - (instancetype)initWithNibName:(NSString *)nib bundle:(NSBundle *)b {
     if ((self = [super init])) {
@@ -294,6 +301,7 @@ NSNotificationName const UIScreenReferenceDisplayModeStatusDidChangeNotification
 - (void)setAdditionalSafeAreaInsets:(UIEdgeInsets)i {
     if (UIEdgeInsetsEqualToEdgeInsets(i, _additionalSafeAreaInsets)) return;
     _additionalSafeAreaInsets = i;
+    [_view _isim_invalidateSafeArea];
     isim_ui_constraints_changed(); [_view setNeedsLayout]; isim_ui_set_needs_layout();
     [self viewSafeAreaInsetsDidChange];
 }
@@ -382,9 +390,27 @@ static UIViewController *system_gesture_owner(BOOL home) {
 - (void)didMoveToParentViewController:(UIViewController *)p {}
 
 /* modal presentation: page sheets (automatic/pageSheet/formSheet) or full-screen covers in the presenter's window */
-- (UIViewController *)presentedViewController { return _presented; }
+/* UIKit presents from the top of the presenter's hierarchy (or, for the current-context styles, the controller that
+   defines the context), so that container and everything in it report the presented controller too. The walk stops at a
+   controller that is itself presented: what lies above it belongs to its presenter. */
+- (UIViewController *)presentedViewController {
+    for (UIViewController *x = self; x; x = x->_modal ? nil : x->_parent) {
+        UIViewController *p = x->_presented ?: x->_hosted.lastObject;
+        if (p) return p;
+    }
+    return nil;
+}
 - (void)_isim_setPresented:(UIViewController *)p { _presented = p; }
-- (void)_isim_setPresenting:(UIViewController *)p { _presenting = p; }
+- (void)_isim_setPresenting:(UIViewController *)p {
+    UIViewController *host = _host;
+    if (host) [host->_hosted removeObjectIdenticalTo:self];
+    _presenting = p; _modal = p != nil;
+    host = p ? isim_ui_presentation_host(p, self.modalPresentationStyle) : nil;
+    _host = host != p ? host : nil;                 /* (the presenter has it in _presented) */
+    if (!_host) return;
+    if (!host->_hosted) host->_hosted = [NSMutableArray array];
+    [host->_hosted addObject:self];
+}
 - (UIViewController *)presentingViewController { return _presenting; }
 - (BOOL)_isim_presentsAsSheet {
     if ([self isKindOfClass:NSClassFromString(@"UIAlertController")]) return NO;
@@ -402,11 +428,14 @@ static CGRect sheet_frame(UIViewController *vc, CGRect b) {
     return CGRectMake(0, top, b.size.width, b.size.height - top);
 }
 - (void)presentViewController:(UIViewController *)vc animated:(BOOL)a completion:(void (^)(void))done {
-    if (_presented) { [_presented presentViewController:vc animated:a completion:done]; return; }
+    UIViewController *current = self.presentedViewController;      /* includes a child presenting over this container */
+    if (current) { [current presentViewController:vc animated:a completion:done]; return; }
     UIWindow *w = _view.window;
     if (!w) { NSLog(@"isim: presentViewController: presenter is not in a window"); return; }
+    for (UIViewController *x = self; x; x = x->_parent ?: x->_presenting) if (x == vc)      /* itself, or what it is in */
+        [NSException raise:NSInvalidArgumentException format:@"Application tried to present modally an active controller %@.", vc];
     if (isim_ui_present(self, vc, a, done)) return;            /* UIPresentation.m: everything but alerts */
-    _presented = vc; vc->_presenting = self;
+    _presented = vc; [vc _isim_setPresenting:self];
     UIView *v = vc.view;
     if (!v.backgroundColor) v.backgroundColor = UIColor.systemBackgroundColor;
     if ([vc isKindOfClass:NSClassFromString(@"UIAlertController")]) {       /* like UIKit: the tint behind an alert dims */
@@ -465,14 +494,20 @@ static CGRect sheet_frame(UIViewController *vc, CGRect b) {
 - (void)dismissViewControllerAnimated:(BOOL)a completion:(void (^)(void))done {
     if (isim_ui_dismiss(self, a, done)) return;                /* presented by UIPresentation.m */
     /* like UIKit: a child controller (e.g. the root of a presented navigation controller) forwards to its parent */
-    if (!_presented && !_presenting && self.parentViewController) { [self.parentViewController dismissViewControllerAnimated:a completion:done]; return; }
-    UIViewController *target = _presented ?: self;
-    UIViewController *presenter = _presented ? self : _presenting;
+    UIViewController *presented = self.presentedViewController;
+    if (!presented && !_modal) {
+        if (_parent) [_parent dismissViewControllerAnimated:a completion:done];
+        else if (done) dispatch_async(dispatch_get_main_queue(), done);      /* a window's root stays */
+        return;
+    }
+    UIViewController *target = presented ?: self;
+    UIViewController *presenter = target->_presenting;
     UIView *dimmed = objc_getAssociatedObject(target, "isim_dimmed");
     if (dimmed) { dimmed.tintAdjustmentMode = UIViewTintAdjustmentModeAutomatic; objc_setAssociatedObject(target, "isim_dimmed", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    if (target->_presented) { [target dismissViewControllerAnimated:NO completion:nil]; }      /* nested presentations go too */
+    if (target.presentedViewController) { [target dismissViewControllerAnimated:NO completion:nil]; }      /* nested presentations go too */
     UIView *container = target->_sheetContainer, *dim = target->_sheetDim, *behind = target->_sheetBehind, *v = target.view;
-    if (presenter) { presenter->_presented = nil; target->_presenting = nil; }
+    if (presenter) presenter->_presented = nil;
+    [target _isim_setPresenting:nil];
     container.userInteractionEnabled = NO;              /* touches reach the presenter while the sheet leaves */
     void (^finish)(BOOL) = ^(BOOL f) {
         [target _isim_appear:NO];
@@ -614,7 +649,7 @@ static UIWindowScene *implicit_scene(void);
 }
 - (UIResponder *)nextResponder { return (UIResponder *)_windowScene ?: (UIResponder *)UIApplication.sharedApplication; }
 - (void)sendEvent:(UIEvent *)e {}
-- (void)_isim_renderFrame { [self _isim_render]; }
+- (void)_isim_renderFrame { isim_ui_render_window(self); }
 - (BOOL)_isim_isSystemWindow { return NO; }
 @end
 
@@ -943,9 +978,40 @@ static UIWindow *top_window(void) {
 }
 
 static UIEvent *cur_event;
-static BOOL touch_cancelled;
 static NSMutableDictionary<NSNumber *, UITouch *> *active_touches;     /* finger -> touch */
-static BOOL view_gets_touch(UITouch *t);
+
+static BOOL scroll_view_pan(UIGestureRecognizer *g) {
+    UIView *v = g.view;
+    return [v isKindOfClass:[UIScrollView class]] && g == ((UIScrollView *)v).panGestureRecognizer;
+}
+
+/* A sideways start is not a veto of the whole touch sequence. Wait
+   for travel on a scrollable axis. For a large first sample crossing
+   both thresholds, let a competing pan take the dominant direction. */
+BOOL isim_ui_scroll_pan_waits(UIPanGestureRecognizer *pan) {
+    if (!scroll_view_pan(pan) || pan.numberOfTouches != 1) return NO;
+    UIScrollView *s = (UIScrollView *)pan.view;
+    BOOL x = [s _canScrollX], y = [s _canScrollY];
+    if (x == y) return NO;
+    CGPoint t = [pan translationInView:s];
+    double along = fabs(x ? t.x : t.y), across = fabs(x ? t.y : t.x);
+    if (along <= 10) return YES;
+    if (along >= across || ![cur_gestures containsObject:pan]) return NO;
+    for (UIGestureRecognizer *g in cur_gestures) {
+        if (g == pan || !g.enabled || g.state != UIGestureRecognizerStatePossible || !scroll_view_pan(g)) continue;
+        UIScrollView *other = (UIScrollView *)g.view;
+        if (!other.scrollEnabled) continue;
+        CGPoint p = [pan translationInView:other];
+        if (fabs(p.x) > fabs(p.y) ? [other _canScrollX] : [other _canScrollY]) return YES;
+    }
+    return NO;
+}
+
+/* Use the same scope for delivery and cancellation. A finger on the presenter
+   behind an undimmed sheet does not belong to the sheet's pan. */
+static BOOL gesture_gets_touch(UIGestureRecognizer *g, UITouch *t) {
+    return t == cur_touch || ([g _isim_acceptsExtraTouches] && [t.view isDescendantOfView:g.view]);
+}
 
 /* A recognizer that cancels touches in its view just recognized: the hit view gets
  * touchesCancelled once and no further touch callbacks for this sequence. */
@@ -953,20 +1019,27 @@ void isim_ui_gesture_recognized(UIGestureRecognizer *g) {
     if (g.state == UIGestureRecognizerStateBegan && [cur_gestures containsObject:g]) {
         /* other recognizers still waiting give way to an exclusive one (or to anyone, if their delegate says not simultaneous) */
         for (UIGestureRecognizer *o in [cur_gestures copy]) {
-            if (o == g || o.state != UIGestureRecognizerStatePossible) continue;
+            if (o == g || o.state != UIGestureRecognizerStatePossible || ![cur_gestures containsObject:o]) continue;
             id<UIGestureRecognizerDelegate> d = g.delegate, od = o.delegate;
             BOOL simul = ([d respondsToSelector:@selector(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:)] && [d gestureRecognizer:g shouldRecognizeSimultaneouslyWithGestureRecognizer:o])
                       || ([od respondsToSelector:@selector(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:)] && [od gestureRecognizer:o shouldRecognizeSimultaneouslyWithGestureRecognizer:g]);
-            if (g._isim_exclusive && !simul) [cur_gestures removeObjectIdenticalTo:o];
+            /* The innermost scroll view able to pan in this direction wins, unless both can participate. */
+            if (!simul && (g._isim_exclusive || (scroll_view_pan(g) && scroll_view_pan(o)))) {
+                [cur_gestures removeObjectIdenticalTo:o];
+                [o _isim_yieldTouchSequence:cur_touch event:cur_event];
+            }
         }
     }
-    if (!g.cancelsTouchesInView || !cur_touch || touch_cancelled || ![cur_gestures containsObject:g]) return;
-    touch_cancelled = YES;
-    NSMutableSet *views = [NSMutableSet set];
-    for (UITouch *t in active_touches.allValues) if (view_gets_touch(t) && t.view) [views addObject:t.view];
-    for (UIView *v in views) {
+    if (!g.cancelsTouchesInView || !cur_touch || ![cur_gestures containsObject:g]) return;
+    for (UITouch *t in active_touches.allValues) {
+        if (!t.isimViewTracking || !gesture_gets_touch(g, t)) continue;
+        UIView *v = t.view;
         NSMutableSet *ts = [NSMutableSet set];
-        for (UITouch *t in active_touches.allValues) if (t.view == v) [ts addObject:t];
+        for (UITouch *other in active_touches.allValues) {
+            if (other.view != v || !other.isimViewTracking || !gesture_gets_touch(g, other)) continue;
+            other.isimViewTracking = NO;
+            [ts addObject:other];
+        }
         [v touchesCancelled:ts withEvent:cur_event];
     }
 }
@@ -976,8 +1049,20 @@ void isim_ui_gesture_recognized(UIGestureRecognizer *g) {
  * also get later touches inside their view if they handle several touches (pinch, rotation, pan, custom subclasses);
  * a view gets the extra touches if it isMultipleTouchEnabled (or the touch began on another view). */
 static NSMutableSet<UITouch *> *all_touches(void) { return [NSMutableSet setWithArray:active_touches.allValues ?: @[]]; }
-static BOOL view_gets_touch(UITouch *t) {
-    return t == cur_touch || t.view != cur_touch.view || t.view.multipleTouchEnabled;
+/* cur_touch anchors the recognizer list until all fingers lift. It may
+   already be up, and a different single-touch view may still be busy. */
+static BOOL view_accepts_touch(UITouch *t) {
+    if (t == cur_touch || t.view.multipleTouchEnabled) return YES;
+    for (UITouch *other in active_touches.allValues)
+        if (other.isimViewTracking && other.view == t.view) return NO;
+    return YES;
+}
+static BOOL gesture_claims_touch(UITouch *t) {
+    if (t == cur_touch) return NO;
+    for (UIGestureRecognizer *g in cur_gestures)
+        if (g.enabled && g.cancelsTouchesInView && (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged)
+            && gesture_gets_touch(g, t)) return YES;
+    return NO;
 }
 static BOOL synthesizing;
 /* Both fingers' moves of one frame (a scripted two-finger gesture, an Option-drag) arrive as two events, finger 0's
@@ -1066,16 +1151,18 @@ static void handle_scroll(const struct isim_event *ev) {
             for (UIGestureRecognizer *r in v.gestureRecognizers) {
                 if (![r isKindOfClass:[UIPanGestureRecognizer class]] || !r.enabled) continue;
                 if (!(((UIPanGestureRecognizer *)r).allowedScrollTypesMask & (1 << type)) || ![r shouldReceiveEvent:e]) continue;
-                g = (UIPanGestureRecognizer *)r; break;
+                /* A vertical wheel/trackpad gesture over a horizontal child can belong to its parent. */
+                UIPanGestureRecognizer *candidate = (UIPanGestureRecognizer *)r;
+                CGPoint wp = CGPointMake(p.x - v.window.frame.origin.x, p.y - v.window.frame.origin.y);
+                [candidate _isim_setLastEvent:e];
+                if (![candidate _isim_scrollPhase:0 delta:CGPointZero at:wp time:ev->timestamp] ||
+                    ![candidate _isim_scrollPhase:1 delta:CGPointMake(dx, dy) at:CGPointZero time:ev->timestamp]) continue;
+                g = candidate; break;
             }
         if (!g) return;
-        CGPoint wp = CGPointMake(p.x - g.view.window.frame.origin.x, p.y - g.view.window.frame.origin.y);
-        [g _isim_setLastEvent:e];
-        if (![g _isim_scrollPhase:0 delta:CGPointZero at:wp time:ev->timestamp]) return;
         NSLog(@"isim: %@ scroll to %@", type == UIScrollTypeContinuous ? @"trackpad" : @"wheel", NSStringFromClass(g.view.class));
         scroll_pan = g;
-    }
-    if (![g _isim_scrollPhase:1 delta:CGPointMake(dx, dy) at:CGPointZero time:ev->timestamp]) { scroll_pan = nil; return; }
+    } else if (![g _isim_scrollPhase:1 delta:CGPointMake(dx, dy) at:CGPointZero time:ev->timestamp]) { scroll_pan = nil; return; }
     NSUInteger gen = ++scroll_gen;
     if (ev->mods == 3 || type == UIScrollTypeDiscrete) { end_scroll(); return; }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1121,11 +1208,11 @@ static void handle_touch(const struct isim_event *ev) {
         active_touches[@(finger)] = cur_touch;
         if (ev->timestamp - last_tap_time < 0.35 && hypot(p.x - last_tap_point.x, p.y - last_tap_point.y) < 20) [cur_touch setValue_isimTapCount:last_tap_count + 1];
         cur_gestures = [NSMutableArray array];
-        touch_cancelled = NO;
         /* UIKit rule: a tap on a UIControl is not taken over by tap recognizers on its superviews */
         UIControl *control = nil;
         for (UIView *v = hit; v; v = v.superview) if ([v isKindOfClass:[UIControl class]] && ((UIControl *)v).enabled) { control = (UIControl *)v; break; }
         BOOL aboveControl = NO;
+        NSUInteger firstScrollPan = NSNotFound;
         /* like UIScrollView.touchesShouldCancel(in:): dragging a control that tracks drags (a slider, a color spectrum, a
            custom control overriding continueTracking) does not scroll its scroll view; buttons still scroll lists */
         BOOL dragControl = [control isKindOfClass:[UISlider class]] || (control && [control methodForSelector:@selector(continueTrackingWithTouch:withEvent:)] !=
@@ -1133,14 +1220,22 @@ static void handle_touch(const struct isim_event *ev) {
         for (UIView *v = hit; v; v = v.superview) {
             for (UIGestureRecognizer *g in v.gestureRecognizers) {
                 if (!g.enabled || (aboveControl && [g isKindOfClass:[UITapGestureRecognizer class]] && !g._isim_takesControlTaps)) continue;
-                if ([v isKindOfClass:[UIScrollView class]] && g == ((UIScrollView *)v).panGestureRecognizer) {
+                BOOL isScrollPan = scroll_view_pan(g);
+                if (isScrollPan) {
                     if (!isim_ui_scroll_may_take((UIScrollView *)v, hit, !(aboveControl && dragControl))) continue;   /* touchesShouldCancelInContentView: */
                 } else if (aboveControl && dragControl && [g isKindOfClass:[UIPanGestureRecognizer class]]) continue;
                 id<UIGestureRecognizerDelegate> gd = g.delegate;
                 if (![g _isim_allowsTouch:cur_touch]) continue;              /* allowedTouchTypes */
                 if ([gd respondsToSelector:@selector(gestureRecognizer:shouldReceiveTouch:)] && ![gd gestureRecognizer:g shouldReceiveTouch:cur_touch]) continue;
                 [g _isim_beginTouchSequence];         /* forget touches of an earlier sequence it was dropped from */
-                [cur_gestures addObject:g];
+                /* An exclusive pan (notably a leading-edge pop) must decide before the scroll pan
+                   crosses the same movement threshold. A declined edge drag still scrolls normally. */
+                if (firstScrollPan != NSNotFound && g._isim_exclusive && [g isKindOfClass:[UIPanGestureRecognizer class]]) {
+                    [cur_gestures insertObject:g atIndex:firstScrollPan++];
+                } else {
+                    if (firstScrollPan == NSNotFound && isScrollPan) firstScrollPan = cur_gestures.count;
+                    [cur_gestures addObject:g];
+                }
             }
             if (v == control) aboveControl = YES;
         }
@@ -1160,21 +1255,37 @@ static void handle_touch(const struct isim_event *ev) {
     cur_event = e;
     NSSet *set = [NSSet setWithObject:t];
     UIView *v = t.view;
-    BOOL toView = view_gets_touch(t);
     /* Began reaches the view before recognizers act on it, as on iOS (no delaysTouchesBegan). */
-    if (phase == UITouchPhaseBegan && toView) [v touchesBegan:set withEvent:e];
+    BOOL begin = phase == UITouchPhaseBegan && view_accepts_touch(t);
+    BOOL deferred = begin && gesture_claims_touch(t);
+    if (begin && !deferred) {
+        t.isimViewTracking = YES;
+        [v touchesBegan:set withEvent:e];
+    }
     for (UIGestureRecognizer *g in [cur_gestures copy]) {
         if (![cur_gestures containsObject:g]) continue;
-        if (t != cur_touch && (![g _isim_acceptsExtraTouches] || ![t.view isDescendantOfView:g.view])) continue;
+        if (!gesture_gets_touch(g, t)) continue;
         if (phase == UITouchPhaseBegan && t == cur_touch && ![g shouldReceiveEvent:e]) { [cur_gestures removeObject:g]; continue; }
         [g _isim_setLastEvent:e];
+        BOOL mayRecognize = deferred && g.cancelsTouchesInView && g.state != UIGestureRecognizerStateEnded;
         [g _isim_touch:t phase:phase event:e];
+        /* A custom recognizer can also complete successfully on this down. */
+        if (mayRecognize && g.state == UIGestureRecognizerStateEnded) deferred = NO;
     }
-    if (!touch_cancelled && toView) {
+    /* An extra finger may cancel an active recognizer (e.g. a one-finger
+       pan). Only suppress its Began if the gesture still owns it. */
+    if (deferred && !gesture_claims_touch(t)) {
+        t.isimViewTracking = YES;
+        [v touchesBegan:set withEvent:e];
+    }
+    if (t.isimViewTracking) {
         if (phase == UITouchPhaseMoved) [v touchesMoved:set withEvent:e];
-        else if (phase == UITouchPhaseEnded) [v touchesEnded:set withEvent:e];
+        else if (phase == UITouchPhaseEnded) {
+            t.isimViewTracking = NO;
+            [v touchesEnded:set withEvent:e];
+        }
     }
-    if (pencilSample && phase != UITouchPhaseEnded) deliver_estimate_update(t, toView && !touch_cancelled ? v : nil, cur_gestures);
+    if (pencilSample && phase != UITouchPhaseEnded) deliver_estimate_update(t, t.isimViewTracking ? v : nil, cur_gestures);
     if (phase == UITouchPhaseEnded) {
         [active_touches removeObjectForKey:@(finger)];
         if (t == cur_touch) { last_tap_time = ev->timestamp; last_tap_point = p; last_tap_count = t.tapCount; }
@@ -1220,9 +1331,24 @@ static void handle_key(const struct isim_event *ev) {
     isim_ui_set_needs_display();
 }
 
-static void dump_view_to(FILE *out, UIView *v, int depth) {
+/* iSim only caches successful method lookups. Avoid walking every method
+ * list twice per node for repeated classes with neither optional hook.
+ * Keep misses local to one dump and always ask views with dynamic hooks. */
+struct view_dump { SEL entity; Class plain[32]; };
+static BOOL dump_has_standard_lookup(Class cls) {
+    SEL responds = @selector(respondsToSelector:), resolve = @selector(resolveInstanceMethod:);
+    return class_getMethodImplementation(cls, responds) == class_getMethodImplementation(NSObject.class, responds) &&
+           class_getMethodImplementation(object_getClass(cls), resolve) == class_getMethodImplementation(object_getClass(UIResponder.class), resolve);
+}
+static void dump_node(FILE *out, UIView *v, int depth, struct view_dump *dump) {
     CGRect f = [v _isim_layoutFrame];                         /* (untransformed: tests compare layouts) */
-    NSString *ident = v.accessibilityIdentifier, *label = [v respondsToSelector:@selector(_isim_dumpText)] ? [(id)v _isim_dumpText]
+    NSString *ident = isim_ui_accessibility_identifier(v);
+    Class cls = object_getClass(v);
+    unsigned slot = ((uintptr_t)cls >> 4) & 31;
+    BOOL plain = dump->plain[slot] == cls;
+    BOOL hasText = !plain && [v respondsToSelector:@selector(_isim_dumpText)];
+    NSString *label = hasText ? [(id)v _isim_dumpText]
+        : cls == UIView.class ? nil
         : [v isKindOfClass:[UILabel class]] ? ((UILabel *)v).text : [v isKindOfClass:[UIButton class]] ? ((UIButton *)v).currentTitle
         : [v isKindOfClass:[UITextField class]] ? [NSString stringWithFormat:@"\"%@\"%@", ((UITextField *)v).text, v.isFirstResponder ? @" (editing)" : @""]
         : [v isKindOfClass:[UIScrollView class]] ? [NSString stringWithFormat:@"offset %g, content %g x %g, inset bottom %g%@", ((UIScrollView *)v).contentOffset.y,
@@ -1235,12 +1361,18 @@ static void dump_view_to(FILE *out, UIView *v, int depth) {
     if (ax < 0) { const char *e = getenv("ISIM_DUMP_ACCESSIBILITY"); ax = e && *e && strcmp(e, "0"); }   /* ax="label, value, traits" */
     NSString *axs = ax ? isim_ui_accessibility_dump(v) : nil;
     /* app entities annotated on the view (AppIntents' appEntityIdentifier / appEntityUIElementProvider) */
-    SEL entitySel = NSSelectorFromString(@"_isim_appEntityDescription");
-    NSString *entity = [v respondsToSelector:entitySel] ? ((NSString *(*)(id, SEL))objc_msgSend)(v, entitySel) : nil;
-    fprintf(out, "%*s%s (%g %g; %g x %g)%s%s%s%s%s%s%s%s%s%s%s\n", depth * 2, "", class_getName(object_getClass(v)), f.origin.x, f.origin.y, f.size.width, f.size.height,
+    SEL entitySel = dump->entity;
+    BOOL hasEntity = !plain && [v respondsToSelector:entitySel];
+    if (!plain && !hasText && !hasEntity && dump_has_standard_lookup(cls)) dump->plain[slot] = cls;
+    NSString *entity = hasEntity ? ((NSString *(*)(id, SEL))objc_msgSend)(v, entitySel) : nil;
+    fprintf(out, "%*s%s (%g %g; %g x %g)%s%s%s%s%s%s%s%s%s%s%s\n", depth * 2, "", class_getName(cls), f.origin.x, f.origin.y, f.size.width, f.size.height,
             v.hidden ? " hidden" : "", v.alpha < 1 ? " alpha<1" : "", ident ? " id=" : "", ident ? ident.UTF8String : "", label ? " text=" : "", label ? label.UTF8String : "",
             axs ? " ax=\"" : "", axs ? axs.UTF8String : "", axs ? "\"" : "", entity ? " entity=" : "", entity ? entity.UTF8String : "");
-    for (UIView *s in v.subviews) dump_view_to(out, s, depth + 1);
+    for (UIView *s in v.subviews) dump_node(out, s, depth + 1, dump);
+}
+static void dump_view_to(FILE *out, UIView *v, int depth) {
+    struct view_dump dump = { .entity = NSSelectorFromString(@"_isim_appEntityDescription") };
+    dump_node(out, v, depth, &dump);
 }
 static void dump_view(UIView *v, int depth) { dump_view_to(stderr, v, depth); }
 /* "dump views FILE": the view tree into FILE, written whole (temporary file + rename) for tests that poll it */
@@ -1257,7 +1389,7 @@ static void dump_views_file(const char *path) {
 static UIView *find_identified(UIView *v, NSString *ident) {
     if (v.hidden || v.alpha <= 0.01) return nil;
     for (UIView *s in v.subviews.reverseObjectEnumerator) { UIView *f = find_identified(s, ident); if (f) return f; }
-    return [v.accessibilityIdentifier isEqualToString:ident] ? v : nil;
+    return [isim_ui_accessibility_identifier(v) isEqualToString:ident] ? v : nil;
 }
 static UIView *find_text(UIView *v, NSString *text, CGRect visible) {
     if (v.hidden || v.alpha <= 0.01) return nil;
@@ -2038,13 +2170,19 @@ static BOOL quit_requested;
 static int last_minute = -1;
 static void run_loop_once(void) {
     @autoreleasepool {
+        double frame_start = isim_time();
         NSTimeInterval next = [NSRunLoop.mainRunLoop _isim_fireDue];
         layout_all();
         time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
         if (tm.tm_min != last_minute) { last_minute = tm.tm_min; isim_ui_set_needs_display(); }
         if (isim_ui_take_display() && !backgrounded) { layout_all(); render_frame(); }
         double timeout = next < 0.5 ? next : 0.5;
-        if ((isim_ui_animations_running() || isim_ui_display_links_active() || isim_ui_update_links_active()) && !backgrounded) { isim_ui_set_needs_display(); if (timeout > 1.0 / 60) timeout = 1.0 / 60; }
+        if ((isim_ui_animations_running() || isim_ui_display_links_active() || isim_ui_update_links_active()) && !backgrounded) {
+            /* Timer callbacks, layout and drawing all consume part of this frame. */
+            isim_ui_set_needs_display();
+            double remaining = 1.0 / 60 - (isim_time() - frame_start);
+            if (timeout > remaining) timeout = fmax(0, remaining);
+        }
         { extern double isim_main_next_due(void); double due = isim_main_next_due(); if (due < timeout) timeout = due; }   /* blocks queued while rendering run right away */
         if (holding && timeout > 0.05) timeout = 0.05;
         struct isim_event ev;

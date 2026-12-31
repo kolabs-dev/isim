@@ -187,7 +187,7 @@ final class _SUIReorderContainerView: _PassthroughViewBase {
             var x: UIView = hit.view
             while let sup = x.superview, x !== self { sup.bringSubviewToFront(x); x = sup }
             hit.view.layer.shadowColor = UIColor.black.cgColor
-            hit.view.layer.shadowOpacity = 0.25; hit.view.layer.shadowRadius = 10; hit.view.layer.shadowOffset = CGSize(width: 0, height: 4)
+            hit.view.layer.shadowOpacity = 0.25; hit.view.layer.shadowRadius = 5; hit.view.layer.shadowOffset = CGSize(width: 0, height: 4)
             UIView.animate(withDuration: 0.2) { hit.view.transform = CGAffineTransform(scaleX: 1.04, y: 1.04) }
             print("isim: reorder lift \(hit.view.itemID.base)")
         case .changed:

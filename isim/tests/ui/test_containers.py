@@ -5,7 +5,7 @@ grids with pinned section headers and footers, scroll indicators and bounce beha
 import re
 
 import pytest
-from isimtest import grep
+from isimtest import grep, ios_major, screen_frames
 
 
 def parent_frame(dump, ident):
@@ -61,7 +61,7 @@ WHITE, GROUPED_BG, SECONDARY_BG, YELLOW = (255, 255, 255), (242, 242, 247), (242
 
 @pytest.mark.os_matrix
 @pytest.mark.parametrize("style", ["automatic", "plain", "grouped", "inset", "sidebar"])
-def test_list_styles(launch, style):
+def test_list_styles(launch, style, ios):
     app = launch("HelloContainers", env={"LIST_STYLE": style})
     app.wait_view(r"id=big")
     app.wait_still()
@@ -72,16 +72,23 @@ def test_list_styles(launch, style):
     apple, carrot = frame(dump, "apple"), parent_frame(dump, "carrot")
     cards = views(dump, "UIView")
     rows = views(dump, r"_TtC7SwiftUI11_SUIListRow")
-    card = next(c for c in cards if c[3] >= 176 and c[1] > 0)          # the Fruits card: 4 rows of 44
-    margin = {"automatic": 20, "plain": 0, "grouped": 0, "inset": 20, "sidebar": 10}[style]
+    glass = ios_major(ios) >= 26
+    # Phone sidebars use grouped cards from iOS 26 onwards.
+    sidebar = style == "sidebar" and not glass
+    height = 52 if glass else 44
+    card = next(c for c in cards if c[3] == 4 * height and c[1] > 0)
+    margin, inset = (16 if glass else 20), 20
+    if style in ("plain", "grouped"):
+        margin, inset = 0, (16 if glass else 20)
+    elif sidebar:
+        margin, inset = 10, 12
     W = frame_of_window(dump)[2]
     assert card[0] == margin and card[2] == W - 2 * margin, f"{style}: rows inset {margin} pt from the edges"
-    assert apple[0] == (12 if style == "sidebar" else 20), "row content inset"
+    assert apple[0] == inset, "row content inset"
     # listRowInsets: Carrot's content 50 pt from the row's leading edge, 20 pt above and below (a 61 pt row)
     assert carrot[0] == 50 and carrot[1] == 20, "listRowInsets"
     assert any(r[3] == 61 for r in rows), "listRowInsets: a taller row"
     # listRowBackground: Banana's row is yellow across the row
-    by = int(card[1] + 44 + 22 + 106) if style != "plain" else None
     bx = int(margin + 300)
     yellow_rows = [y for y in range(100, 600, 2) if near(shot.getpixel((bx, y)), YELLOW)]
     assert len(yellow_rows) >= 18, f"{style}: listRowBackground ({len(yellow_rows)} px)"
@@ -93,17 +100,18 @@ def test_list_styles(launch, style):
         assert near(bg, GROUPED_BG, 6), f"{style}: grouped background {bg}"
     # separators (in the Fruits card): none in sidebars; Cherry's top one hidden (listRowSeparator); Date's tinted red
     card_lines = subtree(dump, "apple", up=2)
-    seps = [v[1] for v in views(card_lines, "UIView") if v[3] < 1]
-    if style == "sidebar":
+    seps = [v[1] for v in views(card_lines, "UIView") if v[3] <= 1]
+    if sidebar:
         assert not seps, f"sidebar: no separators {seps}"
     else:
-        expect = [43.6667, 131.667] + ([175.667] if style in ("plain", "inset") else [])
+        thickness = 1 if glass else 1 / 3
+        edges = (1, 3, 4) if style in ("plain", "inset") else (1, 3)
+        expect = [height * edge - thickness for edge in edges]
         assert [round(y, 1) for y in seps] == [round(y, 1) for y in expect], \
             f"{style}: separators between rows, none above Cherry (listRowSeparator(.hidden, edges: .top)): {seps}"
         reds = [y for y in range(100, 700) if (lambda c: c[0] > 200 and c[0] - c[1] > 25 and c[0] - c[2] > 25)(shot.getpixel((300, y)))]
         assert reds, f"{style}: listRowSeparatorTint(.red)"
-    # headers: grouped styles uppercase, plain / inset bold on a band, sidebar large and bold
-    if style in ("automatic", "grouped"):
+    if not glass and style in ("automatic", "grouped"):
         assert "text=FRUITS" in dump, f"{style}: uppercase header"
     else:
         assert "text=Fruits" in dump, f"{style}: header as written"
@@ -125,6 +133,19 @@ def test_section_expansion(launch):
     assert app.quit() == 0, "exits cleanly"
     assert "id=big" in collapsed and "id=extra-1" not in collapsed, "Section(isExpanded:) collapses"
     assert "id=extra-3" in expanded, "and expands again"
+
+
+@pytest.mark.parametrize("style", ["plain", "inset"])
+def test_list_header_pins(launch, style):
+    # The accessibility text size makes the list long enough to scroll on this phone.
+    app = launch("HelloContainers", device="iphonese", os_version="18.0",
+                 env={"LIST_STYLE": style, "ISIM_CONTENT_SIZE": "UICTContentSizeCategoryAccessibilityL"})
+    app.wait_view(r"id=big")
+    top = screen_frames(app.wait_still())
+    app.drag(200, 300, 200, 230, 0.4, hold=0.3)
+    moved = screen_frames(app.wait_still())
+    assert moved["apple"][1] < top["apple"][1] - 30, "the rows scrolled"
+    assert moved["list-header-0"][1] == pytest.approx(top["list-header-0"][1], abs=0.5), "the header stayed pinned"
 
 
 def test_spacing(launch):
@@ -166,7 +187,7 @@ def test_pinned_lazy_vstack(launch):
     app.wait_view(r"id=footer-2")
     app.wait_still()
     top = app.view_dump()
-    app.send("swipeid pinned-scroll 0 -300 0.8")
+    app.drag(200, 650, 200, 225, 0.5, hold=0.3)  # reach section 1 without relying on release velocity
     app.wait_still()
     dump = app.view_dump()
     app.screenshot("pinned")
@@ -182,7 +203,8 @@ def test_pinned_lazy_vstack(launch):
     # the last visible footer: section 2's footer sits at the bottom edge while section 2 is under it
     f2 = frame(dump, "footer-2")
     vis_bottom = offset + float(re.search(r"\(0 [0-9.]+; 402 x ([0-9.]+)\) id=pinned-scroll", dump).group(1))
-    assert f2[1] == min(1194, vis_bottom - 24), f"footer pinned to the bottom edge ({f2}, bottom {vis_bottom})"
+    # The dump prints six significant figures, so the offset and the footer can round differently.
+    assert f2[1] == pytest.approx(min(1194, vis_bottom - 24), abs=0.01), f"footer pinned to the bottom edge ({f2}, bottom {vis_bottom})"
     assert grep(dump, r"id=header-1").strip(), "header drawn"
 
 
@@ -239,7 +261,7 @@ def test_scroll_indicators_and_bounce(launch):
 
 @pytest.mark.os_matrix
 def test_custom_containers(launch, ios):
-    if int(str(ios[0] or 18)) < 18:
+    if ios_major(ios) < 18:
         pytest.skip("custom containers (Group(subviews:), ForEach(sections:), container values) are iOS 18")
     app = launch("HelloContainers", env={"PAGE": "subviews"})
     app.wait_view(r"id=section-count-2")
@@ -264,7 +286,7 @@ def test_custom_containers(launch, ios):
     assert re.search(r"^transaction origin button", log, re.M), "@Entry in Transaction: withTransaction(\\.origin, ...) reaches .transaction"
     reds = sum(1 for y in range(60, 400) if (lambda c: c[0] > 230 and 140 < c[1] < 200 and 140 < c[2] < 200)(shot.getpixel((10 + 16, y))))
     assert reds >= 20, f"containerValue(\\.cardTint, .red): Beta's card is red ({reds} px)"
-    if int(str(ios[0] or 18)) >= 26:
+    if ios_major(ios) >= 26:
         assert re.search(r"^ring data 0.25 4.0$", log, re.M) and re.search(r"^ring set 0.5 8.0 ring$", log, re.M), \
             "@Animatable: animatableData from the stored vars, not the @AnimatableIgnored one"
 
@@ -324,7 +346,7 @@ def window_rect(dump, ident):
 def test_reorder_containers(launch, ios):
     """iOS 27: reorderable() items in reorderContainer stacks and grids: a long press lifts an item, the others make room
     while it is dragged, the drop calls move with the difference; collections (reorderable(collectionID:))."""
-    if int(str(ios[0] or 18)) < 27:
+    if ios_major(ios) < 27:
         pytest.skip("reordering containers are iOS 27")
     app = launch("HelloContainers", env={"PAGE": "reorder"})
     dump = app.wait_view(r"id=item-R2")

@@ -18,6 +18,9 @@
 NSNotificationName const UITextInputCurrentInputModeDidChangeNotification = @"UITextInputCurrentInputModeDidChangeNotification";
 
 /* ================= positions and ranges ================= */
+@interface UITextField (IsimClear)
+- (BOOL)_isim_clearsAt:(CGPoint)p;                            /* UITextField.m */
+@end
 @implementation UITextPosition @end
 @implementation UITextRange
 - (BOOL)isEmpty { return YES; }
@@ -612,7 +615,7 @@ void isim_ui_show_edit_menu(CGRect rect, NSArray<UIMenuElement *> *elements, voi
     p.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
         return t.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.17 alpha:0.98] : [UIColor colorWithWhite:0.99 alpha:0.98]; }];
     p.layer.cornerRadius = 8;
-    p.layer.shadowColor = UIColor.blackColor.CGColor; p.layer.shadowOpacity = 0.18; p.layer.shadowRadius = 10; p.layer.shadowOffset = CGSizeMake(0, 3);
+    p.layer.shadowColor = UIColor.blackColor.CGColor; p.layer.shadowOpacity = 0.18; p.layer.shadowRadius = 5; p.layer.shadowOffset = CGSizeMake(0, 3);
     p.accessibilityIdentifier = @"isim-edit-menu";
     menu_window.platter = p;
     [menu_window addSubview:p];
@@ -1024,6 +1027,7 @@ enum { TI_NONE, TI_PENDING, TI_LOUPE, TI_HANDLE_START, TI_HANDLE_END };
     BOOL editable = [v _isim_isEditable], selectable = editable || ([view respondsToSelector:@selector(isSelectable)] && [(id)view isSelectable]);
     if (!selectable) return;
     if (count == 1 && !editable && [view respondsToSelector:@selector(_isim_tapItemAt:)] && [(id)view _isim_tapItemAt:p]) return;   /* detected items */
+    if (editable && [view respondsToSelector:@selector(_isim_clearsAt:)] && [(UITextField *)view _isim_clearsAt:p]) return;      /* the clear button */
     NSString *s = text_of(v);
     BOOL wasEditing = view.isFirstResponder;
     if (editable && wasEditing) isim_ui_keyboard_responder_check();      /* (a finger tap after Scribble brings the keyboard back) */
@@ -1067,6 +1071,7 @@ void isim_ui_text_did_end_editing(id<IsimEditableText> v) {
     hide_loupe();
 }
 void isim_ui_text_selection_changed(id<IsimEditableText> v) {
+    if ((id)v == isim_ui_first_responder() && ![v _isim_selectedRange].length) isim_ui_hide_edit_menu();
     isim_ui_set_needs_display();
     isim_ui_keyboard_suggestions_changed();
 }
@@ -1082,12 +1087,34 @@ id<UITextInputTokenizer> isim_ti_tokenizer(id v) {
     if (!st.tokenizer) st.tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:v];
     return st.tokenizer;
 }
+/* The first and last logical cells can share a visual span. Only resolve
+   an endpoint separately when its row has multiple candidates. */
+static NSUInteger selection_endpoint(id<IsimEditableText> v, NSRange r, NSArray<NSValue *> *rects, BOOL end) {
+    NSUInteger edge = end && rects.count ? rects.count - 1 : 0;
+    if (!r.length || rects.count < 2) return edge;
+    CGFloat y = rects[edge].CGRectValue.origin.y;
+    if (rects[end ? edge - 1 : 1].CGRectValue.origin.y != y) return edge;
+    NSUInteger index = end ? NSMaxRange(r) - 1 : r.location;
+    NSValue *cell = [v _isim_selectionRectsForRange:NSMakeRange(index, 1)].firstObject;
+    if (!cell) return edge;
+    CGFloat mid = CGRectGetMidX(cell.CGRectValue);
+    for (NSUInteger i = 0; i < rects.count; i++) {
+        CGRect span = rects[i].CGRectValue;
+        if (span.origin.y == y && CGRectGetMinX(span) <= mid && mid <= CGRectGetMaxX(span)) return i;
+    }
+    return edge;
+}
+CGRect isim_ti_first_rect(id<IsimEditableText> v, NSRange r) {
+    NSArray<NSValue *> *rects = [v _isim_selectionRectsForRange:r];
+    return rects.count ? rects[selection_endpoint(v, r, rects, NO)].CGRectValue : CGRectNull;
+}
 NSArray<UITextSelectionRect *> *isim_ti_selection_rect_objects(id<IsimEditableText> v, NSRange r) {
     NSArray *rects = [v _isim_selectionRectsForRange:r];
+    NSUInteger start = selection_endpoint(v, r, rects, NO), end = selection_endpoint(v, r, rects, YES);
     NSMutableArray *out = [NSMutableArray array];
     for (NSUInteger i = 0; i < rects.count; i++) {
         __IsimSelectionRect *x = [__IsimSelectionRect new];
-        x.isimRect = [rects[i] CGRectValue]; x.isimStart = i == 0; x.isimEnd = i + 1 == rects.count;
+        x.isimRect = [rects[i] CGRectValue]; x.isimStart = i == start; x.isimEnd = i == end;
         [out addObject:x];
     }
     return out;

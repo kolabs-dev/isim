@@ -4,6 +4,7 @@ surviving a relaunch. Port of tests/ui/forms.sh."""
 import re
 
 import pytest
+from isimtest import ios_major, parse_views, screen_frames
 
 VOLUME = r"text=Volume (8[0-9]|9[0-9])%"
 
@@ -19,16 +20,24 @@ def test_forms(launch, ios):
     app.wait_tap_id("menu-Chocolate")
     app.wait_log(r"flavor chocolate")                                  # Picker (menu) pops up and selects
     app.wait_view(r"id=isim-menu", gone=True)
-    app.tap(340, 266)
+    # Use the controls' frames because grouped row heights vary by OS version.
+    frames = screen_frames(app.view_dump())
+    x, y, w, h = frames["copies"]
+    app.tap(x + w - 23, y + h / 2)
     app.wait_log(r"count 3")                                           # Stepper increments a bound value
     app.tap_id("notif")
     app.wait_log(r"notifications false")                               # Toggle bound to @AppStorage
-    app.tap(315, 637)
+    x, y, w, h = frames["size-picker"]
+    app.tap(x + 5 * w / 6, y + h / 2)
     app.wait_log(r"size large")                                        # Picker (segmented)
+    x, y, w, h = frames["volume-slider"]
+    app.drag(x + w / 2, y + h / 2, x + w * 0.8, y + h / 2, 0.3)
+    app.wait_view(VOLUME, what="Slider drags inside a List")
+    if ios_major(ios) >= 26:  # taller rows put Miles behind the floating tabs
+        app.drag(180, 550, 180, 400, 0.4)
+        app.wait_still()
     app.tap_text("Miles")
     app.wait_log(r"unit mi")                                           # Picker (inline rows)
-    app.drag(201, 452, 300, 452, 0.3)
-    app.wait_view(VOLUME, what="Slider drags inside a List")
     app.tap_text("Theme")
     app.wait_view(r"text=Dark")
     app.wait_still()                                                   # the picker page is pushed
@@ -54,4 +63,21 @@ def test_forms(launch, ios):
     app = launch("HelloForms")                                         # same device data
     app.wait_view(lambda d: "text=Chocolate" in d and re.search(VOLUME, d),
                   what="@AppStorage persists across launches")
-    app.quit()
+    assert app.quit() == 0, "exits cleanly"
+
+
+@pytest.mark.parametrize("version, device, scale", [("26", "iphone17", 3), ("27", "iphonese", 2)])
+def test_glass_list_on_pixels(launch, version, device, scale):
+    """Rows of a grouped list are whole pixels high and follow each other without gaps or overlaps, also in sections that
+    start on half a pixel; a stepper is 93 points wide (94 before iOS 26)."""
+    app = launch("HelloForms", os_version=version, device=device)
+    tree = app.wait_view(r"text=Vanilla")
+    assert app.quit() == 0
+    views = parse_views(tree)
+    rows = [v for v in views if v.cls.endswith("_SUIListRow")]
+    assert len(rows) > 4
+    for r in rows:
+        assert abs(r.h * scale - round(r.h * scale)) < 0.01 and r.h >= 52, (r.y, r.h)
+    for r, nxt in zip(rows, rows[1:]):
+        assert nxt.y == 0 or abs(nxt.y - r.y - r.h) < 0.35, (r.y, r.h, nxt.y)      # (0: a new card)
+    assert any(v.cls.endswith("_SUIStepper") and v.w == 93 for v in views)

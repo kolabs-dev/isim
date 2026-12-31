@@ -5,8 +5,26 @@
 #include <math.h>
 
 /* ================= UILabel ================= */
-@implementation UILabel
+/* the label's fonts at a scale (adjustsFontSizeToFitWidth); distances given in points shrink along with them */
+static UIFont *scale_font(UIFont *f, CGFloat scale) { return scale < 1 ? [f fontWithSize:f.pointSize * scale] : f; }
+static NSAttributedString *scale_text(NSAttributedString *s, CGFloat scale) {
+    if (!s.length || scale >= 1) return s;
+    NSMutableAttributedString *m = [s mutableCopy];
+    [s enumerateAttributesInRange:NSMakeRange(0, s.length) options:0 usingBlock:^(NSDictionary *attrs, NSRange r, BOOL *stop) {
+        UIFont *f = attrs[NSFontAttributeName];
+        if (f) [m addAttribute:NSFontAttributeName value:scale_font(f, scale) range:r];
+        for (NSAttributedStringKey key in @[NSKernAttributeName, NSTrackingAttributeName, NSBaselineOffsetAttributeName]) {
+            NSNumber *n = attrs[key];
+            if (n.doubleValue) [m addAttribute:key value:@(n.doubleValue * scale) range:r];
+        }
+    }];
+    return m;
+}
+@implementation UILabel {
+    BOOL _swiftUIText;
+}
 @synthesize sizingRule = _sizingRule;     /* UILetterformAwareAdjusting (iOS 17) */
+@synthesize lineBreakMode = _lineBreakMode, textAlignment = _textAlignment;
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         _font = [UIFont systemFontOfSize:17]; _textColor = UIColor.labelColor; _numberOfLines = 1; _enabled = YES;
@@ -21,32 +39,93 @@
 - (void)_changed { [self invalidateIntrinsicContentSize]; isim_ui_set_needs_display(); }
 - (void)setText:(NSString *)t { BOOL had = _attributedText != nil; _attributedText = nil; if (!had && (t == _text || [t isEqualToString:_text])) return; _text = [t copy]; [self _changed]; }
 @synthesize attributedText = _attributedText;
-- (void)setAttributedText:(NSAttributedString *)a { _attributedText = [a copy]; _text = [a.string copy]; [self _changed]; }
+- (void)setAttributedText:(NSAttributedString *)a {
+    _attributedText = [a copy]; _text = [a.string copy];
+    UIFont *f = a.length ? [a attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] : nil;
+    if (f) _font = f;                                   /* the label takes on the text's first font */
+    [self _changed];
+}
 - (NSAttributedString *)attributedText {
     if (_attributedText) return _attributedText;
     if (!_text) return nil;
     return [[NSAttributedString alloc] initWithString:_text attributes:@{ NSFontAttributeName: _font, NSForegroundColorAttributeName: _textColor }];
 }
+/* Setting a font, colour, alignment or line break mode after the attributed text applies to all of it. Text without an
+   attribute of its own is drawn with the label's, so only the attributes that are there change. */
+- (void)_isim_replace:(NSAttributedStringKey)key with:(id (^)(id own))value {
+    if (!_attributedText.length) return;
+    __block NSMutableAttributedString *m = nil;
+    [_attributedText enumerateAttribute:key inRange:NSMakeRange(0, _attributedText.length) options:0 usingBlock:^(id own, NSRange r, BOOL *stop) {
+        if (!own) return;
+        if (!m) m = [self->_attributedText mutableCopy];
+        [m addAttribute:key value:value(own) range:r];
+    }];
+    if (m) _attributedText = [m copy];
+}
+/* a text size change: each part of an attributed text scales by its own font (nil: it stays as it is) */
+- (void)_isim_mapFonts:(UIFont *(^)(UIFont *font))map {
+    _font = map(_font) ?: _font;
+    [self _isim_replace:NSFontAttributeName with:^id(UIFont *own) { return map(own) ?: own; }];
+    [self _changed]; [self setNeedsLayout];
+}
+- (NSAttributedString *)_isim_ownAttributedText { return _attributedText; }
+- (void)_isim_changeParagraphs:(void (^)(NSMutableParagraphStyle *style))change {
+    [self _isim_replace:NSParagraphStyleAttributeName with:^id(NSParagraphStyle *own) {
+        NSMutableParagraphStyle *style = [own mutableCopy]; change(style); return style;
+    }];
+}
+/* a paragraph style in the attributed text says how lines break and are aligned, otherwise the label does */
+- (NSParagraphStyle *)_isim_ownParagraph { return _attributedText.length ? [_attributedText attribute:NSParagraphStyleAttributeName atIndex:0 effectiveRange:NULL] : nil; }
+- (NSTextAlignment)textAlignment { NSParagraphStyle *ps = [self _isim_ownParagraph]; return ps ? ps.alignment : _textAlignment; }
+- (NSLineBreakMode)lineBreakMode { NSParagraphStyle *ps = [self _isim_ownParagraph]; return ps ? ps.lineBreakMode : _lineBreakMode; }
+- (void)setLineBreakMode:(NSLineBreakMode)mode {
+    if (mode == _lineBreakMode && !_attributedText.length) return;
+    _lineBreakMode = mode;
+    [self _isim_changeParagraphs:^(NSMutableParagraphStyle *style) { style.lineBreakMode = mode; }];
+    [self _changed];
+}
+- (void)setAdjustsFontSizeToFitWidth:(BOOL)b { if (b == _adjustsFontSizeToFitWidth) return; _adjustsFontSizeToFitWidth = b; isim_ui_set_needs_display(); }
+- (void)setMinimumScaleFactor:(CGFloat)s { if (s == _minimumScaleFactor) return; _minimumScaleFactor = s; isim_ui_set_needs_display(); }
+- (void)setAllowsDefaultTighteningForTruncation:(BOOL)b { if (b == _allowsDefaultTighteningForTruncation) return; _allowsDefaultTighteningForTruncation = b; isim_ui_set_needs_display(); }
+/* SwiftUI hyphenates words that are too long for the line, UIKit breaks them after any letter */
+- (void)set_isimHyphenates:(BOOL)b { _swiftUIText = b; }
+- (BOOL)_isimHyphenates { return _swiftUIText; }
+- (IsimLabelStyle)_isim_labelStyle {
+    switch (self.lineBreakMode) {
+        case NSLineBreakByTruncatingHead: return IsimLabelText | IsimLabelTruncateHead;
+        case NSLineBreakByTruncatingMiddle: return IsimLabelText | IsimLabelTruncateMiddle;
+        case NSLineBreakByCharWrapping: return IsimLabelText | IsimLabelBreakCharacters;
+        default: return IsimLabelText | (_swiftUIText ? IsimLabelHyphenates : 0);
+    }
+}
 /* the label's text measured with its attributes when it has some; with the oversize sizing rule (iOS 17) the ink of
-   tall scripts that reaches outside the line boxes is added */
-- (UIEdgeInsets)_isim_overhang:(CGFloat)maxw lines:(NSInteger)lines font:(UIFont *)f {
+   tall scripts that reaches outside the line boxes is added. attributed: the attributed text, maybe scaled */
+- (UIEdgeInsets)_isim_overhang:(CGFloat)maxw lines:(NSInteger)lines font:(UIFont *)f attributed:(NSAttributedString *)a {
     if (_sizingRule != UILetterformAwareSizingRuleOversize || !_text.length) return UIEdgeInsetsZero;
-    return isim_ui_ink_overhang(self.attributedText, f, _textColor, maxw, lines);
+    return isim_ui_ink_overhang(a ?: self.attributedText, f, _textColor, maxw, lines);
+}
+- (CGSize)_isim_textSize:(CGFloat)maxw lines:(NSInteger)lines font:(UIFont *)f attributed:(NSAttributedString *)a {
+    IsimLabelStyle style = [self _isim_labelStyle];
+    return a ? isim_ui_measure_attributed_label(a, f, _textColor, maxw, lines, style) : isim_ui_measure_label(_text, f, maxw, lines, style);
 }
 - (CGSize)_isim_measure:(CGFloat)maxw lines:(NSInteger)lines font:(UIFont *)f {
-    CGSize s = _attributedText ? isim_ui_measure_attributed(_attributedText, f, _textColor, maxw, lines) : isim_ui_measure(_text, f, maxw, lines);
-    UIEdgeInsets o = [self _isim_overhang:maxw lines:lines font:f];
+    CGSize s = [self _isim_textSize:maxw lines:lines font:f attributed:_attributedText];
+    UIEdgeInsets o = [self _isim_overhang:maxw lines:lines font:f attributed:_attributedText];
     s.height += o.top + o.bottom;
     return s;
 }
-- (void)setSizingRule:(UILetterformAwareSizingRule)r { _sizingRule = r; [self _changed]; }
-- (void)setBaselineAdjustment:(UIBaselineAdjustment)b { _baselineAdjustment = b; isim_ui_set_needs_display(); }
+- (void)setSizingRule:(UILetterformAwareSizingRule)r { if (r == _sizingRule) return; _sizingRule = r; [self _changed]; }
+- (void)setBaselineAdjustment:(UIBaselineAdjustment)b { if (b == _baselineAdjustment) return; _baselineAdjustment = b; isim_ui_set_needs_display(); }
 /* a truncated label shows its full text as a tooltip on iPad (UIToolTipInteraction, UIHover.m) */
 - (void)setShowsExpansionTextWhenTruncated:(BOOL)b { _showsExpansionTextWhenTruncated = b; [self _isim_updateExpansion]; }
 - (BOOL)_isim_truncated {
     if (!_text.length || self.bounds.size.width <= 0) return NO;
-    CGSize full = [self _isim_measure:_numberOfLines == 1 ? 0 : self.bounds.size.width lines:0 font:[self _effectiveFont]];
-    return full.width > self.bounds.size.width + 0.5 || full.height > self.bounds.size.height + 0.5;
+    CGSize size = self.bounds.size;
+    CGFloat scale = [self _isim_scaleToFit:size];
+    UIFont *f = scale_font(_font, scale); NSAttributedString *a = scale_text(_attributedText, scale);
+    CGSize full = [self _isim_textSize:_numberOfLines == 1 ? 0 : size.width lines:0 font:f attributed:a];
+    CGSize shown = [self _isim_textSize:_numberOfLines == 1 ? 0 : size.width lines:[self _isim_lines:size font:f attributed:a] font:f attributed:a];
+    return full.width > size.width + 0.5 || full.height > shown.height + 0.5;
 }
 - (void)_isim_updateExpansion {
     static char k;
@@ -56,15 +135,37 @@
     i.defaultToolTip = want ? _text : nil;
 }
 - (void)layoutSubviews { [super layoutSubviews]; if (_showsExpansionTextWhenTruncated) [self _isim_updateExpansion]; }
-- (void)setFont:(UIFont *)f { _font = f ?: [UIFont systemFontOfSize:17]; [self _changed]; }
-- (void)setTextColor:(UIColor *)c { _textColor = c ?: UIColor.labelColor; isim_ui_set_needs_display(); }
-- (void)setShadowColor:(UIColor *)c { _shadowColor = c; isim_ui_set_needs_display(); }
-- (void)setShadowOffset:(CGSize)o { _shadowOffset = o; isim_ui_set_needs_display(); }
-- (void)setTextAlignment:(NSTextAlignment)a { _textAlignment = a; isim_ui_set_needs_display(); }
-- (void)setNumberOfLines:(NSInteger)n { _numberOfLines = n; [self _changed]; }
-- (void)setPreferredMaxLayoutWidth:(CGFloat)w { _preferredMaxLayoutWidth = w; [self _changed]; }
-- (void)setEnabled:(BOOL)e { _enabled = e; isim_ui_set_needs_display(); }
-- (void)setHighlighted:(BOOL)h { _highlighted = h; isim_ui_set_needs_display(); }
+- (void)setFont:(UIFont *)f {
+    /* Even the current font, color or alignment can override an attributed run. */
+    f = f ?: [UIFont systemFontOfSize:17];
+    if (f == _font && !_attributedText.length) return;
+    _font = f;
+    [self _isim_replace:NSFontAttributeName with:^id(id own) { return f; }]; [self _changed];
+}
+- (void)setTextColor:(UIColor *)c {
+    c = c ?: UIColor.labelColor;
+    if (isim_ui_same_color(_textColor, c) && !_attributedText.length) return;
+    _textColor = c;
+    [self _isim_replace:NSForegroundColorAttributeName with:^id(id own) { return c; }]; isim_ui_set_needs_display();
+}
+- (void)setShadowColor:(UIColor *)c { if (isim_ui_same_color(_shadowColor, c)) return; _shadowColor = c; isim_ui_set_needs_display(); }
+- (void)setShadowOffset:(CGSize)o {
+    if (!CGSizeEqualToSize(o, _shadowOffset)) isim_ui_set_needs_display();
+    _shadowOffset = o;
+}
+- (void)setTextAlignment:(NSTextAlignment)a {
+    if (a == _textAlignment && !_attributedText.length) return;
+    _textAlignment = a;
+    [self _isim_changeParagraphs:^(NSMutableParagraphStyle *style) { style.alignment = a; }]; isim_ui_set_needs_display();
+}
+- (void)setNumberOfLines:(NSInteger)n { if (n == _numberOfLines) return; _numberOfLines = n; [self _changed]; }
+- (void)setPreferredMaxLayoutWidth:(CGFloat)w {
+    CGFloat old = _preferredMaxLayoutWidth; _preferredMaxLayoutWidth = w;
+    if (w != old) [self _changed];
+}
+- (void)setEnabled:(BOOL)e { if (e == _enabled) return; _enabled = e; isim_ui_set_needs_display(); }
+- (void)setHighlighted:(BOOL)h { if (h == _highlighted) return; _highlighted = h; isim_ui_set_needs_display(); }
+- (void)setHighlightedTextColor:(UIColor *)c { if (isim_ui_same_color(_highlightedTextColor, c)) return; _highlightedTextColor = c; if (_highlighted) isim_ui_set_needs_display(); }
 - (CGFloat)_wrapWidth {
     if (_numberOfLines == 1) return 0;
     if (_preferredMaxLayoutWidth > 0) return _preferredMaxLayoutWidth;
@@ -77,26 +178,82 @@
     }
     return UIScreen.mainScreen.bounds.size.width;
 }
-- (UIFont *)_effectiveFont {
-    if (!_adjustsFontSizeToFitWidth || _numberOfLines != 1 || self.bounds.size.width <= 0) return _font;
-    UIFont *f = _font; CGFloat minSize = _font.pointSize * (_minimumScaleFactor > 0 ? _minimumScaleFactor : 0.5);
-    while (f.pointSize > minSize && isim_ui_measure(_text, f, 0, 1).width > self.bounds.size.width) f = [f fontWithSize:f.pointSize - 0.5];
-    return f;
+/* Whether the whole text has room at a scale: on the label's one line, or in its lines and height. */
+- (BOOL)_isim_fits:(CGSize)size scale:(CGFloat)scale width:(CGFloat *)width {
+    UIFont *f = scale_font(_font, scale); NSAttributedString *a = scale_text(_attributedText, scale);
+    if (_numberOfLines == 1) {
+        *width = [self _isim_textSize:0 lines:1 font:f attributed:a].width;
+        return *width <= size.width + 0.01;                    /* Auto Layout's arithmetic can offer a hair less */
+    }
+    CGFloat all = [self _isim_textSize:size.width lines:0 font:f attributed:a].height;
+    return (size.height <= 0 || all <= size.height + 0.5) &&
+           (_numberOfLines <= 0 || all <= [self _isim_textSize:size.width lines:_numberOfLines font:f attributed:a].height + 0.01);
 }
+/* adjustsFontSizeToFitWidth: the largest scale, down to minimumScaleFactor, at which the text fits */
+- (CGFloat)_isim_scaleToFit:(CGSize)size {
+    CGFloat low = _minimumScaleFactor > 0 ? _minimumScaleFactor : 0.5, high = 1, wide, narrow;
+    if (!_adjustsFontSizeToFitWidth || !_text.length || size.width <= 0 || low >= 1) return 1;
+    if ([self _isim_fits:size scale:1 width:&wide]) return 1;
+    BOOL one = _numberOfLines == 1;
+    /* Modern single-line drawing uses quarter-point sizes. Searching in
+       points and stopping within a pixel can skip the last size that fits. */
+    if (one && isim_ui_glass()) {
+        CGFloat units = 4 * _font.pointSize;
+        if (!isfinite(units) || units < 1) return low;
+        CGFloat lo = MAX(1, floor(units * low)), hi = ceil(units);
+        while (hi - lo > 1) {
+            CGFloat mid = floor(lo + (hi - lo) / 2);
+            if (!(mid > lo && mid < hi)) break;
+            if ([self _isim_fits:size scale:mid / units width:&narrow]) lo = mid;
+            else hi = mid;
+        }
+        /* The minimum can lie between quarter points. Use it exactly
+           if no larger step fits, as SwiftUI's fitted line does. */
+        return MAX(low, lo / units);
+    }
+    if (![self _isim_fits:size scale:low width:&narrow]) return low;
+    CGFloat pixel = 1 / isim_ui_device()->scale;
+    for (int i = 0; i < 12 && (high - low) * _font.pointSize > (one ? 1.0 / 64 : 1.0 / 8); i++) {
+        if (one && size.width - narrow < pixel) break;
+        /* the width is nearly proportional to the size: start where a straight line would fit */
+        CGFloat middle = one && i < 6 ? low + (high - low) * (size.width - narrow) / (wide - narrow) : (low + high) / 2, w = 0;
+        if ([self _isim_fits:size scale:middle width:&w]) { low = middle; narrow = w; }
+        else { high = middle; wide = w; }
+    }
+    return low;
+}
+/* the lines that are drawn: no more than are allowed, nor than have room in the label's height (at least one) */
+- (NSInteger)_isim_lines:(CGSize)size font:(UIFont *)f attributed:(NSAttributedString *)a {
+    if (_numberOfLines == 1 || size.height <= 0) return _numberOfLines;
+    /* SwiftUI fits whole lines using fractional font metrics. The fallback font
+       backend rounds the measured block up to whole points; don't lose its last line. */
+    CGFloat room = size.height + (_swiftUIText && !a && isim_ui_glass() ? 1.0 : 0.5);
+    if ([self _isim_textSize:size.width lines:_numberOfLines font:f attributed:a].height <= room) return _numberOfLines;
+    NSInteger n = MAX(1, (NSInteger)(room / fmax(1, f.lineHeight)));
+    if (_numberOfLines > 0) n = MIN(n, _numberOfLines);
+    while (n > 1 && [self _isim_textSize:size.width lines:n font:f attributed:a].height > room) n--;
+    while ((_numberOfLines <= 0 || n < _numberOfLines) && [self _isim_textSize:size.width lines:n + 1 font:f attributed:a].height <= room) n++;
+    return n;
+}
+/* a label is as large as its text, which from iOS 26 is measured in whole pixels */
+static CGSize label_size(CGSize s) { return isim_ui_glass() ? s : CGSizeMake(ceil(s.width), ceil(s.height)); }
 - (CGSize)intrinsicContentSize {
     if (!_text.length) return CGSizeZero;
     CGSize s = [self _isim_measure:[self _wrapWidth] lines:_numberOfLines font:_font];
-    return CGSizeMake(ceil(s.width), ceil(s.height));
+    return label_size(s);
 }
 - (CGSize)_isim_intrinsicSizeForWidth:(CGFloat)w {
     if (_numberOfLines == 1 || _preferredMaxLayoutWidth > 0 || w <= 0) return [self intrinsicContentSize];
     if (!_text.length) return CGSizeZero;
     CGSize s = [self _isim_measure:w lines:_numberOfLines font:_font];
-    return CGSizeMake(ceil(s.width), ceil(s.height));
+    return label_size(s);
 }
 - (CGSize)sizeThatFits:(CGSize)size {
-    CGSize s = [self _isim_measure:_numberOfLines == 1 ? 0 : size.width lines:_numberOfLines font:_font];
-    return CGSizeMake(ceil(s.width), ceil(s.height));
+    /* SwiftUI text takes the width of the truncated line. A standalone
+       single-line UIKit label still measures its ideal width. */
+    CGFloat width = _numberOfLines == 1 && !(_swiftUIText && isim_ui_glass()) ? 0 : size.width;
+    CGSize s = [self _isim_measure:width lines:_numberOfLines font:_font];
+    return label_size(s);
 }
 - (CGRect)textRectForBounds:(CGRect)b limitedToNumberOfLines:(NSInteger)n {
     CGSize s = [self _isim_measure:n == 1 ? 0 : b.size.width lines:n font:_font];
@@ -105,38 +262,118 @@
 /* allowsDefaultTighteningForTruncation: a one-line text a little too wide draws with its letters closer together
    (up to 5% of the font size per letter) before it is truncated */
 - (NSAttributedString *)_isim_tightened:(CGFloat)width font:(UIFont *)f color:(UIColor *)c {
-    if (!_allowsDefaultTighteningForTruncation || _numberOfLines != 1 || _attributedText || _text.length < 2) return nil;
-    CGFloat w = isim_ui_measure(_text, f, 0, 1).width;
+    if (!_allowsDefaultTighteningForTruncation || _numberOfLines != 1 || _attributedText || _text.length < 2 || self.lineBreakMode < NSLineBreakByTruncatingHead) return nil;
+    CGFloat w = isim_ui_measure_label(_text, f, 0, 1, IsimLabelText).width;
     if (w <= width) return nil;
     CGFloat kern = fmax((width - w) / (CGFloat)(_text.length - 1), -0.05 * f.pointSize);
     return [[NSAttributedString alloc] initWithString:_text attributes:@{ NSFontAttributeName: f, NSForegroundColorAttributeName: c, NSKernAttributeName: @(kern) }];
 }
-- (void)drawTextInRect:(CGRect)r {
-    UIColor *c = _highlighted && _highlightedTextColor ? _highlightedTextColor : _textColor;
-    UIFont *ef = [self _effectiveFont];
-    UIEdgeInsets o = [self _isim_overhang:_numberOfLines == 1 ? 0 : r.size.width lines:_numberOfLines font:ef];
-    r = UIEdgeInsetsInsetRect(r, o);
-    if (ef != _font && _baselineAdjustment != UIBaselineAdjustmentAlignCenters) {
-        /* shrunk text: keep the original line's baseline, or its top (the drawing centres the rect it is given) */
-        CGFloat h0 = ceil(_font.lineHeight), h1 = ceil(ef.lineHeight), top0 = r.origin.y + (r.size.height - h0) / 2;
-        CGFloat top1 = _baselineAdjustment == UIBaselineAdjustmentAlignBaselines ? top0 + _font.ascender - ef.ascender : top0;
-        r = CGRectMake(r.origin.x, top1, r.size.width, h1);
+/* from iOS 26 lines and baselines are drawn on whole pixels (isim_text_draw_box) */
+static CGFloat on_line_pixel(CGFloat v) { CGFloat u = isim_ui_device()->scale; return isim_ui_glass() ? floor(v * u + 0.501) / u : v; }
+/* the first baseline below the top of one line of the text, as it is drawn */
+- (CGFloat)_isim_baseline:(UIFont *)f attributed:(NSAttributedString *)a {
+    CGFloat baseline = 0.952 * f.pointSize;
+    if (!isim_ui_glass() || a || f._isim_family) {
+        NSAttributedString *s = a ?: [[NSAttributedString alloc] initWithString:_text attributes:@{ NSFontAttributeName: f }];
+        void *layout = isim_tl_create(isim_ui_markup(s, f, _textColor, NULL, NULL).UTF8String, 0, 0, 0, 0, 0, NULL, NULL);
+        int start, length; double box[4];
+        isim_tl_line(layout, 0, &start, &length, box, &baseline);
+        isim_tl_free(layout);
     }
-    NSAttributedString *tight = [self _isim_tightened:r.size.width font:ef color:c];
-    if (_shadowColor && (_text.length || _attributedText.length)) {
+    return on_line_pixel(baseline);
+}
+- (void)_isim_draw:(NSAttributedString *)a font:(UIFont *)f color:(UIColor *)c rect:(CGRect)r lines:(NSInteger)lines style:(IsimLabelStyle)style {
+    CGFloat alpha = _enabled ? 1 : 0.4;
+    if (a) isim_ui_draw_attributed_label(a, f, c, r, _textAlignment, lines, alpha, style);
+    else isim_ui_draw_label(_text, f, c, r, _textAlignment, lines, alpha, style);
+}
+- (BOOL)_isim_usesWholePointTitleInset { return NO; }
+/* SwiftUI keeps offscreen List rows mounted. Reject only the text draw,
+   in the current context's coordinates, before computing the line count. */
+static BOOL outside_text_clip(CGRect r, UIFont *font, NSString *text) {
+    CGContextRef cg = isim_cg_current_context();
+    if (!cg || !(r.size.height > 0 && r.size.width > 0)) return NO;
+    CGRect clip = CGContextGetClipBoundingBox(cg);
+    /* A short frame still draws one line. With explicit spacing each
+       baseline step can also round up a pixel. Keep the full path for
+       tiny type and tall paragraphs where that drift can accumulate. */
+    CGFloat line = font.lineHeight;
+    if (!(line >= 12 && r.size.height <= 16 * line)) return NO;
+    CGFloat pad = 3 * line;
+    if (!(CGRectGetMaxY(r) + pad < CGRectGetMinY(clip) || CGRectGetMinY(r) - pad > CGRectGetMaxY(clip))) return NO;
+    /* Nonuniform or subpixel scaling can change wrapping at draw time. */
+    CGAffineTransform m = CGContextGetCTM(cg);
+    if (m.b || m.c || !(m.a >= 1 && fabs(m.d) == m.a)) return NO;
+    /* Only Latin-1. Stacked combining marks and fallback fonts can escape
+       ordinary line metrics. UTF-8 above U+00FF starts above 0xc3. */
+    const unsigned char *p = (const unsigned char *)text.UTF8String;
+    if (!p) return NO;
+    while (*p && *p <= 0xc3) p++;
+    return !*p;
+}
+- (void)drawTextInRect:(CGRect)r {
+    if (!_text.length) return;
+    /* Above the text optical size, drawing can register another font face. */
+    if (_swiftUIText && !_attributedText && !_shadowColor && !_adjustsFontSizeToFitWidth &&
+        _lineBreakMode == NSLineBreakByTruncatingTail && _sizingRule != UILetterformAwareSizingRuleOversize &&
+        _font.pointSize <= 17 && !_font._isim_family && isim_ui_glass() && outside_text_clip(r, _font, _text)) return;
+    UIColor *c = _highlighted && _highlightedTextColor ? _highlightedTextColor : _textColor;
+    BOOL one = _numberOfLines == 1;
+    CGFloat scale = [self _isim_scaleToFit:r.size];
+    UIFont *f = scale_font(_font, scale);
+    NSAttributedString *a = scale_text(_attributedText, scale);
+    r = UIEdgeInsetsInsetRect(r, [self _isim_overhang:one ? 0 : r.size.width lines:_numberOfLines font:f attributed:a]);
+    /* Glass labels centre a fitted line within the full line box. Menu actions
+       round their top inset up to a point instead of the nearest display pixel. */
+    if (scale < 1 && one && _baselineAdjustment != UIBaselineAdjustmentAlignCenters) {
+        if (isim_ui_glass() && _baselineAdjustment == UIBaselineAdjustmentAlignBaselines) {
+            if ([self _isim_usesWholePointTitleInset]) {
+                CGFloat height = [self _isim_textSize:0 lines:1 font:f attributed:a].height;
+                CGFloat spare = fmax(0, r.size.height - height);
+                r.origin.y += fmin(spare, ceil(spare / 2 - 1e-6));
+                r.size.height -= spare;
+            }
+        } else {
+            /* shrunk text: keep the original line's baseline, or its top (the drawing centres the rect it is given) */
+            CGFloat before = [self _isim_textSize:0 lines:1 font:_font attributed:_attributedText].height;
+            CGFloat after = [self _isim_textSize:0 lines:1 font:f attributed:a].height;
+            CGFloat top = on_line_pixel(fmax(0, (r.size.height - before) / 2));
+            if (_baselineAdjustment == UIBaselineAdjustmentAlignBaselines) top += [self _isim_baseline:_font attributed:_attributedText] - [self _isim_baseline:f attributed:a];
+            r = CGRectMake(r.origin.x, r.origin.y + top, r.size.width, after);
+        }
+    }
+    NSAttributedString *tight = [self _isim_tightened:r.size.width font:f color:c];
+    if (tight) a = tight;
+    NSLineBreakMode mode = self.lineBreakMode;
+    IsimLabelStyle style = [self _isim_labelStyle];
+    NSInteger lines = [self _isim_lines:r.size font:f attributed:a];
+    BOOL clipped = NO;
+    if (mode < NSLineBreakByTruncatingHead && lines > 0) {
+        /* no ellipsis: the whole text, laid out from the first visible line and cut off after the last. One line that clips
+           runs on past the edge; lines that wrap end after the last word or character that fits */
+        BOOL runs = one && mode == NSLineBreakByClipping;
+        CGSize shown = [self _isim_textSize:one ? 0 : r.size.width lines:lines font:f attributed:a];
+        CGSize all = [self _isim_textSize:runs ? 0 : r.size.width lines:0 font:f attributed:a];
+        if (all.height > shown.height + 0.01 || (runs && all.width > r.size.width + 0.01)) {
+            clipped = YES;
+            CGFloat top = r.origin.y + on_line_pixel(fmax(0, (r.size.height - shown.height) / 2));
+            isim_gfx_save();
+            isim_gfx_clip_rounded(r.origin.x, top, r.size.width, shown.height, 0);
+            CGFloat width = runs ? fmax(all.width, r.size.width) : r.size.width;
+            r = CGRectMake(isim_ui_drawing_rtl ? CGRectGetMaxX(r) - width : r.origin.x, top, width, all.height);
+            lines = 0; style &= ~IsimLabelText;            /* the words of the visible lines stay where they are */
+        }
+    }
+    if (_shadowColor) {
         /* the text again in the shadow colour, offset, unblurred, under it */
         CGRect sr = CGRectOffset(r, _shadowOffset.width, _shadowOffset.height);
-        NSAttributedString *src = tight ?: _attributedText;
-        if (src) {
-            NSMutableAttributedString *m = [src mutableCopy];
-            [m removeAttribute:NSBackgroundColorAttributeName range:NSMakeRange(0, m.length)];
-            [m addAttribute:NSForegroundColorAttributeName value:_shadowColor range:NSMakeRange(0, m.length)];
-            isim_ui_draw_attributed(m, ef, _shadowColor, sr, _textAlignment, _numberOfLines, _enabled ? 1 : 0.4);
-        } else isim_ui_draw_text(_text, ef, _shadowColor, sr, _textAlignment, _numberOfLines, _enabled ? 1 : 0.4);
+        NSMutableAttributedString *m = [a mutableCopy];
+        [m removeAttribute:NSBackgroundColorAttributeName range:NSMakeRange(0, m.length)];
+        [m addAttribute:NSForegroundColorAttributeName value:_shadowColor range:NSMakeRange(0, m.length)];
+        [self _isim_draw:m font:f color:_shadowColor rect:sr lines:lines style:style];
     }
-    if (tight) { isim_ui_draw_attributed(tight, ef, c, r, _textAlignment, _numberOfLines, _enabled ? 1 : 0.4); return; }
-    if (_attributedText) { isim_ui_draw_attributed(_attributedText, [self _effectiveFont], c, r, _textAlignment, _numberOfLines, _enabled ? 1 : 0.4); return; }
-    isim_ui_draw_text(_text, [self _effectiveFont], c, r, _textAlignment, _numberOfLines, _enabled ? 1 : 0.4);
+    [self _isim_draw:a font:f color:c rect:r lines:lines style:style];
+    if (clipped) isim_gfx_restore();
 }
 - (void)_isim_drawContent { [self drawTextInRect:self.bounds]; }
 - (NSString *)description { return [NSString stringWithFormat:@"%@; text = '%@'>", [[super description] substringToIndex:[super description].length - 1], _text]; }
@@ -184,6 +421,7 @@
 - (UIControlState)state {
     return (_highlighted ? UIControlStateHighlighted : 0) | (_enabled ? 0 : UIControlStateDisabled) | (_selected ? UIControlStateSelected : 0);
 }
+- (void)setContentHorizontalAlignment:(UIControlContentHorizontalAlignment)a { if (a == _contentHorizontalAlignment) return; _contentHorizontalAlignment = a; [self setNeedsLayout]; }
 - (void)setEnabled:(BOOL)e { _enabled = e; isim_ui_set_needs_display(); }
 - (void)setSelected:(BOOL)s { _selected = s; isim_ui_set_needs_display(); }
 - (void)setHighlighted:(BOOL)h { _highlighted = h; isim_ui_set_needs_display(); }
@@ -289,7 +527,7 @@ typedef NS_ENUM(NSInteger, IsimButtonStyle) { IsimPlain, IsimTinted, IsimGray, I
 + (instancetype)borderedButtonConfiguration { return [self _style:IsimGray]; }
 + (instancetype)borderedTintedButtonConfiguration { return [self _style:IsimTinted]; }
 + (instancetype)borderedProminentButtonConfiguration { return [self _style:IsimFilled]; }
-+ (instancetype)glassButtonConfiguration { UIButtonConfiguration *c = [self _style:IsimGlass]; c.cornerStyle = UIButtonConfigurationCornerStyleCapsule; c.contentInsets = NSDirectionalEdgeInsetsMake(10, 16, 10, 16); return c; }
++ (instancetype)glassButtonConfiguration { UIButtonConfiguration *c = [self _style:IsimGlass]; c.cornerStyle = UIButtonConfigurationCornerStyleCapsule; return c; }     /* (the same insets as the others) */
 + (instancetype)prominentGlassButtonConfiguration { UIButtonConfiguration *c = [self glassButtonConfiguration]; c.style = IsimProminentGlass; return c; }
 + (instancetype)clearGlassButtonConfiguration { UIButtonConfiguration *c = [self glassButtonConfiguration]; c.style = IsimClearGlass; return c; }
 + (instancetype)prominentClearGlassButtonConfiguration { UIButtonConfiguration *c = [self glassButtonConfiguration]; c.style = IsimProminentClearGlass; return c; }
@@ -327,6 +565,15 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     NSMutableArray *all = [NSMutableArray array]; leaves(popup ? b.menu : holder, all);
     for (UIAction *x in all) x.state = x == a ? UIMenuElementStateOn : UIMenuElementStateOff;
     if (popup) { NSLog(@"isim: pop-up button shows %@", a.title); [b invalidateIntrinsicContentSize]; [b setNeedsUpdateConfiguration]; isim_ui_set_needs_display(); }
+}
+/* button contents stand on whole points, from iOS 26 on whole pixels; a title half a pixel off goes to the one above */
+static CGFloat button_unit(void) { return isim_ui_glass() ? isim_ui_device()->scale : 1; }
+static CGFloat text_up(CGFloat v) { CGFloat u = button_unit(); return ceil(v * u - (u > 1 ? 0.02 : 0)) / u; }
+static CGFloat on_pixel(CGFloat v) { CGFloat u = button_unit(); return round(v * u) / u; }
+static CGFloat halves_down(CGFloat v) { CGFloat u = button_unit(); return isim_ui_glass() ? ceil(v * u - .51) / u : round(v * u) / u; }
+static CGFloat title_top(CGRect r, CGFloat h) {
+    CGFloat y = r.origin.y + (r.size.height - h) / 2;
+    return isim_ui_glass() ? floor(y * button_unit() + 0.02) / button_unit() : y;
 }
 @implementation UIButton { NSMutableDictionary<NSNumber *, NSString *> *_titles; NSMutableDictionary<NSNumber *, UIColor *> *_colors; UILabel *_label;
     NSMutableDictionary<NSNumber *, UIImage *> *_images; NSMutableDictionary<NSNumber *, UIImageSymbolConfiguration *> *_symbolConfigs;
@@ -498,11 +745,19 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
 - (UIImageSymbolConfiguration *)_isim_symbolConfigurationForState:(UIControlState)s { return _symbolConfigs[@(s)] ?: _symbolConfigs[@(UIControlStateNormal)]; }
 /* setting a menu turns on the context menu interaction (a long press shows it) */
 - (void)setMenu:(UIMenu *)m { _menu = [m copy]; self.contextMenuInteractionEnabled = m != nil; }
+/* iOS 26: a system button without a title shows a large symbol of body text, and is as large as that */
+- (BOOL)_isim_onlySymbol { return isim_ui_glass() && !_configuration && _buttonType == UIButtonTypeSystem && !self.currentTitle.length && !self.currentAttributedTitle.length && [self imageForState:self.state].symbolImage; }
 - (UIImage *)currentImage {
     UIImage *i = _configuration.image ?: [self imageForState:self.state];
     UIImageSymbolConfiguration *c = [self _isim_symbolConfigurationForState:self.state] ?: _configuration.preferredSymbolConfigurationForImage;
     if (c && i.symbolImage) i = [i imageByApplyingSymbolConfiguration:c];
-    else if (i.symbolImage && !i.symbolConfiguration) i = [i imageByApplyingSymbolConfiguration:[UIImageSymbolConfiguration configurationWithFont:[self _font]]];
+    else if (i.symbolImage && !i.symbolConfiguration) {
+        UIFont *font = [self _font];
+        /* a configured button's symbol is the large one, unless its own configuration says otherwise */
+        UIImageSymbolScale scale = _configuration && isim_ui_glass() ? UIImageSymbolScaleLarge : UIImageSymbolScaleDefault;
+        if ([self _isim_onlySymbol]) { font = [UIFont systemFontOfSize:17]; scale = UIImageSymbolScaleLarge; }
+        i = [i imageByApplyingSymbolConfiguration:[UIImageSymbolConfiguration configurationWithFont:font scale:scale]];
+    }
     return i;
 }
 - (NSString *)titleForState:(UIControlState)s { return _titles[@(s)] ?: _titles[@(UIControlStateNormal)]; }
@@ -532,7 +787,8 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     if (!_configuration) return _contentEdgeInsets;
     NSDirectionalEdgeInsets d = _configuration.contentInsets;
     UIImage *ind = [self _isim_indicatorImage];
-    return UIEdgeInsetsMake(d.top, d.leading, d.bottom, d.trailing + (ind ? ind.size.width + 6 : 0));
+    CGFloat trailing = d.trailing + (ind ? ind.size.width + 6 : 0);
+    return [self _isim_isRTL] ? UIEdgeInsetsMake(d.top, trailing, d.bottom, d.leading) : UIEdgeInsetsMake(d.top, d.leading, d.bottom, trailing);
 }
 /* the pop-up indicator after the title: asked for, or automatic for a menu button that changes its selection */
 - (UIImage *)_isim_indicatorImage {
@@ -568,7 +824,8 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     if (!self.enabled) return UIColor.tertiaryLabelColor;
     if (_configuration.baseForegroundColor) return _configuration.baseForegroundColor;
     if ([self _isim_selectionLook]) return _configuration.style == IsimTinted ? UIColor.whiteColor : self.tintColor;
-    if (_configuration.style == IsimGlass || _configuration.style == IsimClearGlass) return UIColor.labelColor;   /* glass glyphs are monochrome */
+    if (_configuration.style == IsimGlass) return isim_ui_glass_ink();
+    if (_configuration.style == IsimClearGlass || (_configuration.style == IsimGray && isim_ui_glass())) return UIColor.labelColor;   /* glass glyphs are monochrome */
     return _configuration.style == IsimFilled || _configuration.style == IsimProminentGlass || _configuration.style == IsimProminentClearGlass ? UIColor.whiteColor : self.tintColor;
 }
 - (BOOL)_isim_glassStyle { IsimButtonStyle s = _configuration.style; return _configuration && s >= IsimGlass; }
@@ -578,8 +835,8 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     if ([self _isim_selectionLook]) return _configuration.style == IsimTinted ? (base ?: self.tintColor) : [(base ?: self.tintColor) colorWithAlphaComponent:0.15];
     switch (_configuration.style) {
     case IsimFilled: return self.enabled ? (base ?: self.tintColor) : UIColor.tertiarySystemFillColor;
-    case IsimTinted: return [(base ?: self.tintColor) colorWithAlphaComponent:0.15];
-    case IsimGray: case IsimBordered: return base ?: UIColor.tertiarySystemFillColor;
+    case IsimTinted: return [(base ?: self.tintColor) colorWithAlphaComponent:!isim_ui_glass() ? .15 : isim_ui_style() == UIUserInterfaceStyleDark ? .25 : .18];
+    case IsimGray: case IsimBordered: return base ?: (isim_ui_glass() ? UIColor.secondarySystemFillColor : UIColor.tertiarySystemFillColor);
     default: return base;
     }
 }
@@ -590,15 +847,30 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     case UIButtonConfigurationCornerStyleSmall: return 4;
     case UIButtonConfigurationCornerStyleLarge: return 12;
     case UIButtonConfigurationCornerStyleFixed: return self.layer.cornerRadius;
-    default: return isim_ui_glass() && _configuration.style != IsimPlain ? sz.height / 2 : 8;   /* iOS 26: capsule controls */
+    default: return isim_ui_glass() && _configuration.style != IsimPlain ? MIN(17, sz.height / 2) : 8;   /* a capsule at the default height; taller buttons keep its corners */
     }
 }
 - (CGFloat)_imagePadding { return _configuration ? (_configuration.imagePadding ?: 6) : 0; }
-- (CGSize)_isim_titleSize {
+/* the room a configured button this wide leaves its title, which wraps in it; 0: any */
+- (CGFloat)_isim_titleRoom:(CGFloat)width {
+    if (!_configuration || width <= 0) return 0;
+    UIEdgeInsets in = [self _insets]; CGFloat room = width - in.left - in.right;
+    if ((self.currentImage || _configuration.showsActivityIndicator) && ![self _isim_vertical]) room -= [self _isim_imageSize].width + [self _imagePadding];
+    return fmax(1, room);
+}
+- (BOOL)_isim_titleWraps { return [self _isim_titleRoom:self.bounds.size.width] > 0; }
+- (CGSize)_isim_titleSize { return [self _isim_titleSizeIn:[self _isim_titleRoom:self.bounds.size.width]]; }
+- (CGSize)_isim_titleSizeIn:(CGFloat)room {
     NSString *t = self.currentTitle;
     NSAttributedString *at = [self _isim_attributedTitle];
-    CGSize s = at ? isim_ui_measure_attributed(at, [self _isim_titleFont], [self _isim_titleColor], 0, 1)
-        : t.length || !self.currentImage ? isim_ui_measure(t ?: @"", [self _isim_titleFont], 0, 1) : CGSizeZero;
+    CGSize s = CGSizeZero;
+    if (at) {
+        s = isim_ui_measure_attributed(at, [self _isim_titleFont], [self _isim_titleColor], 0, 1);
+        if (room > 0 && s.width > room + .05) s = isim_ui_measure_attributed(at, [self _isim_titleFont], [self _isim_titleColor], room, 0);
+    } else if (t.length || !self.currentImage) {
+        s = isim_ui_measure(t ?: @"", [self _isim_titleFont], 0, 1);
+        if (room > 0 && s.width > room + .05) s = isim_ui_measure(t ?: @"", [self _isim_titleFont], room, 0);
+    }
     if ([self _isim_hasSubtitle]) {               /* the subtitle under the title */
         CGSize ss = [self _isim_subtitleSize];
         s = CGSizeMake(fmax(s.width, ss.width), s.height + [self _isim_subtitleGap] + ss.height);
@@ -612,6 +884,23 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     return s;
 }
 - (BOOL)_isim_vertical { return _configuration && (_configuration.imagePlacement == NSDirectionalRectEdgeTop || _configuration.imagePlacement == NSDirectionalRectEdgeBottom); }
+/* the top of an image beside a title: a symbol stands on the line of a one-line title, other images are centred */
+- (CGFloat)_isim_topOf:(UIImage *)img in:(CGRect)r {
+    CGFloat h = [self _isim_titleSize].height, up = img._isim_symbolBaseline; UIFont *font = [self _isim_titleFont];
+    if (!_configuration || !isim_ui_glass() || up == 0 || h > 1.5 * font.lineHeight) return on_pixel(r.origin.y + (r.size.height - img.size.height) / 2);
+    return title_top(r, h) + on_pixel(font.ascender) + up - img.size.height;
+}
+/* an image beside the title is before it (or after it, placed at the trailing edge) in the button's layout direction,
+   also without a configuration */
+- (BOOL)_isim_imageOnRight { return (_configuration.imagePlacement == NSDirectionalRectEdgeTrailing) != [self _isim_isRTL]; }
+/* where the image and title, this wide together, start in a rect */
+- (CGFloat)_isim_startOf:(CGFloat)width in:(CGRect)r {
+    switch (self.effectiveContentHorizontalAlignment) {
+    case UIControlContentHorizontalAlignmentLeft: return r.origin.x;
+    case UIControlContentHorizontalAlignmentRight: return CGRectGetMaxX(r) - width;
+    default: return r.origin.x + (r.size.width - width) / 2;
+    }
+}
 /* where the image (or activity indicator) goes, for the configuration's placement */
 - (CGRect)_isim_imageRect {
     CGRect tr = UIEdgeInsetsInsetRect(self.bounds, [self _insets]);
@@ -620,40 +909,59 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     if ([self _isim_vertical]) {
         CGFloat total = is.height + pad + (hasTitle ? ts.height : 0), y = tr.origin.y + (tr.size.height - total) / 2;
         if (_configuration.imagePlacement == NSDirectionalRectEdgeBottom) y += (hasTitle ? ts.height : 0) + pad;
-        return CGRectMake(round(CGRectGetMidX(tr) - is.width / 2), round(y), is.width, is.height);
+        return CGRectMake(on_pixel(CGRectGetMidX(tr) - is.width / 2), on_pixel(y), is.width, is.height);
     }
-    CGFloat total = is.width + pad + (hasTitle ? ceil(ts.width) : 0), x = tr.origin.x + (tr.size.width - total) / 2;
-    if (_configuration.imagePlacement == NSDirectionalRectEdgeTrailing) x += (hasTitle ? ceil(ts.width) : 0) + pad;
-    return CGRectMake(round(x), round(tr.origin.y + (tr.size.height - is.height) / 2), is.width, is.height);
+    CGFloat total = is.width + pad + (hasTitle ? text_up(ts.width) : 0), x = [self _isim_startOf:total in:tr];
+    if ([self _isim_imageOnRight]) x += (hasTitle ? text_up(ts.width) : 0) + pad;
+    return CGRectMake(halves_down(x), on_pixel(tr.origin.y + (tr.size.height - is.height) / 2), is.width, is.height);
 }
-- (CGSize)intrinsicContentSize {
+- (CGSize)intrinsicContentSize { return [self _isim_sizeIn:0]; }
+/* Keep the natural width for hugging, but give a wrapped title the height it draws at the solved width. */
+- (BOOL)_isim_heightTracksWidth { return _configuration && self.currentTitle.length; }
+- (CGSize)_isim_intrinsicSizeForWidth:(CGFloat)width {
+    CGSize s = self.intrinsicContentSize;
+    if (_configuration && width > 0 && s.width > width + .05) s.height = [self _isim_sizeIn:width].height;
+    return s;
+}
+- (CGSize)sizeThatFits:(CGSize)size {
+    CGSize s = [self _isim_sizeIn:0];
+    return _configuration && size.width > 0 && s.width > size.width + .05 ? [self _isim_sizeIn:size.width] : s;
+}
+- (CGSize)_isim_sizeIn:(CGFloat)width {
+    if ([self _isim_onlySymbol] && UIEdgeInsetsEqualToEdgeInsets(_contentEdgeInsets, UIEdgeInsetsZero)) return self.currentImage.size;
     NSString *t = self.currentTitle;
-    CGSize s = [self _isim_titleSize];
+    CGSize s = [self _isim_titleSizeIn:[self _isim_titleRoom:width]];
     UIImage *img = self.currentImage;
     BOOL spin = _configuration.showsActivityIndicator;
     if (img || spin) {
         CGSize is = [self _isim_imageSize];
+        /* iOS 26: a symbol's alignment rect is one line of its text size high, at every scale (measured) */
+        if (_configuration && img._isim_symbolBaseline != 0) {
+            is.height = fmin(is.height, [UIFont systemFontOfSize:img.symbolConfiguration._isim_pointSize ?: 17].lineHeight);
+            /* The line-height cap applies to the symbol, not the slot reserved above or below the title. */
+            if (!spin && [self _isim_vertical]) is.height = fmax(is.height, _configuration.imageReservation);
+        }
         if ([self _isim_vertical]) { s.height += is.height + (t.length ? [self _imagePadding] : 0); s.width = MAX(s.width, is.width); }
         else { s.width += is.width + (t.length ? [self _imagePadding] : 0); s.height = MAX(s.height, is.height); }
     }
     UIEdgeInsets in = [self _insets];
     if (!_configuration && _buttonType == UIButtonTypeSystem && UIEdgeInsetsEqualToEdgeInsets(in, UIEdgeInsetsZero)) in = UIEdgeInsetsMake(6, 0, 6, 0);
-    CGFloat h = ceil(s.height) + in.top + in.bottom;
+    CGFloat h = text_up(s.height) + in.top + in.bottom;
     if (!_configuration && _buttonType == UIButtonTypeSystem) h = MAX(h, 30);
-    return CGSizeMake(ceil(s.width) + in.left + in.right, h);
+    return CGSizeMake(text_up(s.width) + in.left + in.right, h);
 }
-- (CGSize)sizeThatFits:(CGSize)size { return [self intrinsicContentSize]; }
 - (void)_isim_drawContent {
     CGRect b = self.bounds;
     UIColor *bg = [self _bg];
+    int lines = [self _isim_titleWraps] ? 0 : 1;
     double hl = self.highlighted ? (_configuration ? 0.75 : 0.2) : 1;
     UIImage *bgImage = _configuration ? nil : self.currentBackgroundImage;
     if (bgImage) [bgImage _isim_drawInRect:b tint:self.tintColor alpha:1];
     if ([self _isim_glassStyle]) {          /* Liquid Glass button: glass body, tinted when prominent */
         IsimButtonStyle st = _configuration.style;
-        UIColor *tint = st == IsimProminentGlass || st == IsimProminentClearGlass ? (_configuration.baseBackgroundColor ?: self.tintColor) : _configuration.baseBackgroundColor;
-        isim_ui_draw_glass(CGRectMake(0, 0, b.size.width, b.size.height), [self _radius:b.size], tint,
-                           (st == IsimClearGlass || st == IsimProminentClearGlass ? 2 : 0) | (self.highlighted ? 8 : 0));
+        UIColor *tint = st == IsimProminentGlass || st == IsimProminentClearGlass ? (_configuration.baseBackgroundColor ?: self.tintColor) : nil;   /* plain glass takes no base colour */
+        BOOL clear = st == IsimClearGlass || st == IsimProminentClearGlass;
+        isim_ui_draw_glass(b, [self _radius:b.size], tint, (clear ? 2 : 0) | (self.highlighted ? 8 : 0));
         bg = nil;
     }
     if (bg) {
@@ -668,7 +976,8 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     UIImage *ind = [self _isim_indicatorImage];
     if (ind) {                                     /* the pop-up indicator, at the trailing edge */
         CGSize is = ind.size; UIConfigurationColorTransformer ct = _configuration.indicatorColorTransformer;
-        CGRect r = CGRectMake(round(b.size.width - _configuration.contentInsets.trailing - is.width), round((b.size.height - is.height) / 2), is.width, is.height);
+        CGRect r = CGRectMake(on_pixel(b.size.width - _configuration.contentInsets.trailing - is.width), on_pixel((b.size.height - is.height) / 2), is.width, is.height);
+        if ([self _isim_isRTL]) r = isim_ui_mirror_rect(r, b.size.width);
         [ind _isim_drawInRect:r tint:ct ? ct([self _fg]) : [self _fg] alpha:fgAlpha];
     }
     if (!t.length && !img) return;
@@ -680,7 +989,8 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
         CGRect ir = [self _isim_imageRect];
         if (img) {
             CGSize is = img.size;
-            [self _isim_drawImage:img inRect:CGRectMake(round(CGRectGetMidX(ir) - is.width / 2), round(CGRectGetMidY(ir) - is.height / 2), is.width, is.height) tint:[self _isim_imageTint] alpha:fgAlpha];
+            CGFloat y = t.length && ![self _isim_vertical] ? [self _isim_topOf:img in:tr] : on_pixel(CGRectGetMidY(ir) - is.height / 2);
+            [self _isim_drawImage:img inRect:CGRectMake(on_pixel(CGRectGetMidX(ir) - is.width / 2), y, is.width, is.height) tint:[self _isim_imageTint] alpha:fgAlpha];
         }
         if (!t.length) return;
         CGSize ts = [self _isim_titleSize]; CGFloat pad = (img || _configuration.showsActivityIndicator) ? [self _imagePadding] : 0;
@@ -690,17 +1000,18 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
             CGFloat y = _configuration.imagePlacement == NSDirectionalRectEdgeTop && hasImage ? CGRectGetMaxY(ir) + pad : (hasImage ? ir.origin.y - pad - ts.height : tr.origin.y + (tr.size.height - ts.height) / 2);
             title = CGRectMake(tr.origin.x, y, tr.size.width, ts.height);
         } else {
-            CGFloat x = !hasImage ? tr.origin.x + (tr.size.width - ceil(ts.width)) / 2 : _configuration.imagePlacement == NSDirectionalRectEdgeTrailing ? ir.origin.x - pad - ceil(ts.width) : CGRectGetMaxX(ir) + pad;
-            title = CGRectMake(x, tr.origin.y + (tr.size.height - ts.height) / 2, ceil(ts.width) + 1, ts.height);
+            CGFloat x = !hasImage ? [self _isim_startOf:text_up(ts.width) in:tr] : [self _isim_imageOnRight] ? ir.origin.x - pad - text_up(ts.width) : CGRectGetMaxX(ir) + pad;
+            title = CGRectMake(x, title_top(tr, ts.height), text_up(ts.width) + (isim_ui_glass() ? 0 : 1), ts.height);
         }
         UIButtonConfigurationTitleAlignment ta = _configuration.titleAlignment;
-        NSTextAlignment al = ta == UIButtonConfigurationTitleAlignmentLeading ? NSTextAlignmentLeft : ta == UIButtonConfigurationTitleAlignmentTrailing ? NSTextAlignmentRight
-            : ta == UIButtonConfigurationTitleAlignmentCenter || [self _isim_vertical] || !hasImage ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+        BOOL rtl = [self _isim_isRTL]; NSTextAlignment leading = rtl ? NSTextAlignmentRight : NSTextAlignmentLeft, trailing = rtl ? NSTextAlignmentLeft : NSTextAlignmentRight;
+        NSTextAlignment al = ta == UIButtonConfigurationTitleAlignmentLeading ? leading : ta == UIButtonConfigurationTitleAlignmentTrailing ? trailing
+            : ta == UIButtonConfigurationTitleAlignmentCenter || [self _isim_vertical] || !hasImage ? NSTextAlignmentCenter : leading;
         if (ta != UIButtonConfigurationTitleAlignmentAutomatic && !hasImage) title = CGRectMake(tr.origin.x, title.origin.y, tr.size.width, title.size.height);
         CGSize ss = [self _isim_hasSubtitle] ? [self _isim_subtitleSize] : CGSizeZero;
         CGRect line = title; line.size.height -= ss.height ? ss.height + [self _isim_subtitleGap] : 0;
-        if (_configuration.attributedTitle) isim_ui_draw_attributed(_configuration.attributedTitle, [self _isim_titleFont], [self _isim_titleColor], line, al, 1, fgAlpha);
-        else isim_ui_draw_text(t, [self _isim_titleFont], [self _isim_titleColor], line, al, 1, fgAlpha);
+        if (_configuration.attributedTitle) isim_ui_draw_attributed(_configuration.attributedTitle, [self _isim_titleFont], [self _isim_titleColor], line, al, lines, fgAlpha);
+        else isim_ui_draw_text(t, [self _isim_titleFont], [self _isim_titleColor], line, al, lines, fgAlpha);
         if (ss.height) {
             CGRect sub = CGRectMake(title.origin.x, CGRectGetMaxY(title) - ss.height, title.size.width, ss.height);
             if (_configuration.attributedSubtitle.length) isim_ui_draw_attributed(_configuration.attributedSubtitle, [self _isim_subtitleFont], [self _fg], sub, al, 1, fgAlpha);
@@ -712,22 +1023,30 @@ void isim_ui_menu_chose(UIView *source, UIAction *a) {
     if (img) {
         CGSize is = img.size;
         NSAttributedString *at = [self _isim_attributedTitle];
-        CGFloat tw = t.length ? ceil(at ? isim_ui_measure_attributed(at, [self _isim_titleFont], [self _isim_titleColor], 0, 1).width : isim_ui_measure(t, [self _isim_titleFont], 0, 1).width) + [self _imagePadding] : 0;
-        CGFloat x = tr.origin.x + (tr.size.width - is.width - tw) / 2;
-        CGRect ir = CGRectMake(round(x), round(tr.origin.y + (tr.size.height - is.height) / 2), is.width, is.height);
+        CGFloat tw = t.length ? text_up(_configuration ? [self _isim_titleSize].width : at ? isim_ui_measure_attributed(at, [self _isim_titleFont], [self _isim_titleColor], 0, 1).width : isim_ui_measure(t, [self _isim_titleFont], 0, 1).width) + [self _imagePadding] : 0;
+        BOOL right = [self _isim_imageOnRight];
+        CGFloat x = [self _isim_startOf:is.width + tw in:tr];
+        CGRect ir = CGRectMake(halves_down(right ? x + tw : x), t.length ? [self _isim_topOf:img in:tr] : on_pixel(tr.origin.y + (tr.size.height - is.height) / 2), is.width, is.height);
         UIColor *tint = _configuration || _buttonType == UIButtonTypeSystem ? [self _fg] : self.tintColor;
         [self _isim_drawImage:img inRect:ir tint:tint alpha:fgAlpha];
         if (!t.length) return;
-        tr = CGRectMake(ir.origin.x + is.width + [self _imagePadding], tr.origin.y, tw - [self _imagePadding], tr.size.height);
-        if (at) isim_ui_draw_attributed(at, [self _isim_titleFont], [self _isim_titleColor], tr, NSTextAlignmentLeft, 1, fgAlpha);
-        else isim_ui_draw_text(t, [self _isim_titleFont], [self _isim_titleColor], tr, NSTextAlignmentLeft, 1, fgAlpha);
+        tr = CGRectMake(right ? ir.origin.x - tw : ir.origin.x + is.width + [self _imagePadding], tr.origin.y, tw - [self _imagePadding], tr.size.height);
+        if (_configuration && isim_ui_glass()) { CGFloat h = [self _isim_titleSize].height; tr = CGRectMake(tr.origin.x, title_top(tr, h), tr.size.width, h); }
+        if (at) isim_ui_draw_attributed(at, [self _isim_titleFont], [self _isim_titleColor], tr, NSTextAlignmentLeft, lines, fgAlpha);
+        else isim_ui_draw_text(t, [self _isim_titleFont], [self _isim_titleColor], tr, NSTextAlignmentLeft, lines, fgAlpha);
         return;
     }
-    NSTextAlignment align = self.contentHorizontalAlignment == UIControlContentHorizontalAlignmentLeft || self.contentHorizontalAlignment == UIControlContentHorizontalAlignmentLeading ? NSTextAlignmentLeft
-        : self.contentHorizontalAlignment == UIControlContentHorizontalAlignmentRight || self.contentHorizontalAlignment == UIControlContentHorizontalAlignmentTrailing ? NSTextAlignmentRight : NSTextAlignmentCenter;
+    UIControlContentHorizontalAlignment side = self.effectiveContentHorizontalAlignment;
+    NSTextAlignment align = side == UIControlContentHorizontalAlignmentLeft ? NSTextAlignmentLeft : side == UIControlContentHorizontalAlignmentRight ? NSTextAlignmentRight : NSTextAlignmentCenter;
+    if (_configuration && isim_ui_glass()) { CGFloat h = [self _isim_titleSize].height; tr = CGRectMake(tr.origin.x, title_top(tr, h), tr.size.width, h); }
     NSAttributedString *at = [self _isim_attributedTitle];
-    if (at) isim_ui_draw_attributed(at, [self _isim_titleFont], [self _isim_titleColor], tr, align, 1, fgAlpha);
-    else isim_ui_draw_text(t, [self _isim_titleFont], [self _isim_titleColor], tr, align, 1, fgAlpha);
+    if (align == NSTextAlignmentCenter) {         /* the title's label is as wide as its text, from a whole pixel */
+        CGFloat w = text_up(at ? isim_ui_measure_attributed(at, [self _isim_titleFont], [self _isim_titleColor], 0, 1).width : isim_ui_measure(t, [self _isim_titleFont], 0, 1).width);
+        CGFloat u = button_unit();
+        if (w <= tr.size.width) { tr = CGRectMake(ceil((CGRectGetMidX(tr) - w / 2) * u - .51) / u, tr.origin.y, w, tr.size.height); align = NSTextAlignmentLeft; }      /* halves down */
+    }
+    if (at) isim_ui_draw_attributed(at, [self _isim_titleFont], [self _isim_titleColor], tr, align, lines, fgAlpha);
+    else isim_ui_draw_text(t, [self _isim_titleFont], [self _isim_titleColor], tr, align, lines, fgAlpha);
 }
 @end
 
@@ -737,22 +1056,36 @@ static CGSize switch_size(void) { return isim_ui_glass() ? CGSizeMake(63, 28) : 
 - (instancetype)initWithFrame:(CGRect)f { CGSize z = switch_size(); if ((self = [super initWithFrame:CGRectMake(f.origin.x, f.origin.y, z.width, z.height)])) {} return self; }
 - (CGSize)intrinsicContentSize { return switch_size(); }
 - (CGSize)sizeThatFits:(CGSize)s { return switch_size(); }
-- (void)setOn:(BOOL)on { _on = on; isim_ui_set_needs_display(); }
+- (void)setOn:(BOOL)on { if (on == _on) return; _on = on; isim_ui_set_needs_display(); }
+- (void)setOnTintColor:(UIColor *)c { if (isim_ui_same_color(_onTintColor, c)) return; _onTintColor = c; if (_on) isim_ui_set_needs_display(); }
+- (void)setThumbTintColor:(UIColor *)c { if (isim_ui_same_color(_thumbTintColor, c)) return; _thumbTintColor = c; isim_ui_set_needs_display(); }
 - (void)setOn:(BOOL)on animated:(BOOL)a { self.on = on; }
 - (void)_isim_touchUpInside { self.on = !_on; [self _isim_sendEvents:UIControlEventValueChanged withEvent:nil]; }
 - (void)_isim_drawContent {
     double track[4], thumb[4], edge[4];
-    isim_ui_rgba(_on ? (_onTintColor ?: UIColor.systemGreenColor) : UIColor.secondarySystemFillColor, track);
-    isim_ui_rgba(_thumbTintColor ?: UIColor.whiteColor, thumb);
+    isim_ui_paint_rgba(_on ? (_onTintColor ?: UIColor.systemGreenColor) : UIColor.secondarySystemFillColor, track);
+    isim_ui_paint_rgba(_thumbTintColor ?: UIColor.whiteColor, thumb);
     isim_ui_rgba([UIColor colorWithWhite:0 alpha:0.08], edge);
-    if (!self.enabled) track[3] *= 0.5;
-    if (isim_ui_glass()) {                   /* iOS 26: 63 x 28 capsule, pill-shaped thumb (glass while pressed) */
-        isim_gfx_fill_rounded(0, 0, 63, 28, 14, track);
+    if (isim_ui_glass()) {
+        /* Dim the assembled switch. Otherwise the colored track shows
+           through the thumb and changes the thumb tint. */
+        if (!self.enabled) {
+            isim_gfx_save();
+            isim_gfx_clip_rounded(0, 0, 63, 28, 0);
+            isim_gfx_push_group();
+        }
+        /* The neutral track remains behind the active tint. The two
+           coverages overlap at the curved edges and dim as a unit. */
+        double base[4]; isim_ui_rgba(UIColor.tertiaryLabelColor, base);
+        isim_gfx_fill_rounded(0, 0, 63, 28, 14, base);
+        if (_on) isim_gfx_fill_rounded(0, 0, 63, 28, 14, track);
         double w = self.highlighted ? 44 : 37, x = _on ? 63 - 2 - w : 2;
         if (self.highlighted) isim_ui_draw_glass(CGRectMake(x, 0, w, 28), 14, nil, 0);
-        else { isim_gfx_fill_rounded(x - 0.5, 1.5, w + 1, 25, 12.5, edge); isim_gfx_fill_rounded(x, 2, w, 24, 12, thumb); }
+        else isim_gfx_fill_rounded(x, 2, w, 24, 12, thumb);
+        if (!self.enabled) { isim_gfx_pop_group(.5); isim_gfx_restore(); }
         return;
     }
+    if (!self.enabled) track[3] *= .5;
     isim_gfx_fill_rounded(0, 0, 51, 31, 15.5, track);
     double x = _on ? 51 - 2 - 27 : 2;
     if (self.highlighted) x = _on ? x - 6 : x;
@@ -776,8 +1109,14 @@ const CGFloat UIStackViewSpacingUseSystem = 1.1754943508222875e-38;
     if (v.superview != self) [self addSubview:v];
     isim_ui_constraints_changed(); [self setNeedsLayout];
 }
-- (void)removeArrangedSubview:(UIView *)v { [_arranged removeObjectIdenticalTo:v]; isim_ui_constraints_changed(); [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; }
-- (void)willRemoveSubview:(UIView *)v { [_arranged removeObjectIdenticalTo:v]; [self invalidateIntrinsicContentSize]; }
+/* Custom spacing belongs to the arrangement. Hiding or reordering keeps it. */
+- (void)_isim_forgetArrangedSubview:(UIView *)v {
+    [_arranged removeObjectIdenticalTo:v];
+    [_customSpacing removeObjectForKey:[NSValue valueWithNonretainedObject:v]];
+    [self invalidateIntrinsicContentSize];
+}
+- (void)removeArrangedSubview:(UIView *)v { [self _isim_forgetArrangedSubview:v]; [self setNeedsLayout]; }
+- (void)willRemoveSubview:(UIView *)v { [self _isim_forgetArrangedSubview:v]; }
 - (void)setAxis:(UILayoutConstraintAxis)a { _axis = a; isim_ui_constraints_changed(); [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; }
 - (void)setSpacing:(CGFloat)s { _spacing = s; isim_ui_constraints_changed(); [self invalidateIntrinsicContentSize]; [self setNeedsLayout]; }
 - (void)setAlignment:(UIStackViewAlignment)a { _alignment = a; isim_ui_constraints_changed(); [self setNeedsLayout]; }
@@ -940,12 +1279,35 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start);
 - (NSUInteger)numberOfTouches { return self.isimTouches.count ?: (self.isimTracking ? 1 : 0); }
 /* multi-touch: recognizers that only look at one finger (tap, long press, swipe) don't get the second finger;
    UIGestureRecognizer subclasses that use touchesBegan:... (and pan, pinch, rotation) get every touch in their view */
-- (BOOL)_isim_acceptsExtraTouches {
+- (BOOL)_isim_usesTouchCallbacks {
     static IMP base;
     if (!base) base = class_getMethodImplementation([UIGestureRecognizer class], @selector(_isim_touch:phase:event:));
     return class_getMethodImplementation(object_getClass(self), @selector(_isim_touch:phase:event:)) == base;
 }
+- (BOOL)_isim_acceptsExtraTouches { return [self _isim_usesTouchCallbacks]; }
 - (void)_isim_beginTouchSequence { [self.isimTouches removeAllObjects]; }
+/* A competing recognizer began. We were still Possible, so no target
+   action is due. Finish precisely the touches we actually received:
+   a second finger may lie outside our view and some recognizers have
+   not even seen the first down yet. Custom subclasses get one set. */
+- (void)_isim_yieldTouchSequence:(UITouch *)first event:(UIEvent *)event {
+    self.isimHeldBegan = NO;
+    if ([self _isim_usesTouchCallbacks]) {
+        if (!self.isimTouches.count) return;
+        [self touchesCancelled:[NSSet setWithArray:self.isimTouches] withEvent:event];
+        [self.isimTouches removeAllObjects];
+        self.isimTracking = NO;
+        _state = UIGestureRecognizerStatePossible;
+        [self reset];
+    } else if (self.isimTouches.count) {
+        for (UITouch *touch in [self.isimTouches copy]) [self _isim_touch:touch phase:UITouchPhaseCancelled event:event];
+        [self.isimTouches removeAllObjects];
+    } else if (first && ![self _isim_acceptsExtraTouches]) {
+        /* The single-touch built-ins have no touch array. Cancel any
+           pending tap, long-press timer or text interaction. */
+        [self _isim_touch:first phase:UITouchPhaseCancelled event:event];
+    }
+}
 - (CGPoint)_isim_centroidInView:(UIView *)v {
     CGPoint c = CGPointZero; NSUInteger n = 0;
     for (UITouch *t in self.isimTouches) { CGPoint p = [t locationInView:v]; c.x += p.x; c.y += p.y; n++; }
@@ -1094,11 +1456,12 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
     else if (phase == UITouchPhaseMoved) { if (hypot(p.x - self.startPoint.x, p.y - self.startPoint.y) > 10) self.state = UIGestureRecognizerStateFailed; }
     else if (phase == UITouchPhaseEnded && self.state == UIGestureRecognizerStatePossible && touch.timestamp - self.startTime < 0.75 && touch.tapCount >= _numberOfTapsRequired) {
         self.lastPoint = p;
+        if (![self _isim_shouldBegin]) { self.state = UIGestureRecognizerStateFailed; self.isimTracking = NO; return; }
         __weak UITapGestureRecognizer *ws = self;
         void (^fire)(void) = ^{ UITapGestureRecognizer *s = ws; s.state = UIGestureRecognizerStateEnded; [s _fire]; s.state = UIGestureRecognizerStatePossible; };
         if (![self _isim_deferUntilFailures:fire]) fire();
     }
-    self.isimTracking = phase != UITouchPhaseEnded;
+    self.isimTracking = phase != UITouchPhaseEnded && phase != UITouchPhaseCancelled;
     self.lastPoint = p;
 }
 @end
@@ -1106,6 +1469,18 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
 - (instancetype)initWithTarget:(id)t action:(SEL)a {
     if ((self = [super initWithTarget:t action:a])) { _minimumNumberOfTouches = 1; _maximumNumberOfTouches = NSUIntegerMax; }
     return self;
+}
+- (void)setEnabled:(BOOL)enabled {
+    if (enabled == self.enabled) return;
+    [super setEnabled:enabled];
+    if (enabled) return;
+    BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
+    /* A quick disable/enable is also a cancellation. The current fingers cannot resume the old pan. */
+    _waitAllUp = YES;
+    self.isimHeldBegan = NO;
+    [self.isimTouches removeAllObjects];
+    if (active) { self.state = UIGestureRecognizerStateCancelled; [self _fire]; }
+    self.state = UIGestureRecognizerStatePossible;
 }
 - (void)_sample:(CGPoint)p time:(double)t {
     if (_ns == 8) { memmove(_samples, _samples + 1, 7 * sizeof *_samples); memmove(_times, _times + 1, 7 * sizeof *_times); _ns = 7; }
@@ -1120,12 +1495,22 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
     return n ? CGPointMake(c.x / n, c.y / n) : self.lastPoint;
 }
 - (void)_isim_touch:(UITouch *)touch phase:(UITouchPhase)phase event:(UIEvent *)event {
+    if (!self.enabled) return;
     if (!self.isimTouches) self.isimTouches = [NSMutableArray array];
     NSMutableArray *ts = self.isimTouches;
     BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
     if (phase == UITouchPhaseBegan) {
         if (!ts.count) { _waitAllUp = NO; self.state = UIGestureRecognizerStatePossible; _ns = 0; self.isimHeldBegan = NO; }
-        if (ts.count >= _maximumNumberOfTouches || [ts containsObject:touch]) return;
+        if ([ts containsObject:touch]) return;
+        if (ts.count >= _maximumNumberOfTouches || _waitAllUp) {
+            /* Keep tracking releases so a remaining finger cannot restart the pan. */
+            [ts addObject:touch];
+            _waitAllUp = YES;
+            self.isimHeldBegan = NO;
+            self.state = active ? UIGestureRecognizerStateCancelled : UIGestureRecognizerStateFailed;
+            if (active) [self _fire];
+            return;
+        }
         BOOL had = ts.count > 0;
         CGPoint before = [self _centroid];
         [ts addObject:touch];
@@ -1144,6 +1529,7 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
         if (self.state == UIGestureRecognizerStatePossible) {
             if (ts.count >= _minimumNumberOfTouches && hypot(p.x - self.startPoint.x, p.y - self.startPoint.y) > 10) {
                 self.lastPoint = p;                     /* translation/velocity are readable from gestureRecognizerShouldBegin: */
+                if (isim_ui_scroll_pan_waits(self)) return;
                 if (![self _isim_shouldBegin]) { self.state = UIGestureRecognizerStateFailed; _waitAllUp = YES; return; }
                 /* failure requirements: wait while they decide; fail if one of them recognizes */
                 if (!self.isimHeldBegan) self.isimHeldSince = isim_time();
@@ -1183,6 +1569,7 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
 /* a scroll event as a pan (UIApplication.m handle_scroll): 0 starts at the pointer, 1 moves the translation by d,
    2 ends it; NO when the pan does not take it (touches down, or gestureRecognizerShouldBegin: says no) */
 - (BOOL)_isim_scrollPhase:(int)phase delta:(CGPoint)d at:(CGPoint)wp time:(double)t {
+    if (!self.enabled || (phase && _waitAllUp)) return NO;
     BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
     if (phase == 0) {
         if (self.isimTouches.count || active) return NO;
@@ -1205,9 +1592,20 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
 }
 - (CGPoint)locationInView:(UIView *)v { return [self.view.window convertPoint:self.lastPoint toView:v]; }
 - (CGPoint)_isim_downLocationInView:(UIView *)v { return [self.view.window convertPoint:_down toView:v]; }
-- (CGPoint)translationInView:(UIView *)v { return CGPointMake(self.lastPoint.x - self.startPoint.x, self.lastPoint.y - self.startPoint.y); }
+/* Samples live in window space so moving the recognizer's view cannot change the translation.
+   Convert vectors with two points to cancel the destination's origin, including any scroll offset. */
+static CGPoint pan_vector(CGPoint v, UIView *space, BOOL toWindow) {
+    if (!space) return v;
+    CGPoint origin = toWindow ? [space convertPoint:CGPointZero toView:nil] : [space convertPoint:CGPointZero fromView:nil];
+    CGPoint end = toWindow ? [space convertPoint:v toView:nil] : [space convertPoint:v fromView:nil];
+    return CGPointMake(end.x - origin.x, end.y - origin.y);
+}
+- (CGPoint)translationInView:(UIView *)v { return pan_vector(CGPointMake(self.lastPoint.x - self.startPoint.x, self.lastPoint.y - self.startPoint.y), v, NO); }
 - (CGPoint)_isim_downPoint { return _down; }          /* where the touches went down (before the movement threshold) */
-- (void)setTranslation:(CGPoint)t inView:(UIView *)v { self.startPoint = CGPointMake(self.lastPoint.x - t.x, self.lastPoint.y - t.y); }
+- (void)setTranslation:(CGPoint)t inView:(UIView *)v {
+    t = pan_vector(t, v, YES);
+    self.startPoint = CGPointMake(self.lastPoint.x - t.x, self.lastPoint.y - t.y);
+}
 /* points per second over the last ~100 ms of movement */
 - (CGPoint)velocityInView:(UIView *)v {
     if (_ns < 2) return CGPointZero;
@@ -1215,6 +1613,6 @@ static BOOL recognized_since(UIGestureRecognizer *o, double start) { return o.is
     while (first > 0 && _times[last] - _times[first - 1] <= 0.1) first--;
     double dt = _times[last] - _times[first];
     if (dt <= 0.001) return CGPointZero;
-    return CGPointMake((_samples[last].x - _samples[first].x) / dt, (_samples[last].y - _samples[first].y) / dt);
+    return pan_vector(CGPointMake((_samples[last].x - _samples[first].x) / dt, (_samples[last].y - _samples[first].y) / dt), v, NO);
 }
 @end

@@ -6,7 +6,7 @@ import re
 import time
 
 import pytest
-from isimtest import grep
+from isimtest import grep, ios_major, visible
 
 
 def frame(dump, ident):
@@ -46,7 +46,7 @@ def ink(img, rect, pad=0):
 
 
 @pytest.mark.os_matrix
-def test_symbol_rendering(launch):
+def test_symbol_rendering(launch, ios):
     app = launch("HelloSwiftUIControls")
     dump = app.wait_view(r"id=bell-large")
     app.wait_still()
@@ -62,7 +62,18 @@ def test_symbol_rendering(launch):
         "monochrome: one colour; hierarchical: the enclosure lighter than the glyph"
     assert count(hier, blue) > 60, "hierarchical: the glyph in the full colour"
     assert count(pal, red) > 60 and count(pal, green) > 100, "palette: the primary (glyph) and secondary (enclosure) styles"
-    assert count(multi, red) > 300, "multicolor: the heart's own red"
+    assert count(multi, red) > 300, "multicolor: the heart's own red overrides the foreground"
+    assert count(colours(img, window_rect(dump, "bell-medium")), blue) > 30, "multicolor: the bell falls back to the foreground"
+    three, auto, explicit, badge = (colours(img, window_rect(dump, i)) for i in
+                                    ("three-styles", "auto-palette", "explicit-mono", "tinted-badge"))
+    assert count(explicit, red) > 50 and count(explicit, green) == 0
+    if int(str(ios[0] or 18).split(".")[0]) >= 26:
+        assert count(three, red) > 50 and count(three, blue) > 200 and count(three, green) == 0
+        assert count(auto, red) > 50 and count(auto, green) > 50, "multiple styles imply palette"
+        assert count(badge, red) > 30 and count(badge, blue) > 100, "intrinsic badge colour on a tinted bell"
+    else:
+        assert count(three, green) > 200 and count(three, blue) == 0
+        assert count(auto, green) == 0 and count(badge, red) == 0
     plain, filled = (ink(img, window_rect(dump, i)) for i in ("star-plain", "star-fill"))
     circle, circle_fill = (ink(img, window_rect(dump, i)) for i in ("star-circle", "star-circle-fill"))
     assert filled > plain * 1.5, "symbolVariant(.fill)"
@@ -92,17 +103,19 @@ def test_symbol_effects(launch, ios):
     app.tap_id("bump")
     bounce0 = ink(before, rects["fx-bounce"], pad=12)
     moved = app.wait_shot(lambda im: ink(im, rects["fx-bounce"], pad=12) > bounce0 * 1.1, what="the bounce")
-    # replace: the old symbol scales out while the new one scales in (a snapshot of the old one in the tree)
-    app.tap_id("replace")
-    # replace: frames between the old symbol and the new one (the old scales out while the new scales in)
+    # Reverse a replacement while the old symbol is scaling out. Three
+    # identical screenshots can sample a single animation frame, so wait for
+    # the known starting pixels before accepting the return transition.
     rr = rects["fx-replace"]
     sig = lambda im: tuple(colours(im, rr, pad=6)[::5])
-    old_sig = sig(app.screenshot())
+    initial = sig(app.screenshot())
+    app.tap_id("replace")
+    old_sig = sig(app.wait_shot(lambda im: sig(im) != initial, what="first replacement starts"))
     app.tap_id("replace")
     frames, end = [], time.monotonic() + 6
     while time.monotonic() < end:
         frames.append(sig(app.screenshot()))
-        if len(frames) >= 3 and frames[-1] == frames[-2] == frames[-3] and frames[-1] != old_sig:
+        if len(frames) >= 3 and frames[-1] == frames[-2] == frames[-3] == initial:
             break
     between = [f for f in frames if f != old_sig and f != frames[-1]]
     assert app.quit() == 0, "exits cleanly"
@@ -112,18 +125,26 @@ def test_symbol_effects(launch, ios):
     assert scale1 > scale0 * 1.2, f"scale.up while active ({scale0} -> {scale1})"
     assert gone0 > 100 and gone1 < 10, f"disappear while active ({gone0} -> {gone1})"
     assert moved, "bounce plays when its value changes"
-    assert frames[-1] != old_sig and between, "contentTransition(.symbolEffect(.replace)): the symbol changes through in-between frames"
+    assert len(frames) >= 3 and frames[-1] == frames[-2] == frames[-3] == initial, "reversing a replacement restores the original symbol"
+    assert between, "contentTransition(.symbolEffect(.replace)): the symbol changes through in-between frames"
 
 
-def test_text_fitting(launch):
+@pytest.mark.os_matrix
+def test_text_fitting(launch, ios):
     app = launch("HelloSwiftUIControls", env={"PAGE": "text"})
     app.wait_view(r"id=loose")
     app.wait_still()
     dump = app.view_dump()
     img = app.screenshot("text")
     assert app.quit() == 0, "exits cleanly"
-    assert "text=…mps over the lazy dog" in grep(dump, r"id=head", after=1), "truncationMode(.head)"
-    assert "text=The quick b…he lazy dog" in grep(dump, r"id=middle", after=1), "truncationMode(.middle)"
+    # The modern body face fits more letters in the same 200 pt. Middle
+    # truncation balances their advances, which can leave an extra suffix letter.
+    modern = ios_major(ios) >= 26
+    head = "… jumps over the lazy dog" if modern else "…mps over the lazy dog"
+    middle = "The quick b…the lazy dog" if modern else "The quick b…he lazy dog"
+    for ident, expected in (("head", head), ("middle", middle)):
+        label = grep(dump, f"id={ident}", after=1).splitlines()[-1]
+        assert label.partition("text=")[2] == expected, (ident, label)
     # minimumScaleFactor: the text shrinks to fit 250 pt (its ink stays inside), tightening fits a slightly long line
     sx, sy, sw, sh = window_rect(dump, "scaled")
     right_ink = [x for x in range(int(sx), int(sx + sw + 60)) if any(sum(img.getpixel((x, y))[:3]) < 300 for y in range(int(sy), int(sy + sh)))]
@@ -250,6 +271,7 @@ def test_attributed_text_editor(launch, ios):
     assert app.quit() == 0, "exits cleanly"
 
 
+@pytest.mark.os_matrix
 def test_search_and_presentation_environment(launch):
     """\\.isSearching follows the search field of a .searchable list; \\.presentationMode and \\.isPresented in a sheet,
     and presentationMode.dismiss() closes it."""
@@ -262,6 +284,13 @@ def test_search_and_presentation_environment(launch):
     app.wait_view(r"text=Banana")
     app.tap_id("search-cancel")
     app.wait_log(r"^isSearching false$")
+    app.wait_tap_id("search-field")
+    app.type("Ch")
+    app.wait_view(r'id=search-field text="Ch" \(editing\)')
+    app.wait_view(visible("isim-kb-q"))
+    app.tap_id("end-search")                                            # clear the query and presentation bindings together
+    app.wait_view(r'id=search-field text="" placeholder')
+    app.wait_view(visible("isim-kb-q"), gone=True)
     app.wait_tap_id("show-sheet")
     app.wait_view(r"id=sheet-state text=presented yes mode yes")
     app.tap_id("sheet-done")

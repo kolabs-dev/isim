@@ -25,11 +25,19 @@ final class _SUINavStackView: _PassthroughViewBase {
     private var lastScroll: [ObjectIdentifier: CGFloat] = [:]
     private var scrollObserver: NSObjectProtocol?
     private var edge: UIScreenEdgePanGestureRecognizer?
+    /// right to left: levels come in from the left, the back swipe starts at the right edge
+    var rtl = false { didSet { if rtl != oldValue { edge?.edges = rtl ? .right : .left } } }
     private var dragOffset: CGFloat?
+    private var draggingTop: Int?
+    private var slidingTo: Int?
+    private var pickupOffset: CGFloat = 0
+    private var generation: UInt = 0
     override init(frame: CGRect) {
         super.init(frame: frame)
         let e = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgePanned(_:)))
         e.edges = .left
+        e.maximumNumberOfTouches = 1
+        e._isim_setExclusive(true)
         addGestureRecognizer(e); edge = e
         scrollObserver = NotificationCenter.default.addObserver(forName: NSNotification.Name("_IsimScrollViewDidScroll"), object: nil, queue: nil, using: { [weak self] (n: NSNotification) in
             MainActor.assumeIsolated {
@@ -39,36 +47,80 @@ final class _SUINavStackView: _PassthroughViewBase {
         })
     }
     deinit { if let o = scrollObserver { NotificationCenter.default.removeObserver(o) } }
+    /// the large title over a scroll view under the bar (lists scroll their own): it moves with the content
+    weak var titleScroll: UIScrollView?
+    var titleViews: [UIView] = []
+    var titleExtent: CGFloat = 0               // how far they reach below the bar
+    weak var titleBackground: UIView?
+    var titleTop: CGFloat = 0                  // the bar's lower edge
+    weak var level: _NavLevel?
+    /// y: how far the title is scrolled. The fill keeps its top at the bar and gets shorter, or longer in a pull.
+    func sizeTitleBackground(_ y: CGFloat) {
+        titleBackground?.frame = CGRect(x: 0, y: titleTop, width: bounds.width, height: max(0, titleExtent - y))
+    }
+    func syncLargeTitle() {
+        guard let s = titleScroll else { return }
+        let offset = s._scrolledY, gone = level?.search?.collapsed(offset) ?? 0         // a search field under the title goes first
+        let y = offset - gone, past = y > (titleViews.isEmpty ? 1 : (level?.largeTitle.extent ?? titleExtent) - 8)
+        level?.drawer?.scrolled(offset, gone: gone, from: titleExtent + 1, title: titleExtent)
+        for v in titleViews { v.transform = CGAffineTransform(translationX: 0, y: -y); v.alpha = past ? 0 : 1 }
+        sizeTitleBackground(y)
+        bar?.setTitleOffset(y)
+        if let bar, bar.scrolled != past { bar.scrolled = past; bar.update() }
+    }
     func scrolled(_ sv: UIScrollView) {
+        if sv === titleScroll { syncLargeTitle() }
         guard minimizeBottom >= 2 || minimizeTop >= 2 else { return }
         let id = ObjectIdentifier(sv), y = sv.contentOffset.y
         let dy = y - (lastScroll[id] ?? y)
         lastScroll[id] = y
         guard abs(dy) > 0.5, sv.isDragging || sv.isTracking else { return }
         if minimizeBottom >= 2, let bb = bottomBar {
-            let hide = (minimizeBottom == 2) == (dy > 0) && y > 10
+            let hide = (minimizeBottom == 2) == (dy > 0) && sv._scrolledY > 10
             let target = hide ? CGAffineTransform(translationX: 0, y: bb.bounds.height) : .identity
             if bb.transform != target { UIView.animate(withDuration: 0.25) { bb.transform = target } }
         }
         if minimizeTop >= 2, let b = bar {
-            let hide = (minimizeTop == 2) == (dy > 0) && y > 10
+            let hide = (minimizeTop == 2) == (dy > 0) && sv._scrolledY > 10
             if (b.alpha < 0.5) != hide { UIView.animate(withDuration: 0.25) { b.alpha = hide ? 0 : 1 } }
         }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { g === edge ? canPop && shownTop > 0 : true }
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard g === edge, let edge else { return true }
+        let intent = edge.translation(in: self)
+        // A back swipe can take over a slide while it is still settling.
+        // Fades, zooms and an outgoing pop have no such pair of levels.
+        let ready = animating.isEmpty || slidingTo == shownTop
+        return canPop && shownTop > 0 && ready && (rtl ? -intent.x : intent.x) > abs(intent.y)
+    }
     /// touches at the leading edge reach the edge-swipe recognizer even over empty content
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let v = super.hitTest(point, with: event)
-        if v == nil, canPop, shownTop > 0, point.x <= 20, point.y > (bar?.frame.maxY ?? 0), !isHidden, isUserInteractionEnabled { return self }
+        if v == nil, canPop, shownTop > 0, rtl ? point.x >= bounds.width - 20 : point.x <= 20, point.y > (bar?.frame.maxY ?? 0), !isHidden, isUserInteractionEnabled { return self }
         return v
     }
 
     static let duration = 0.35
+    /// A new stack takes ownership of its levels before mounting. An old completion cannot hide a reused level.
+    func prepareTransition(to newTop: Int, leaving: Bool, canPop: Bool) {
+        if newTop != shownTop {
+            generation &+= 1
+            draggingTop = nil
+            slidingTo = nil
+            animating.removeAll()
+            if !leaving { dragOffset = nil }
+        } else if dragOffset != nil || (draggingTop != nil && !canPop) {
+            // A path binding can decline the write, or the back gesture may be disabled while dragging.
+            cancelDrag(shownTop)
+        }
+    }
     func animatePush(from old: Int, to new: Int, _ kind: _NavTransition) {
         guard let nv = levelViews[new], let ov = levelViews[old] else { return }
-        let W = bounds.width
+        let token = generation
+        let W = rtl ? -bounds.width : bounds.width
         animating = [old, new]
+        if case .push = kind, new == old + 1 { slidingTo = new }
         UIView.performWithoutAnimation {
             ov.isHidden = false; nv.isHidden = false
             switch kind {
@@ -86,21 +138,24 @@ final class _SUINavStackView: _PassthroughViewBase {
             case .zoom: nv.transform = .identity; nv.layer.cornerRadius = 0; nv.alpha = 1; ov.alpha = 0.6
             }
         }, completion: { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.generation == token else { return }
             ov.transform = .identity; ov.alpha = 1
             nv.clipsToBounds = false
             if self.shownTop != old { ov.isHidden = true }
+            self.slidingTo = nil
             self.animating.subtract([old, new])
         })
     }
     func animatePop(_ snap: UIView, to new: Int, _ kind: _NavTransition) {
         guard let nv = levelViews[new] else { return }
-        let W = bounds.width
+        let token = generation
+        let W = rtl ? -bounds.width : bounds.width
         if let b = bar { insertSubview(snap, belowSubview: b) } else { addSubview(snap) }
         snap.isUserInteractionEnabled = false
         animating.insert(new)
         let dragged = dragOffset
         dragOffset = nil
+        let kind: _NavTransition = dragged == nil ? kind : .push    // a dragged level leaves sideways
         UIView.performWithoutAnimation {
             nv.isHidden = false
             if case .push = kind { nv.transform = CGAffineTransform(translationX: dragged.map { -W * 0.3 + 0.3 * $0 } ?? -W * 0.3, y: 0) }
@@ -115,30 +170,62 @@ final class _SUINavStackView: _PassthroughViewBase {
             }
         }, completion: { [weak self] _ in
             snap.removeFromSuperview()
-            self?.animating.remove(new)
+            if self?.generation == token { self?.animating.remove(new) }
+        })
+    }
+    private func cancelDrag(_ top: Int) {
+        dragOffset = nil; draggingTop = nil
+        guard let tv = levelViews[top], let bv = levelViews[top - 1] else { animating.removeAll(); return }
+        let token = generation, width = rtl ? -bounds.width : bounds.width
+        animating = [top, top - 1]
+        UIView.animate(withDuration: 0.25, animations: {
+            tv.transform = .identity; bv.transform = CGAffineTransform(translationX: -width * 0.3, y: 0)
+        }, completion: { [weak self] _ in
+            guard let self, self.generation == token else { return }
+            bv.isHidden = true; bv.transform = .identity
+            self.animating.removeAll()
         })
     }
     @objc func edgePanned(_ g: UIScreenEdgePanGestureRecognizer) {
         let top = shownTop
-        guard canPop, top > 0, let tv = levelViews[top], let bv = levelViews[top - 1] else { return }
-        let W = bounds.width, dx = max(0, min(W, g.translation(in: self).x))
-        switch g.state {
-        case .began:
+        guard canPop, top > 0, g.state == .began || draggingTop == top,
+              let tv = levelViews[top], let bv = levelViews[top - 1] else { return }
+        // distances towards the trailing edge
+        let side: CGFloat = rtl ? -1 : 1, W = side * bounds.width
+        let distance = side * g.translation(in: self).x
+        if g.state == .began {
+            pickupOffset = 0
+            if slidingTo == top {
+                // Start at the position currently visible on screen.
+                // Invalidate its completion before removing either transform.
+                let visible = tv.layer.presentation()?.frame.minX ?? tv.frame.minX
+                generation &+= 1
+                slidingTo = nil
+                pickupOffset = max(0, side * visible - distance)
+                tv.layer.removeAllAnimations()
+                bv.layer.removeAllAnimations()
+            }
+            draggingTop = top
             animating = [top, top - 1]
-            UIView.performWithoutAnimation { bv.isHidden = false; bv.transform = CGAffineTransform(translationX: -W * 0.3, y: 0) }
-        case .changed:
-            UIView.performWithoutAnimation { tv.transform = CGAffineTransform(translationX: dx, y: 0); bv.transform = CGAffineTransform(translationX: -W * 0.3 + 0.3 * dx, y: 0) }
+        }
+        let dx = side * max(0, min(bounds.width, distance + pickupOffset))
+        switch g.state {
+        case .began, .changed:
+            UIView.performWithoutAnimation {
+                bv.isHidden = false
+                tv.transform = CGAffineTransform(translationX: dx, y: 0)
+                bv.transform = CGAffineTransform(translationX: -W * 0.3 + 0.3 * dx, y: 0)
+            }
         case .ended, .cancelled:
-            if g.state == .ended && (dx > W / 3 || g.velocity(in: self).x > 500) {
+            let speed = side * g.velocity(in: self).x
+            // Only the finger's travel counts toward a committed dismissal.
+            if g.state == .ended && (abs(speed) > 500 ? speed > 0 : distance > bounds.width / 3) {
+                draggingTop = nil
                 dragOffset = dx
                 animating = [top - 1]
-                transitions[top] = .push                 // a dragged level leaves sideways whatever pushed it
                 pop?()
             } else {
-                UIView.animate(withDuration: 0.25, animations: { tv.transform = .identity; bv.transform = CGAffineTransform(translationX: -W * 0.3, y: 0) }, completion: { [weak self] _ in
-                    bv.isHidden = true; bv.transform = .identity
-                    self?.animating.removeAll()
-                })
+                cancelDrag(top)
             }
         default: break
         }
@@ -178,8 +265,10 @@ final class _ZoomSourceNode: _WrapperNode {
 
 // MARK: - Bottom bar, keyboard bar
 
-/// The bottom toolbar (.bottomBar / .status items): material with a hairline (iOS 26+: a scroll-edge fade).
-final class _SUIBottomBar: _PassthroughViewBase {
+/// The bottom toolbar (.bottomBar / .status items): material with a hairline (iOS 26+: nothing, or the soft scroll-edge
+/// fade when asked for).
+final class _SUIBottomBar: UIToolbar {
+    @objc var _isim_hostsBarContent: Bool { true }
     let backdrop = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     let hairline = UIView(), fade = _SUIEdgeFadeView(frame: .zero)
     override init(frame: CGRect) {
@@ -190,18 +279,34 @@ final class _SUIBottomBar: _PassthroughViewBase {
         accessibilityIdentifier = "isim-bottom-bar"
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-    /// edge: scrollEdgeEffectStyle for the bottom edge (1 hard: an opaque bar, 3 hidden)
+    /// edge: scrollEdgeEffectStyle for the bottom edge (1 hard: an opaque bar, 2 soft, 3 hidden)
     func configure(background: UIColor?, edge: Int = 0) {
         backdrop.frame = bounds; fade.frame = bounds
         hairline.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 0.5)
         let glass = _isimGlassLook && background == nil && edge != 1
-        backdrop.isHidden = glass || background != nil; hairline.isHidden = glass; fade.isHidden = !glass || edge == 3
+        backdrop.isHidden = glass || background != nil; hairline.isHidden = glass; fade.isHidden = !glass || edge != 2
         backgroundColor = background
         fade.setNeedsDisplay()
     }
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard !isHidden, self.point(inside: point, with: event) else { return nil }
-        return super.hitTest(point, with: event) ?? self                  // the bar takes the touches over it
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01, self.point(inside: point, with: event) else { return nil }
+        if let hit = super.hitTest(point, with: event), hit !== self { return hit }
+        return glassControl(at: point, with: event) ?? self        // the bar takes the touches over it
+    }
+    /// Resolve the nearest item before hit testing so disabled neighbours keep their part of the capsule.
+    private func glassControl(at p: CGPoint, with event: UIEvent?) -> UIControl? {
+        guard let glass = subviews.first(where: { $0 is _SUIGlassView && !$0.isHidden && $0.frame.contains(p) })?.frame else { return nil }
+        var nearest: _PassthroughView?, distance = CGFloat.infinity
+        for case let host as _PassthroughView in subviews where !host.isHidden && glass.contains(host.center) {
+            let d = max(host.frame.minX - p.x, p.x - host.frame.maxX, 0)
+            if d < distance { nearest = host; distance = d }
+        }
+        // A ToolbarItemGroup shares a host. Extend its controls vertically without redirecting a tap to the
+        // middle button, and respect a hit the content already rejected inside the host (e.g. a contentShape).
+        guard let host = nearest, !host.frame.contains(p) else { return nil }
+        let b = host.bounds, x = max(b.minX, min(host.convert(p, from: self).x, b.maxX.nextDown))
+        guard let control = host.hitTest(CGPoint(x: x, y: b.midY), with: event) as? UIControl, control.isEnabled else { return nil }
+        return control
     }
 }
 /// The keyboard toolbar (.keyboard items): a bar sitting on the keyboard while it is shown.

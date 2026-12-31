@@ -7,7 +7,7 @@
  * the device orientation (UIDeviceOrientation), which XCUIDevice.orientation reads.
  * The system keyboard's window holds a `keyboard` element with its keys (`key`, labelled like iOS: "q", "shift",
  * "delete", "more", "space"; the return key is a `button` "Return" titled by returnKeyType). */
-#import "UIKitPrivate.h"
+#import "UIKitInputPrivate.h"
 
 static NSString *esc(NSString *s) {
     if (!s) return @"";
@@ -59,6 +59,8 @@ static NSString *ax_type(UIView *v, BOOL *leaf) {
     if ([v isKindOfClass:[UIPickerView class]]) { *leaf = YES; return @"picker"; }
     if ([v isKindOfClass:[UIActivityIndicatorView class]]) { *leaf = YES; return @"activityIndicator"; }
     if ([v isKindOfClass:[UIProgressView class]]) { *leaf = YES; return @"progressIndicator"; }
+    /* SwiftUI list cells handle a whole-row press, but their switches and links are the elements. */
+    if (class_named_like(v, "SUIListRow")) return @"cell";
     if ([v isKindOfClass:[UIButton class]] || (v.accessibilityTraits & UIAccessibilityTraitButton) || class_named_like(v, "SUIControl")) { *leaf = YES; return @"button"; }
     if ([v isKindOfClass:[UIControl class]]) { *leaf = YES; return @"button"; }
     if ([v isKindOfClass:[UILabel class]]) { *leaf = YES; return @"staticText"; }
@@ -66,17 +68,22 @@ static NSString *ax_type(UIView *v, BOOL *leaf) {
     if ([v isKindOfClass:[UINavigationBar class]] || class_named_like(v, "SUINavBar")) return @"navigationBar";
     if ([v isKindOfClass:[UITabBar class]] || class_named_like(v, "SUITabBar")) return @"tabBar";
     if ([v isKindOfClass:[UIToolbar class]]) return @"toolbar";
-    if ([v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]] || class_named_like(v, "SUIListRow")) return @"cell";
+    if ([v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) return @"cell";
     if ([v isKindOfClass:[UITableView class]]) return @"table";
     if ([v isKindOfClass:[UICollectionView class]] || class_named_like(v, "SUIListScroll")) return @"collectionView";
     if ([v isKindOfClass:[UIScrollView class]]) return @"scrollView";
     return @"other";
 }
 
+/* Match the VoiceOver traversal, including when deriving a label from descendants. */
+static BOOL ax_visible(UIView *v) {
+    return !v.hidden && v.alpha > 0.01 && !v.accessibilityElementsHidden;
+}
+
 /* the texts a container's label is made of: its labels' text, or a subview's own accessibility label (an icon-only
    button's image keeps its title, as on iOS) */
 static void collect_text(UIView *v, NSMutableArray *out) {
-    if (v.hidden || v.alpha <= 0.01) return;
+    if (!ax_visible(v)) return;
     if ([v isKindOfClass:[UILabel class]]) { NSString *t = v.accessibilityLabel.length ? v.accessibilityLabel : ((UILabel *)v).text; if (t.length) [out addObject:t]; return; }
     if (v.accessibilityLabel.length && ![v isKindOfClass:[UIControl class]]) { [out addObject:v.accessibilityLabel]; return; }
     for (UIView *s in v.subviews) collect_text(s, out);
@@ -88,15 +95,25 @@ static BOOL focused_in(UIView *v) {
     return [fr isKindOfClass:[UIView class]] && ((UIView *)fr == v || [(UIView *)fr isDescendantOfView:v]);
 }
 
+/* A hit on an ancestor can represent a child, unless interaction was blocked
+   on the way down. Keep actual hits from custom hitTest: implementations. */
+static BOOL hit_interactive_ancestor(UIView *v, UIView *hit) {
+    for (UIView *s = v.superview; s; s = s.superview) {
+        if (!s.userInteractionEnabled) return NO;
+        if (s == hit) return YES;
+    }
+    return NO;
+}
+
 static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
-    if (v.hidden || v.alpha <= 0.01) return;
+    if (!ax_visible(v)) return;
     CGRect r = [v convertRect:v.bounds toView:nil];
     UIWindow *w = [v isKindOfClass:[UIWindow class]] ? (UIWindow *)v : v.window;
     if (w && v != w) r.origin = CGPointMake(r.origin.x + w.frame.origin.x, r.origin.y + w.frame.origin.y);
     else if (w) r = w.frame;                                  /* a window: where it is on the screen (the keyboard's) */
     BOOL leaf = NO;
     NSString *type = ax_type(v, &leaf);
-    NSString *ident = v.accessibilityIdentifier, *label = trimmed_nonempty(v.accessibilityLabel), *value = v.accessibilityValue, *placeholder = nil;
+    NSString *ident = isim_ui_accessibility_identifier(v), *label = trimmed_nonempty(v.accessibilityLabel), *value = v.accessibilityValue, *placeholder = nil;
     BOOL enabled = v.userInteractionEnabled, selected = (v.accessibilityTraits & UIAccessibilityTraitSelected) != 0;
     if ([v isKindOfClass:[UIControl class]]) { enabled = enabled && ((UIControl *)v).enabled; selected = selected || ((UIControl *)v).selected; }
     if ([v isKindOfClass:[UILabel class]]) { label = label ?: ((UILabel *)v).text; }
@@ -116,14 +133,21 @@ static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
     else if ([v isKindOfClass:[UIPageControl class]]) value = value ?: [NSString stringWithFormat:@"page %ld of %ld", (long)((UIPageControl *)v).currentPage + 1, (long)((UIPageControl *)v).numberOfPages];
     else if ([v isKindOfClass:[UIStepper class]]) value = value ?: [NSString stringWithFormat:@"%g", ((UIStepper *)v).value];
     else if ([type isEqualToString:@"button"] && !label) {
-        NSMutableArray *texts = [NSMutableArray array]; collect_text(v, texts);
+        NSMutableArray *texts = [NSMutableArray array];
+        for (UIView *s in v.subviews) collect_text(s, texts);
         label = texts.count ? [texts componentsJoinedByString:@", "] : nil;
     } else if ([type isEqualToString:@"alert"] || [type isEqualToString:@"sheet"]) {
         UIAlertController *ac = (UIAlertController *)v.nextResponder;
         label = label ?: ac.title; ident = ident ?: ac.title; value = value ?: ac.message;
     } else if ([type isEqualToString:@"navigationBar"]) {
         NSString *title = [v isKindOfClass:[UINavigationBar class]] ? ((UINavigationBar *)v).topItem.title : nil;
-        if (!title) { NSMutableArray *texts = [NSMutableArray array]; for (UIView *s in v.subviews) if ([s isKindOfClass:[UILabel class]] && !s.hidden && ((UILabel *)s).text.length) [texts addObject:((UILabel *)s).text]; title = texts.firstObject; }
+        if (!title) {
+            for (UIView *s in v.subviews) {
+                if (![s isKindOfClass:[UILabel class]] || !ax_visible(s)) continue;
+                title = trimmed_nonempty(((UILabel *)s).text);
+                if (title) break;
+            }
+        }
         ident = ident ?: title; label = label ?: title;              /* like iOS: the bar is identified by its title */
     }
     NSString *kt = nil, *ki = nil, *kl = nil;
@@ -136,7 +160,7 @@ static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
     BOOL hittable = NO;
     if (w && CGRectContainsPoint(screen, c) && enabled) {
         UIView *hit = [w hitTest:[w convertPoint:CGPointMake(c.x - w.frame.origin.x, c.y - w.frame.origin.y) fromView:nil] withEvent:nil];
-        hittable = hit && (hit == v || [hit isDescendantOfView:v] || [v isDescendantOfView:hit]);
+        hittable = hit && (hit == v || [hit isDescendantOfView:v] || hit_interactive_ancestor(v, hit));
     }
     [out appendFormat:@"%d\t%@\t%g\t%g\t%g\t%g\t%@\t%@\t%@\t%@\t%@%@%@%@%@\n", depth, type, r.origin.x, r.origin.y, r.size.width, r.size.height,
         esc(ident), esc(label), esc(value), esc(placeholder), enabled ? @"e" : @"", selected ? @"s" : @"", focused ? @"f" : @"", hittable ? @"h" : @"",
@@ -150,10 +174,12 @@ static void emit(NSMutableString *out, UIView *v, int depth, CGRect screen) {
         UISegmentedControl *sc = (UISegmentedControl *)v;
         NSInteger n = sc.numberOfSegments;
         for (NSInteger i = 0; i < n; i++) {
-            CGFloat sw = r.size.width / (n ? n : 1);
-            NSInteger slot = sc.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft ? n - 1 - i : i;  /* right to left: 0 on the right */
-            [out appendFormat:@"%d\tbutton\t%g\t%g\t%g\t%g\t\t%@\t\t\te%@%@\n", depth + 1, r.origin.x + sw * slot, r.origin.y, sw, r.size.height,
-                esc([sc titleForSegmentAtIndex:i]), sc.selectedSegmentIndex == i ? @"s" : @"", hittable ? @"h" : @""];
+            CGRect s = [sc convertRect:[sc _segmentRect:(NSUInteger)i] toView:nil];
+            if (w) s = CGRectOffset(s, w.frame.origin.x, w.frame.origin.y);
+            BOOL on = enabled && [sc isEnabledForSegmentAtIndex:(NSUInteger)i];
+            NSString *name = [sc titleForSegmentAtIndex:(NSUInteger)i] ?: [sc imageForSegmentAtIndex:(NSUInteger)i].accessibilityLabel;
+            [out appendFormat:@"%d\tbutton\t%g\t%g\t%g\t%g\t\t%@\t\t\t%@%@%@\n", depth + 1, s.origin.x, s.origin.y, s.size.width, s.size.height,
+                esc(name), on ? @"e" : @"", sc.selectedSegmentIndex == i && !sc.momentary ? @"s" : @"", on && hittable ? @"h" : @""];
         }
     }
     if (leaf) return;

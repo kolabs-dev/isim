@@ -57,13 +57,14 @@ struct SettingsForm: View {
                     Slider(value: $volume, in: 0...1) { Text("Volume") } minimumValueLabel: {
                         Image(systemName: "minus")
                     } maximumValueLabel: { Image(systemName: "plus") }
+                    .accessibilityIdentifier("volume-slider")
                     ProgressView(value: volume)
                     Text("Volume \(Int(volume * 100))%")
                 }
                 Section("Size") {
                     Picker("Size", selection: $size) {
                         Text("Small").tag(Size.small); Text("Medium").tag(Size.medium); Text("Large").tag(Size.large)
-                    }.pickerStyle(.segmented)
+                    }.pickerStyle(.segmented).accessibilityIdentifier("size-picker")
                 }
                 Section("Units") {
                     Picker("Units", selection: $unit) {

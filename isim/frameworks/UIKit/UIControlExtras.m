@@ -105,8 +105,8 @@ void isim_ui_set_hovered_view(UIView *v) {
     if (!c.subtitle && !c.attributedSubtitle) return nil;
     UILabel *l = get(self, &kSubtitleLabel);
     if (!l) { l = [[UILabel alloc] initWithFrame:CGRectZero]; put(self, &kSubtitleLabel, l); }
-    if (c.attributedSubtitle) l.attributedText = c.attributedSubtitle; else l.text = c.subtitle;
     l.font = [self _isim_subtitleFont];
+    if (c.attributedSubtitle) l.attributedText = c.attributedSubtitle; else l.text = c.subtitle;      /* its own fonts win */
     return l;
 }
 - (BOOL)isHovered { UIView *v = hovered_view; return v && (v == self || [v isDescendantOfView:self]); }
@@ -209,7 +209,12 @@ static NSMutableArray *segment_actions(UISegmentedControl *s) {
     for (NSUInteger i = 0; i < self.numberOfSegments; i++) if (a[i] != NSNull.null && [((UIAction *)a[i]).identifier isEqualToString:identifier]) return (NSInteger)i;
     return UISegmentedControlNoSegment;
 }
-- (void)_isim_segmentInsertedAt:(NSUInteger)i { NSMutableArray *a = get(self, &kSegmentActions); if (a && i <= a.count) [a insertObject:NSNull.null atIndex:i]; }
+- (void)_isim_segmentInsertedAt:(NSUInteger)i {
+    NSMutableArray *a = get(self, &kSegmentActions); if (a && i <= a.count) [a insertObject:NSNull.null atIndex:i];
+    NSMutableDictionary *o = get(self, &kSegmentOffsets), *moved = [NSMutableDictionary dictionary];
+    for (NSNumber *k in o) moved[@(k.unsignedIntegerValue + (k.unsignedIntegerValue >= i))] = o[k];
+    if (o) put(self, &kSegmentOffsets, moved);
+}
 - (void)_isim_segmentRemovedAt:(NSUInteger)i {
     NSMutableArray *a = get(self, &kSegmentActions); if (a && i < a.count) [a removeObjectAtIndex:i];
     NSMutableDictionary *o = get(self, &kSegmentOffsets), *moved = [NSMutableDictionary dictionary];

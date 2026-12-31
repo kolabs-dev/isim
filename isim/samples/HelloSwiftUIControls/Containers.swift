@@ -64,7 +64,7 @@ struct StylesPage: View {
                 GroupBox("Plain") { Text("Default style") }.accessibilityIdentifier("plain-box")
                 DisclosureGroup("More", isExpanded: $expanded) { Text("Hidden details").accessibilityIdentifier("details") }
                     .disclosureGroupStyle(ArrowDisclosureStyle())
-                LabeledContent("Version", value: "2.1").labeledContentStyle(StackedLabeledStyle())
+                LabeledContent("Version") { Text("2.1") }.labeledContentStyle(StackedLabeledStyle())
                 Badge(count: 3).equatable()
             }
             .padding()

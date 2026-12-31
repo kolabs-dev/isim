@@ -2,8 +2,8 @@
 // collapses into a stack; selecting in a column's List pushes the next column; iPad: columns side by side with a
 // sidebar button, columnVisibility, balanced / prominentDetail styles, column widths), toolbar visibility / background /
 // colour scheme for the navigation bar and tab bar, and sheet detents (`presentationDetents`, drag indicator,
-// background, corner radius): a sheet whose detents are not just `.large` is drawn by isim as a card of that height
-// over a dimmed background (drag the grabber between detents or down to dismiss; tap outside to dismiss).
+// background, corner radius). Glass phone sheets use UIKit's page sheet, including interactive detent changes.
+// The custom card below remains for older appearances and iPad detents.
 import UIKit
 
 // MARK: - navigationDestination(isPresented:) / (item:)
@@ -200,7 +200,7 @@ final class _SplitNode: _Node {
                 sep.backgroundColor = .separator
                 if sep.superview !== view { view.addSubview(sep) } else { view.bringSubviewToFront(sep) }
                 sep.frame = CGRect(x: frames[i].maxX - 0.5, y: 0, width: 0.5, height: view.bounds.height)
-                if overlaySidebar && c.kind == 0 { host.layer.shadowColor = UIColor.black.cgColor; host.layer.shadowOpacity = 0.15; host.layer.shadowRadius = 10 }
+                if overlaySidebar && c.kind == 0 { host.layer.shadowColor = UIColor.black.cgColor; host.layer.shadowOpacity = 0.15; host.layer.shadowRadius = 5 }
             } else if let sep = g.views[path + "|sep\(i)"] { sep.removeFromSuperview(); g.views[path + "|sep\(i)"] = nil }
         }
     }
@@ -229,7 +229,7 @@ extension View {
     func _toolbarVisibility(_ visibility: Visibility, _ bars: [ToolbarPlacement]) -> some View {
         _modify { ctx, c in
             let nav = bars.isEmpty || bars.contains { $0.id == 0 || $0.id == 1 }
-            if nav { ctx.nav?.barHidden = visibility == .hidden }
+            if nav { ctx.nav?.barVisibility = visibility }
             if bars.contains(where: { $0.id == 3 }) { ctx.nav?.bottomBarHidden = visibility == .hidden }
             let node = _resolve(c, ctx.child("tbv"))
             if bars.contains(where: { $0.id == 2 }) { return _TabBarVisibilityNode(path: ctx.path, hidden: visibility == .hidden, child: node) }
@@ -275,7 +275,7 @@ public struct ToolbarRole: Sendable {
 
 // MARK: - Sheet detents
 
-@MainActor final class _SheetConfig {
+@MainActor final class _SheetConfig: NSObject, UISheetPresentationControllerDelegate {
     var detents: Set<PresentationDetent>?
     var selection: Binding<PresentationDetent>?
     var indicator: Visibility = .automatic
@@ -288,6 +288,59 @@ public struct ToolbarRole: Sendable {
     var sizing = 0
     var backgroundInteraction = false
     var undimmedUpThrough: PresentationDetent?
+
+    // Use one geometry and one drag recognizer for SwiftUI and UIKit. Keep the mapping to the caller's
+    // detents so dragging updates a selection binding, while an unbound selection stays with the controller.
+    weak var phoneSheet: UISheetPresentationController?
+    private var mapped: [PresentationDetent: UISheetPresentationController.Detent] = [:]
+    private var appliedBackground: Color?
+    @objc var _isim_sheetBackground: UIColor? { background?.uiColor }
+
+    var showsGrabber: Bool { indicator == .visible || (indicator == .automatic && (detents?.count ?? 0) > 1) }
+
+    func updatePhoneSheet() {
+        guard let sheet = phoneSheet else { return }
+        var supported = detents ?? []
+        if supported.isEmpty { supported = [.large] }
+        if supported != Set(mapped.keys) {
+            let ordered = supported.sorted { $0.id < $1.id }
+            mapped = Dictionary(uniqueKeysWithValues: ordered.map { ($0, $0.uiDetent) })
+            sheet.detents = ordered.compactMap { mapped[$0] }   // UIKit orders by resolved height on each resize
+            if let id = sheet.selectedDetentIdentifier, !sheet.detents.contains(where: { $0.identifier == id }) {
+                sheet.selectedDetentIdentifier = nil
+            }
+        }
+        if let value = selection?.wrappedValue, let id = mapped[value]?.identifier, sheet.selectedDetentIdentifier != id {
+            sheet.selectedDetentIdentifier = id
+        }
+        let undimmed = backgroundInteraction ? (undimmedUpThrough ?? .large).uiDetent.identifier : nil
+        if sheet.largestUndimmedDetentIdentifier != undimmed { sheet.largestUndimmedDetentIdentifier = undimmed }
+        if sheet.prefersGrabberVisible != showsGrabber { sheet.prefersGrabberVisible = showsGrabber }
+        let radius = cornerRadius ?? UISheetPresentationController.automaticDimension
+        if sheet.preferredCornerRadius != radius || appliedBackground != background {
+            sheet.preferredCornerRadius = radius
+            appliedBackground = background
+            sheet.invalidateDetents()
+        }
+    }
+
+    func sheetPresentationControllerDidChangeSelectedDetentIdentifier(_ sheet: UISheetPresentationController) {
+        if let id = sheet.selectedDetentIdentifier, let d = mapped.first(where: { $0.value.identifier == id }) {
+            selection?.wrappedValue = d.key
+        }
+    }
+}
+
+private extension PresentationDetent {
+    @MainActor var uiDetent: UISheetPresentationController.Detent {
+        if self == .medium { return .medium() }
+        if self == .large { return .large() }
+        let fraction = id.hasPrefix("f")
+        let value = CGFloat(Double(id.dropFirst()) ?? 0)
+        return .custom(identifier: .init(id)) { context in
+            fraction ? context.maximumDetentValue * value : value
+        }
+    }
 }
 struct _SheetConfigKey: EnvironmentKey { static var defaultValue: _SheetConfig? { nil } }
 extension EnvironmentValues { var _sheetConfig: _SheetConfig? { get { self[_SheetConfigKey.self] } set { self[_SheetConfigKey.self] = newValue } } }
@@ -339,16 +392,22 @@ public struct PresentationBackgroundInteraction: Sendable {
 public struct PresentationContentInteraction: Sendable { let id: Int; public static let automatic = Self(id: 0), resizes = Self(id: 1), scrolls = Self(id: 2) }
 public struct PresentationAdaptation: Sendable { let id: Int; public static let automatic = Self(id: 0), none = Self(id: 1), popover = Self(id: 2), sheet = Self(id: 3), fullScreenCover = Self(id: 4) }
 
-/// Renders the sheet content once off screen to learn its detents; sheets that are not just `.large` are
-/// presented over the full screen with isim's own card (returns true).
+/// Resolve preferences off screen. Return true when the presentation is configured, including its detents.
 @MainActor func _prepareDetentSheet(_ hc: _SUIPresentedHostingController, _ config: _SheetConfig, from presenter: UIView?,
                                     content: @escaping () -> AnyView, dismiss: @escaping () -> Void) -> Bool {
     guard let w = presenter?.window else { return false }
     hc.view.frame = w.bounds
     hc.view.setNeedsLayout(); hc.view.layoutIfNeeded()
-    guard let d = config.detents, !d.isEmpty, d != [.large] else { return false }
+    let hasDetents = config.detents.map { !$0.isEmpty && $0 != [.large] } ?? false
+    if hasDetents { _ = UIApplication.shared._isim_firstResponder?.resignFirstResponder() }
+    if _isimGlassLook, !_isimPad, w.bounds.width < 700, let sheet = hc.sheetPresentationController {
+        config.phoneSheet = sheet
+        sheet.delegate = config
+        config.updatePhoneSheet()
+        return true
+    }
+    guard hasDetents else { return false }
     config.custom = true
-    _ = UIApplication.shared._isim_firstResponder?.resignFirstResponder()      // the keyboard goes away, as for a sheet
     hc.modalPresentationStyle = .overFullScreen
     hc.view.backgroundColor = .clear
     hc.rootView = AnyView(_DetentSheet(config: config, content: content, dismiss: dismiss))
@@ -385,31 +444,34 @@ struct _DetentSheet: View, _PrimitiveView {
         let base = st.value ?? selected ?? heights.first?.1 ?? full * 0.5
         let h = max(0, base - drag.value)
         let cfg = config, close = dismiss
-        let showGrabber = config.indicator == .visible || (config.indicator == .automatic && detents.count > 1)
+        let showGrabber = config.showsGrabber
         let redraw = { [weak g] in g?.invalidate() }
-        let card = VStack(spacing: 0) {
-            ZStack {
-                Color.clear
-                if showGrabber { Capsule().fill(Color("grabber") { .tertiaryLabel }).frame(width: 36, height: 5) }
-            }
-            .frame(height: 20)
-            .overlay {
-                _SheetGrabberArea(changed: { dy in drag.value = dy; redraw() }, ended: { dy in
-                    let target = base - dy
-                    drag.value = 0
-                    if !cfg.dismissDisabled, target < (heights.first?.1 ?? 0) * 0.6 { redraw(); close(); return }
-                    let best = heights.min { abs($0.1 - target) < abs($1.1 - target) }
-                    st.value = best?.1
-                    if let d = best?.0 { cfg.selection?.wrappedValue = d }
-                    withAnimation(.easeOut(duration: 0.25)) { redraw() }
-                })
-            }
-            .accessibilityIdentifier("sheet-grabber")
-            content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        let glass = _isimGlassLook                                       // iOS 26: rounder, the grabber over the content
+        let handle = ZStack {
+            Color.clear
+            if showGrabber { Capsule().fill(Color("grabber") { .tertiaryLabel }).frame(width: 36, height: 5) }
         }
+        .frame(height: 20)
+        .overlay {
+            _SheetGrabberArea(changed: { dy in drag.value = dy; redraw() }, ended: { dy in
+                let target = base - dy
+                drag.value = 0
+                if !cfg.dismissDisabled, target < (heights.first?.1 ?? 0) * 0.6 { redraw(); close(); return }
+                let best = heights.min { abs($0.1 - target) < abs($1.1 - target) }
+                st.value = best?.1
+                if let d = best?.0 { cfg.selection?.wrappedValue = d }
+                withAnimation(.easeOut(duration: 0.25)) { redraw() }
+            })
+        }
+        .accessibilityIdentifier("sheet-grabber")
+        let card = VStack(spacing: 0) {
+            if !glass { handle }
+            _SheetContent(content: content, topInset: glass ? 16 : nil).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .overlay(alignment: .top) { if glass { handle } }
         .frame(height: h)
         .background(config.background ?? Color("sheet-bg") { .systemBackground })
-        .clipShape(RoundedRectangle(cornerRadius: config.cornerRadius ?? 10))
+        .clipShape(RoundedRectangle(cornerRadius: config.cornerRadius ?? (glass ? 34 : 10)))
         // .presentationBackgroundInteraction(.enabled): no dimming, touches outside the card reach the presenter
         let limit = config.undimmedUpThrough.map { d in _detentHeight(d, full: full, safeTop: safeTop, safeBottom: safeBottom) }
         let undimmed = config.backgroundInteraction && h <= (limit ?? .infinity) + 0.5
@@ -421,6 +483,23 @@ struct _DetentSheet: View, _PrimitiveView {
         }
         .ignoresSafeArea()
         return _resolve(page, ctx.child("detent"))
+    }
+}
+
+/// A card's content. `topInset`: the safe area above its bars, instead of the screen's (the card starts further down).
+struct _SheetContent: View, _PrimitiveView {
+    let content: () -> AnyView, topInset: CGFloat?
+    var body: Never { fatalError() }
+    func _makeNode(_ ctx: _Context) -> _Node {
+        guard let topInset else { return _resolve(content(), ctx) }
+        let saved = ctx.graph.safeArea
+        defer { ctx.graph.safeArea = saved }
+        ctx.graph.safeArea.top = topInset
+        let body = _resolve(content(), ctx)
+        // Bars consume the local safe area. Ordinary content needs actual space below the drag target,
+        // which handles touches even when its indicator is hidden.
+        if body.ignoresSafeArea { return body }
+        return _PaddingNode(path: ctx.path + "/handleInset", insets: EdgeInsets(top: 20), child: body)
     }
 }
 

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,11 @@
 #include "platform.h"
 
 extern char **environ;
+
+int isim_available_cpus(void) {
+    cpu_set_t cpus;
+    return sched_getaffinity(0, sizeof cpus, &cpus) == 0 ? CPU_COUNT(&cpus) : 1;
+}
 
 static int in_list(const int *list, int fd) {
     for (; list && *list >= 0; list++) if (*list == fd) return 1;
@@ -136,6 +142,10 @@ int isim_shm_create(const char *name, size_t size) {
     return fd;
 }
 
+int isim_shm_path(int handle, char *buf, size_t cap) {
+    int n = snprintf(buf, cap, "/proc/self/fd/%d", handle);
+    return n > 0 && (size_t)n < cap && !access(buf, R_OK);
+}
 void *isim_shm_map(int handle, size_t size, int writable) {
     void *p = mmap(NULL, size, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED, handle, 0);
     return p == MAP_FAILED ? NULL : p;

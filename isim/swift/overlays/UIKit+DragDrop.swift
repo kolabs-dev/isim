@@ -492,7 +492,7 @@ final class _IsimDragController {
             snap = liftView.snapshotView(afterScreenUpdates: false) ?? UIView()
         }
         snap.frame = frame
-        snap.layer.shadowColor = UIColor.black.cgColor; snap.layer.shadowOpacity = 0.25; snap.layer.shadowRadius = 10; snap.layer.shadowOffset = CGSize(width: 0, height: 6)
+        snap.layer.shadowColor = UIColor.black.cgColor; snap.layer.shadowOpacity = 0.25; snap.layer.shadowRadius = 5; snap.layer.shadowOffset = CGSize(width: 0, height: 6)
         if snap.accessibilityIdentifier == nil { snap.accessibilityIdentifier = "isim-drag-preview" }
         dw.addSubview(snap)
         dw.isHidden = false

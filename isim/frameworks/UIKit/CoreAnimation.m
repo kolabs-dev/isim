@@ -18,7 +18,7 @@
 static double ca_fixed_time = NAN;
 static double ca_render_now(void) { return isnan(ca_fixed_time) ? CACurrentMediaTime() : ca_fixed_time; }
 /* layers under a geometry-flipped layer an odd number of times draw their own content upright (issue #381) */
-static int ca_flip_parity;
+static __thread int ca_flip_parity;
 
 /* ================= CATransform3D ================= */
 const CATransform3D CATransform3DIdentity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -312,7 +312,7 @@ void ca_val_lerp(const ca_val *a, const ca_val *b, double t, ca_val *out) {
         CATransform3D A, B, R; memcpy(&A, a->v, sizeof A); memcpy(&B, b->v, sizeof B);
         if (same_3d_terms(&A, &B)) {
             decomp2d da = decompose2d(&A), db = decompose2d(&B), dr;
-            double dr0 = db.rot - da.rot;
+            double dr0 = remainder(db.rot - da.rot, 2 * M_PI);    /* shortest arc across atan2's cut */
             dr.tx = da.tx + (db.tx - da.tx) * t; dr.ty = da.ty + (db.ty - da.ty) * t;
             dr.sx = da.sx + (db.sx - da.sx) * t; dr.sy = da.sy + (db.sy - da.sy) * t;
             dr.rot = da.rot + dr0 * t; dr.skew = da.skew + (db.skew - da.skew) * t;
@@ -363,13 +363,17 @@ void ca_corners_path(CGRect r, const double *c) {
     isim_path_begin();
     isim_path_corners(r.origin.x, r.origin.y, r.size.width, r.size.height, c);
 }
-/* draws the layer's rounded shapes with its cornerCurve until ca_end_corner_curve (circular unless .continuous,
-   like Core Animation); returns the previous curve */
+/* draws the layer's rounded shapes with its cornerCurve until ca_end_corner_curve; returns the previous curve. Up to iOS 18
+   corners are circular unless .continuous is asked for; with Liquid Glass the phone eases the default ones as well
+   (measured on plain views of radius 12 and 14), but not a visual effect view's clip. */
 int ca_begin_corner_curve(CALayer *l) {
     NSString *c = l.cornerCurve;
-    return isim_gfx_corner_curve(c == kCACornerCurveContinuous || [c isEqualToString:kCACornerCurveContinuous]);
+    int on = (isim_ui_glass() && ![l.delegate isKindOfClass:UIVisualEffectView.class]) || c == kCACornerCurveContinuous || [c isEqualToString:kCACornerCurveContinuous];
+    double room[2]; [l _isim_corner:room];
+    isim_gfx_corner_room(room[0], room[1]);
+    return isim_gfx_corner_curve(on && [l _isim_panelCurve] ? 2 : on);
 }
-void ca_end_corner_curve(int was) { isim_gfx_corner_curve(was); }
+void ca_end_corner_curve(int was) { isim_gfx_corner_curve(was); isim_gfx_corner_room(0, 0); }
 
 /* ================= CALayer ================= */
 CALayerCornerCurve const kCACornerCurveCircular = @"circular", kCACornerCurveContinuous = @"continuous";
@@ -389,6 +393,7 @@ CAMediaTimingFillMode const kCAFillModeForwards = @"forwards", kCAFillModeBackwa
 static NSMutableArray<CALayer *> *animated_layers;     /* layers with attached animations (kept alive, like CA) */
 NSMutableArray *ca_animated_layers(void) { return animated_layers; }
 static int key_counter;
+static BOOL custom_clocks;
 
 @implementation CALayer {
     CGRect _bounds; CGPoint _position;
@@ -396,10 +401,21 @@ static int key_counter;
     __weak CALayer *_isimSuper;
     __weak UIView *_ownerView;
     NSMutableArray<__IsimCAEntry *> *_entries;
+    __weak NSTimer *_replayWake;
+    BOOL _panelCurve, _copying; double _cornerRoom[2];
     CALayer *_model;                     /* set on presentation copies */
     NSMutableDictionary *_extra;         /* KVC values for undeclared keys */
     BOOL _needsDisplayFlag, _needsLayoutFlag, _rendered, _has3D;
     CGAffineTransform _affineAt3D;       /* a view's layer: the view transform when its 3D transform was set */
+}
+- (BOOL)_isim_panelCurve { return _panelCurve; }
+- (void)_isim_setPanelCurve:(BOOL)on { _panelCurve = on; }
+- (void)_isim_corner:(double *)room { room[0] = _cornerRoom[0]; room[1] = _cornerRoom[1]; }
+- (void)_isim_setCornerRooms:(NSArray<NSNumber *> *)rooms {
+    double upper = rooms.firstObject.doubleValue, lower = rooms.lastObject.doubleValue;
+    if (upper == _cornerRoom[0] && lower == _cornerRoom[1]) return;
+    _cornerRoom[0] = upper; _cornerRoom[1] = lower;
+    isim_ui_set_needs_display();
 }
 @synthesize transform = _transform, sublayerTransform = _sublayerTransform, anchorPoint = _anchorPoint, zPosition = _zPosition,
     cornerRadius = _cornerRadius, borderWidth = _borderWidth, borderColor = _borderColor, backgroundColor = _backgroundColor,
@@ -430,8 +446,11 @@ static int key_counter;
     if (![o isKindOfClass:[CALayer class]]) return self;
     _bounds = o.bounds; _position = o.position; _anchorPoint = o->_anchorPoint; _zPosition = o->_zPosition; _anchorPointZ = o->_anchorPointZ;
     _transform = o.transform; _sublayerTransform = o->_sublayerTransform;
-    _cornerRadius = o->_cornerRadius; _borderWidth = o->_borderWidth; _maskedCorners = o->_maskedCorners; _cornerCurve = o->_cornerCurve;
+    _cornerRadius = o->_cornerRadius; _borderWidth = o->_borderWidth; _maskedCorners = o->_maskedCorners; _cornerCurve = o->_cornerCurve; _panelCurve = o->_panelCurve; memcpy(_cornerRoom, o->_cornerRoom, sizeof _cornerRoom);
+    /* Copy through the usual retaining setters without requesting a frame. */
+    _copying = YES;
     self.borderColor = o->_borderColor; self.backgroundColor = o->_backgroundColor; self.shadowColor = o->_shadowColor; self.shadowPath = o->_shadowPath;
+    _copying = NO;
     _opacity = o->_opacity; _shadowOpacity = o->_shadowOpacity; _shadowRadius = o->_shadowRadius; _shadowOffset = o->_shadowOffset;
     _masksToBounds = o->_masksToBounds; _hidden = o->_hidden; _opaque = o->_opaque; _mask = o->_mask;
     _contents = o->_contents; _contentsRect = o->_contentsRect; _contentsCenter = o->_contentsCenter; _contentsGravity = o->_contentsGravity;
@@ -444,6 +463,10 @@ static int key_counter;
     return self;
 }
 - (void)dealloc {
+    [_replayWake invalidate];
+    /* Weak superlayer links clear without removeFromSuperlayer when the parent dies. */
+    if (animated_layers && (_speed != 1 || _beginTime != 0 || _timeOffset != 0 || [self isKindOfClass:CAReplicatorLayer.class]))
+        for (CALayer *sub in _subs) [sub _isim_clockChanged];
     if (_borderColor) CGColorRelease(_borderColor);
     if (_backgroundColor) CGColorRelease(_backgroundColor);
     if (_shadowColor) CGColorRelease(_shadowColor);
@@ -468,7 +491,7 @@ static id<CAAction> implicit_action(CALayer *l, NSString *key) {
     if (![implicit_keys containsObject:key]) return nil;
     return [l actionForKey:key];
 }
-#define CA_SET(KEY, ASSIGN) do { id<CAAction> _act = implicit_action(self, KEY); ASSIGN; isim_ui_set_needs_display(); \
+#define CA_SET(KEY, ASSIGN) do { id<CAAction> _act = implicit_action(self, KEY); ASSIGN; if (!_model && !_copying) isim_ui_set_needs_display(); \
                                  if (_act) [_act runActionForKey:KEY object:self arguments:nil]; } while (0)
 - (id<CAAction>)_isim_implicitAction:(NSString *)key { return implicit_action(self, key); }
 - (id<CAAction>)actionForKey:(NSString *)event {
@@ -655,9 +678,33 @@ static CATransform3D to_root(CALayer *l) {
     double media = k != 0 ? (t - a) / k : 0;
     return l ? [l _isim_localTimeFrom:media] : media;
 }
-- (void)setSpeed:(float)s { _speed = s; isim_ui_set_needs_display(); }
-- (void)setTimeOffset:(CFTimeInterval)t { _timeOffset = t; isim_ui_set_needs_display(); }
-- (void)setBeginTime:(CFTimeInterval)t { _beginTime = t; isim_ui_set_needs_display(); }
+- (void)_isim_driveAnimations {
+    [_replayWake invalidate]; _replayWake = nil;
+    if (!_entries.count) return;
+    if (!animated_layers) animated_layers = [NSMutableArray array];
+    if ([animated_layers indexOfObjectIdenticalTo:self] == NSNotFound) [animated_layers addObject:self];
+    ca_driver_wake();
+}
+/* A clock change can bring a retained animation back into play, including on a descendant.
+   View-backed layers inherit time through their superview, outside the explicit sublayer list. */
+- (void)_isim_clockChanged {
+    custom_clocks = YES;
+    if (_entries.count) [self _isim_driveAnimations];
+    for (CALayer *sub in _subs) [sub _isim_clockChanged];
+    for (UIView *v in _ownerView.subviews) [v.layer _isim_clockChanged];
+}
+/* Reparenting can move sleeping animations to or from a different clock. */
+void ca_parent_clock_changed(CALayer *child, CALayer *parent) {
+    if (!custom_clocks || !animated_layers) return;
+    for (CALayer *p = parent; p; p = p.superlayer)
+        if (p->_speed != 1 || p->_beginTime != 0 || p->_timeOffset != 0 || [p isKindOfClass:CAReplicatorLayer.class]) {
+            [child _isim_clockChanged];
+            return;
+        }
+}
+- (void)setSpeed:(float)s { _speed = s; [self _isim_clockChanged]; isim_ui_set_needs_display(); }
+- (void)setTimeOffset:(CFTimeInterval)t { _timeOffset = t; [self _isim_clockChanged]; isim_ui_set_needs_display(); }
+- (void)setBeginTime:(CFTimeInterval)t { _beginTime = t; [self _isim_clockChanged]; isim_ui_set_needs_display(); }
 
 /* ---- appearance ---- */
 - (void)setBorderColor:(CGColorRef)c { CGColorRetain(c); CA_SET(@"borderColor", { if (_borderColor) CGColorRelease(_borderColor); _borderColor = c; }); }
@@ -671,12 +718,12 @@ static CATransform3D to_root(CALayer *l) {
 - (void)setShadowRadius:(CGFloat)r { CA_SET(@"shadowRadius", _shadowRadius = r); }
 - (void)setShadowOffset:(CGSize)o { CA_SET(@"shadowOffset", _shadowOffset = o); }
 - (void)setContentsRect:(CGRect)r { CA_SET(@"contentsRect", _contentsRect = r); }
-- (void)setMasksToBounds:(BOOL)m { _masksToBounds = m; isim_ui_set_needs_display(); }
+- (void)setMasksToBounds:(BOOL)m { _masksToBounds = m; if (!_model) isim_ui_set_needs_display(); }
 - (void)setShouldRasterize:(BOOL)r { _shouldRasterize = r; isim_ui_set_needs_display(); }
 - (void)setRasterizationScale:(CGFloat)s { _rasterizationScale = s; isim_ui_set_needs_display(); }
-- (void)setHidden:(BOOL)h { _hidden = h; isim_ui_set_needs_display(); }
+- (void)setHidden:(BOOL)h { _hidden = h; if (!_model) isim_ui_set_needs_display(); }
 - (void)setMaskedCorners:(CACornerMask)m { _maskedCorners = m; isim_ui_set_needs_display(); }
-- (void)setContents:(id)c { _contents = c; isim_ui_set_needs_display(); }
+- (void)setContents:(id)c { _contents = c; if (!_model) isim_ui_set_needs_display(); }
 - (void)setContentsGravity:(CALayerContentsGravity)g { _contentsGravity = [g copy]; isim_ui_set_needs_display(); }
 - (void)setContentsScale:(CGFloat)s { _contentsScale = s > 0 ? s : 1; isim_ui_set_needs_display(); }
 - (void)setContentsCenter:(CGRect)r { _contentsCenter = r; isim_ui_set_needs_display(); }
@@ -702,6 +749,8 @@ static CATransform3D to_root(CALayer *l) {
     if (!_subs) _subs = [NSMutableArray array];
     [_subs insertObject:l atIndex:MIN((NSUInteger)idx, _subs.count)];
     l->_isimSuper = self;
+    if ([self isKindOfClass:CAReplicatorLayer.class]) custom_clocks = YES;
+    ca_parent_clock_changed(l, self);
     isim_ui_set_needs_display();
 }
 - (void)addSublayer:(CALayer *)l { [self insertSublayer:l atIndex:(unsigned)_subs.count]; }
@@ -727,6 +776,7 @@ static CATransform3D to_root(CALayer *l) {
     if (!s) return;
     [s->_subs removeObjectIdenticalTo:self];
     _isimSuper = nil;
+    ca_parent_clock_changed(self, s);
     _rendered = NO;
     isim_ui_set_needs_display();
 }
@@ -754,6 +804,24 @@ static CATransform3D to_root(CALayer *l) {
 - (void)_isim_markRendered { _rendered = YES; }
 /* renders the layer's content and sublayers (not its own position/transform) into ctx's current state */
 - (void)renderInContext:(CGContextRef)ctx {
+    if (!ctx) return;
+    if (ctx != UIGraphicsGetCurrentContext()) {        /* drawing goes to the current context: a bitmap of the app's own need not be it */
+        isim_cg_push_current(ctx);
+        if (ctx != UIGraphicsGetCurrentContext()) return;     /* too many are pushed */
+        CGContextSaveGState(ctx);
+        [self renderInContext:ctx];
+        CGContextRestoreGState(ctx);
+        isim_cg_pop_current();
+        return;
+    }
+    int flipped = ca_flip_parity;
+    ca_flip_parity = 0;          /* an image of its own, also from within a flipped layer's drawing */
+    UIView *v = _ownerView;
+    if (v) { UIView *flat = isim_ca_flat_view; isim_ca_flat_view = v; [v _isim_render]; isim_ca_flat_view = flat; }       /* a view's own layer: the view and its subviews */
+    else [self _isim_renderTree];
+    ca_flip_parity = flipped;
+}
+- (void)_isim_renderTree {
     CALayer *p = [self _isim_presentationAt:ca_render_now()];
     CGRect b = p.bounds;
     isim_gfx_save();
@@ -928,6 +996,12 @@ static BOOL transform_set(CATransform3D *t, NSString *sub, const ca_val *v) {
 }
 
 /* ---- animations ---- */
+/* A view supplies its own in-flight geometry, so start with a blank presentation layer. */
+- (CALayer *)_isim_viewSample {
+    CALayer *p = [CALayer new];
+    p->_model = self;
+    return p;
+}
 - (BOOL)_isim_hasAnimations { return _entries.count > 0; }
 - (void)addAnimation:(CAAnimation *)anim forKey:(NSString *)key {
     if (!anim) return;
@@ -950,9 +1024,7 @@ static BOOL transform_set(CATransform3D *t, NSString *sub, const ca_val *v) {
     ca_tx_register(e);
     if (!_entries) _entries = [NSMutableArray array];
     [_entries addObject:e];
-    if (!animated_layers) animated_layers = [NSMutableArray array];
-    if ([animated_layers indexOfObjectIdenticalTo:self] == NSNotFound) [animated_layers addObject:self];
-    ca_driver_wake();
+    [self _isim_driveAnimations];
     isim_ui_set_needs_display();
 }
 static void entry_stop(__IsimCAEntry *e, BOOL finished) {
@@ -963,10 +1035,15 @@ static void entry_stop(__IsimCAEntry *e, BOOL finished) {
     ca_tx_entry_done(e->txs); e->txs = nil;
 }
 - (void)removeAnimationForKey:(NSString *)key {
-    for (__IsimCAEntry *e in [_entries copy]) if ([e->key isEqual:key]) { [_entries removeObjectIdenticalTo:e]; entry_stop(e, NO); }
+    for (__IsimCAEntry *e in [_entries copy]) if ([e->key isEqual:key]) {
+        [_entries removeObjectIdenticalTo:e];
+        if (_replayWake) [self _isim_driveAnimations];
+        entry_stop(e, NO);
+    }
     isim_ui_set_needs_display();
 }
 - (void)removeAllAnimations {
+    [_replayWake invalidate]; _replayWake = nil;
     NSArray *es = [_entries copy]; [_entries removeAllObjects];
     for (__IsimCAEntry *e in es) entry_stop(e, NO);
     isim_ui_set_needs_display();
@@ -982,7 +1059,7 @@ static void entry_stop(__IsimCAEntry *e, BOOL finished) {
     if (ca_in_video_tree(self)) return NO;
     double t = [self _isim_localTime:now];
     for (__IsimCAEntry *e in [_entries copy]) {
-        if (!e->started && t >= e->anim.beginTime) {
+        if (!e->stopped && !e->started && t >= e->anim.beginTime) {
             e->started = YES;
             id<CAAnimationDelegate> d = e->anim.delegate;
             if (d && [d respondsToSelector:@selector(animationDidStart:)]) [d animationDidStart:e->anim];
@@ -992,7 +1069,58 @@ static void entry_stop(__IsimCAEntry *e, BOOL finished) {
             entry_stop(e, YES);
         }
     }
-    for (__IsimCAEntry *e in _entries) if (!e->stopped) return YES;
+    /* Delegates can rewind a retained animation. Keep completion final, but sample the
+       current clock again and drive any active interval, in either direction. */
+    if (!_entries.count) return NO;
+    BOOL pending = NO;
+    double rate = 1, next = INFINITY;
+    for (CALayer *l = self; l; l = l.superlayer) rate *= l->_speed;
+    t = [self _isim_localTime:now];
+    for (__IsimCAEntry *e in _entries) {
+        CAAnimation *a = e->anim;
+        double end = ca_anim_active_end(a);  /* uses absolute animation speed */
+        /* Delegate boundaries can differ from the visible interval (offset or negative
+           speed). A callback may also have queued another animation, even while paused. */
+        if (!e->stopped) {
+            pending = YES;
+            double due = e->started ? end : fmin(a.beginTime, end);
+            if (t >= due) return YES;
+            if (rate > 0) next = fmin(next, (due - t) / rate);
+        }
+        if (rate == 0 || a.speed == 0) continue;
+        double start = a.beginTime - a.timeOffset / a.speed;
+        if (a.speed < 0) end = a.beginTime - (end - a.beginTime);
+        double first = (start - t) / rate, last = (end - t) / rate;
+        double enter = fmin(first, last), leave = fmax(first, last);
+        if (enter <= 0 && leave > 0) return YES;
+        /* Replicators shift media time before layer conversion. Group the copies by
+           delay and skip expired ones. For nested groups bound the inner intervals. */
+        double step = 0, copies = 0;
+        for (CALayer *p = _isimSuper; p; p = p->_isimSuper) {
+            if (![p isKindOfClass:CAReplicatorLayer.class]) continue;
+            CAReplicatorLayer *r = (CAReplicatorLayer *)p;
+            if (r.instanceCount <= 1 || !r.instanceDelay) continue;
+            leave += step * copies;
+            step = fabs(r.instanceDelay); copies = r.instanceCount - 1;
+            if (r.instanceDelay < 0) { enter -= step * copies; leave -= step * copies; }
+        }
+        if (leave <= 0) {
+            if (leave + step * copies <= 0) continue;
+            enter += (floor(-leave / step) + 1) * step;
+        }
+        if (enter <= 0) return YES;
+        next = fmin(next, enter);
+    }
+    /* Sleep until the first visible change or callback. A paused clock wakes on edits. */
+    if (isfinite(next)) {
+        /* The run loop owns the timer. Until callbacks finish, preserve the driver's
+           ownership even for a detached layer. A replay alone must not retain it. */
+        CALayer *owner = pending ? self : nil;
+        __weak CALayer *weakSelf = self;
+        _replayWake = isim_scheduled_common_timer(next, NO, ^(NSTimer *timer) {
+            [(owner ?: weakSelf) _isim_driveAnimations];
+        });
+    }
     return NO;
 }
 - (void)_isim_applyAnimationsTo:(CALayer *)p at:(double)mediaTime {
@@ -1135,11 +1263,11 @@ static void render_body(CALayer *m, CALayer *p, BOOL silhouette) {
     if (!silhouette && p.shadowOpacity > 0 && p.shadowColor) {
         double sc[4]; ca_rgba(p.shadowColor, sc); sc[3] *= p.shadowOpacity;
         if (sc[3] > 0) {
-            isim_gfx_push_group();
+            isim_gfx_push_shadow_group(2 * p.shadowRadius, p.shadowOffset.width, p.shadowOffset.height);
             double black[4] = { 0, 0, 0, 1 };
             if (p.shadowPath) { ca_emit_path(p.shadowPath); isim_path_fill(black); }
             else render_body(m, p, YES);
-            isim_gfx_pop_group_shadow(sc, p.shadowRadius, p.shadowOffset.width, p.shadowOffset.height);
+            isim_gfx_pop_shadow_group(sc, 2 * p.shadowRadius, p.shadowOffset.width, p.shadowOffset.height);
         }
     }
     int curve = ca_begin_corner_curve(p);
@@ -1306,7 +1434,7 @@ void isim_ca_view_values(CALayer *layer, CGRect *frame, CGAffineTransform *xf, d
     if (*has3d) *t3d = layer.transform;
     if (![layer _isim_hasAnimations]) return;
     /* a standalone copy carrying the view's in-flight values, then the layer's Core Animation animations */
-    CALayer *p = [CALayer new];
+    CALayer *p = [layer _isim_viewSample];
     CGPoint an = layer.anchorPoint;
     p.bounds = CGRectMake(0, 0, frame->size.width, frame->size.height);
     p.anchorPoint = an;
@@ -1354,27 +1482,28 @@ void isim_ca_render_view_3d(UIView *view, CGRect f, CATransform3D t) {
     isim_image_draw_quad(img, quad, 1);
     isim_image_free(img);
 }
-/* a view's drop shadow: the shadow path, else its background shape; blurred like Core Animation's */
+/* a view's drop shadow: the shadow path, else its background shape; blurred like Core Animation's, by a Gaussian whose sigma
+   is the shadow radius (measured on a phone: radius 8 has a sigma of 23 to 24 px at 3x), half of a Core Graphics blur */
 /* a view's drop shadow with a radius per corner (UIView corner configuration / masked corners) */
 void isim_ca_view_shadow_corners(CALayer *layer, CGSize sz, const double *corners, double opacity, double blur, CGSize off) {
     double sc[4]; ca_rgba(layer.shadowColor, sc); sc[3] *= opacity;
     if (sc[3] <= 0) return;
     double black[4] = { 0, 0, 0, 1 };
-    isim_gfx_push_group();
+    isim_gfx_push_shadow_group(2 * blur, off.width, off.height);
     if (layer.shadowPath) ca_emit_path(layer.shadowPath);
     else { int curve = ca_begin_corner_curve(layer); ca_corners_path(CGRectMake(0, 0, sz.width, sz.height), corners); ca_end_corner_curve(curve); }
     isim_path_fill(black);
-    isim_gfx_pop_group_shadow(sc, blur, off.width, off.height);
+    isim_gfx_pop_shadow_group(sc, 2 * blur, off.width, off.height);
 }
 void isim_ca_view_shadow(CALayer *layer, CGSize sz, double radius, double opacity, double blur, CGSize off) {
     double sc[4]; ca_rgba(layer.shadowColor, sc); sc[3] *= opacity;
     if (sc[3] <= 0) return;
     double black[4] = { 0, 0, 0, 1 };
-    isim_gfx_push_group();
+    isim_gfx_push_shadow_group(2 * blur, off.width, off.height);
     if (layer.shadowPath) ca_emit_path(layer.shadowPath);
     else { int curve = ca_begin_corner_curve(layer); ca_rounded_path(CGRectMake(0, 0, sz.width, sz.height), radius, layer.maskedCorners); ca_end_corner_curve(curve); }
     isim_path_fill(black);
-    isim_gfx_pop_group_shadow(sc, blur, off.width, off.height);
+    isim_gfx_pop_shadow_group(sc, 2 * blur, off.width, off.height);
 }
 static tr_state view_tr[32]; static int view_tr_depth;
 BOOL isim_ca_view_transition_begin(CALayer *layer, CGSize sz) {
