@@ -32,7 +32,7 @@ public struct EdgeInsets: Equatable, Sendable {
 public struct HorizontalAlignment: Equatable, Sendable {
     let id: Int
     public static let leading = HorizontalAlignment(id: 0), center = HorizontalAlignment(id: 1), trailing = HorizontalAlignment(id: 2)
-    public static let listRowSeparatorLeading = HorizontalAlignment(id: 0), listRowSeparatorTrailing = HorizontalAlignment(id: 2)
+    public static let listRowSeparatorLeading = HorizontalAlignment(id: 3), listRowSeparatorTrailing = HorizontalAlignment(id: 4)
 }
 public struct VerticalAlignment: Equatable, Sendable {
     let id: Int
@@ -152,6 +152,12 @@ public struct Color: ShapeStyle, Hashable, CustomStringConvertible, @unchecked S
     public static let primary = Color("primary") { .label }
     public static let secondary = Color("secondary") { .secondaryLabel }
     public static var accentColor: Color { Color("accent") { MainActor.assumeIsolated { _accentUIColor() } } }
+}
+extension UIColor {
+    public convenience init(_ color: Color) {
+        let base = color.uiColor
+        self.init(dynamicProvider: { base.resolvedColor(with: $0) })
+    }
 }
 @MainActor func _accentUIColor() -> UIColor {
     if let name = Bundle.main.object(forInfoDictionaryKey: "ISIMGlobalAccentColorName") as? String, let c = UIColor(named: name) { return c }

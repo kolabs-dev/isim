@@ -6,7 +6,7 @@ import re
 import time
 
 import pytest
-from isimtest import grep, ios_major
+from isimtest import grep, ios_major, visible
 
 
 def frame(dump, ident):
@@ -271,6 +271,7 @@ def test_attributed_text_editor(launch, ios):
     assert app.quit() == 0, "exits cleanly"
 
 
+@pytest.mark.os_matrix
 def test_search_and_presentation_environment(launch):
     """\\.isSearching follows the search field of a .searchable list; \\.presentationMode and \\.isPresented in a sheet,
     and presentationMode.dismiss() closes it."""
@@ -283,6 +284,13 @@ def test_search_and_presentation_environment(launch):
     app.wait_view(r"text=Banana")
     app.tap_id("search-cancel")
     app.wait_log(r"^isSearching false$")
+    app.wait_tap_id("search-field")
+    app.type("Ch")
+    app.wait_view(r'id=search-field text="Ch" \(editing\)')
+    app.wait_view(visible("isim-kb-q"))
+    app.tap_id("end-search")                                            # clear the query and presentation bindings together
+    app.wait_view(r'id=search-field text="" placeholder')
+    app.wait_view(visible("isim-kb-q"), gone=True)
     app.wait_tap_id("show-sheet")
     app.wait_view(r"id=sheet-state text=presented yes mode yes")
     app.tap_id("sheet-done")

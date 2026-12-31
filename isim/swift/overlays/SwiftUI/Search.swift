@@ -472,14 +472,21 @@ final class _SUISearchBar: UIView {
         config = c
         c.bar = self
         field.placeholder = c.prompt
-        if !field.isFirstResponder, field.text != c.text.wrappedValue { field.text = c.text.wrappedValue }
+        // A binding can clear the query and end the search in the same render.
+        if !field.isFirstResponder || !active, field.text != c.text.wrappedValue { field.text = c.text.wrappedValue }
         let labels = c.tokens?.labels ?? []
         if field.tokenTexts != labels.map(\.text) || field.tokens.count != labels.count {
             field.tokenTexts = labels.map(\.text)
             field.tokens = labels.map { UISearchToken(icon: $0.image, text: $0.text) }
         }
-        // searchFocused: the binding moves the keyboard to or from the field
-        if let f = c.focus {
+        // Ending a bound search can bypass the cancel button. Resign only
+        // this field, after layout, in case focus moved to another control.
+        if !active && field.isFirstResponder {
+            c.graph?.postRender.append { [weak self] in
+                guard let self, !self.active else { return }
+                _ = self.field.resignFirstResponder()
+            }
+        } else if let f = c.focus {
             c.graph?.postRender.append { [weak field] in
                 guard let field else { return }
                 let want = f.get()

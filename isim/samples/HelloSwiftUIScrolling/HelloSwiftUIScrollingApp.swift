@@ -1,7 +1,7 @@
 // Sample: SwiftUI list rows and scroll views on isim — deleteDisabled / moveDisabled / selectionDisabled rows,
 // ScrollPosition, onScrollPhaseChange, defaultScrollAnchor, scrollClipDisabled, scrollIndicatorsFlash, and a search
 // field with tokens (suggested tokens, searchCompletion with a token) bound to a FocusState with searchFocused.
-// The page comes from the environment: PAGE=list (default), select, scroll, anchor, search.
+// The page comes from the environment: PAGE=list (default), select, reader, scroll, anchor, search.
 import SwiftUI
 
 @main
@@ -15,6 +15,7 @@ struct Root: View {
     var body: some View {
         switch env["PAGE"] ?? "list" {
         case "select": SelectPage()
+        case "reader": ReaderPage()
         case "scroll": if #available(iOS 18.0, *) { ScrollPage() } else { Text("iOS 18") }
         case "anchor": if #available(iOS 18.0, *) { AnchorPage() } else { Text("iOS 18") }
         case "search": if #available(iOS 18.0, *) { SearchPage() } else { Text("iOS 18") }
@@ -51,12 +52,46 @@ struct SelectPage: View {
             List(selection: $picked) {
                 ForEach(["Red", "Green", "Blue"], id: \.self) { c in
                     Text(c).accessibilityIdentifier("pick-\(c)")
+                        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 4 }
+                        .alignmentGuide(.listRowSeparatorTrailing) { $0[.trailing] - 4 }
                         .selectionDisabled(c == "Green")
                 }
             }
             .navigationTitle("Colors")
             .onChange(of: picked) { print("picked \(picked ?? "none")") }
         }
+    }
+}
+
+// MARK: - Return to a bookmark, even while the strip is still scrolling
+
+struct ReaderPage: View {
+    @State private var bookmark: Int? = 7
+    @State private var asking = false
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            VStack {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 0) {
+                        ForEach(1..<16) { page in
+                            Text("Page \(page)").frame(width: 100, height: 120)
+                                .background(page == bookmark ? Color.red : Color.blue).id(page)
+                        }
+                    }
+                }
+                .frame(height: 120).accessibilityIdentifier("page-strip")
+                if let bookmark {
+                    Button("Go to bookmark") { proxy.scrollTo(bookmark, anchor: .center) }
+                    Button("Remove bookmark") { asking = true }
+                }
+                Spacer()
+            }
+            .confirmationDialog("Remove bookmark?", isPresented: $asking, presenting: bookmark) { page in
+                Button("Remove page \(page)", role: .destructive) { bookmark = nil }
+            } message: { page in Text("Bookmarked on page \(page)") }
+        }
+        .ignoresSafeArea(.keyboard)
     }
 }
 

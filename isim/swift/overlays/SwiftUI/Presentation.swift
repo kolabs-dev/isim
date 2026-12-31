@@ -260,6 +260,23 @@ extension View {
         _alert(titleVisibility == .visible ? Text(title) : nil, isPresented: isPresented, style: .actionSheet, actions: actions(), message: message())
     }
 
+    public func confirmationDialog<A: View, T>(_ titleKey: LocalizedStringKey, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A) -> some View {
+        _alert(titleVisibility == .visible ? Text(titleKey) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: nil as EmptyView?)
+    }
+    @_disfavoredOverload public func confirmationDialog<S: StringProtocol, A: View, T>(_ title: S, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A) -> some View {
+        _alert(titleVisibility == .visible ? Text(title) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: nil as EmptyView?)
+    }
+    public func confirmationDialog<A: View, M: View, T>(_ titleKey: LocalizedStringKey, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A, @ViewBuilder message: (T) -> M) -> some View {
+        _alert(titleVisibility == .visible ? Text(titleKey) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: data.map(message))
+    }
+    @_disfavoredOverload public func confirmationDialog<S: StringProtocol, A: View, M: View, T>(_ title: S, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                               presenting data: T?, @ViewBuilder actions: (T) -> A, @ViewBuilder message: (T) -> M) -> some View {
+        _alert(titleVisibility == .visible ? Text(title) : nil, isPresented: isPresented, style: .actionSheet, actions: data.map(actions), message: data.map(message))
+    }
+
     func _alert<A: View, M: View>(_ title: Text?, isPresented: Binding<Bool>, style: UIAlertController.Style, actions: A?, message: M?) -> some View {
         _modify { ctx, c in
             let skey = ctx.path + "#alert"
@@ -268,7 +285,7 @@ extension View {
             let state = (g.storage[skey] as? _PresentationStateBox)?.state ?? _PresentationState()
             g.storage[skey] = _PresentationStateBox(state)
             let node = _resolve(c, ctx.child("al"))
-            let want = isPresented.wrappedValue
+            let want = isPresented.wrappedValue && actions != nil
             // buttons and message text, evaluated like any view content (localized, with the environment)
             var buttons: [(String, ButtonRole?, () -> Void)] = []
             var fields: [_TextFieldNode] = []

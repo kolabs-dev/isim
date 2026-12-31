@@ -171,7 +171,13 @@ extension View {
         _modify { ctx, c in _FixedSizeNode(path: ctx.path, horizontal: horizontal, vertical: vertical, child: _resolve(c, ctx.child("fx"))) }
     }
     public func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> some View {
-        _modify { ctx, c in _IgnoreSafeAreaNode(path: ctx.path, edges: edges, child: _resolve(c, ctx.child("isa"))) }
+        _modify { ctx, c in
+            let child = _resolve(c, ctx.child("isa"))
+            // The host passes only container insets to the graph. Skipping the
+            // keyboard must preserve the status bar and home indicator insets.
+            guard regions.contains(.container), !edges.isEmpty else { return child }
+            return _IgnoreSafeAreaNode(path: ctx.path, edges: edges, child: child)
+        }
     }
     public func edgesIgnoringSafeArea(_ edges: Edge.Set) -> some View { ignoresSafeArea(.all, edges: edges) }
     public func id<ID: Hashable>(_ id: ID) -> some View { _modify { ctx, c in _IDNode(path: ctx.path, tag: "\(id)", child: _resolve(c, ctx.child("id:\(id)"))) } }

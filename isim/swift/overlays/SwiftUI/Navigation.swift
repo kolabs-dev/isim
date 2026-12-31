@@ -428,10 +428,18 @@ final class _ListNode: _Node {
                 let sep = g.view(sepKey) { UIView() }
                 sep.backgroundColor = (r.options.bottomTint ?? next?.options.topTint ?? sec.separatorTint)?.uiColor ?? (look.glassGrouped ? _glassSeparator : .separator)
                 if sep.superview !== card { card.addSubview(sep) }
-                let lead = r.separatorLeading ?? (r.options.insets?.leading ?? rowInset)
+                func separatorX(_ guide: HorizontalAlignment) -> CGFloat? {
+                    // Only measure explicit guides. Normal rows already have a text inset.
+                    guard _containsGuide(r.node, horizontal: true, guide.id),
+                          let x = _explicitGuide(r.node, r.contentRect.size, horizontal: true, guide.id),
+                          x.isFinite else { return nil }
+                    return min(r.rect.width, max(0, r.contentRect.minX + x))
+                }
+                let lead = separatorX(.listRowSeparatorLeading) ?? r.separatorLeading ?? r.options.insets?.leading ?? rowInset
                 let line = look.glassGrouped ? 1 : hair, trail = look.glassGrouped ? r.options.insets?.trailing ?? rowInset : 0
+                let end = separatorX(.listRowSeparatorTrailing) ?? (r.rect.width - trail)
                 let bottom = look.glassGrouped && next?.card == r.card ? next!.rect.minY : r.rect.maxY      // rows start on whole pixels
-                sep.frame = CGRect(x: lead, y: bottom - cardRect.minY - line, width: max(0, r.rect.width - lead - trail), height: line)._mirrored(isRTL, in: r.rect.width)
+                sep.frame = CGRect(x: lead, y: bottom - cardRect.minY - line, width: max(0, end - lead), height: line)._mirrored(isRTL, in: r.rect.width)
                 card.bringSubviewToFront(sep)
             } else { g.views[sepKey]?.removeFromSuperview(); g.views[sepKey] = nil }
         }

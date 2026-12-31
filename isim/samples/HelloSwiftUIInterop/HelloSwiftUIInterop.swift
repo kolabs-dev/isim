@@ -167,6 +167,12 @@ struct MainView: View {
         .onAppear { renderImages() }
     }
     @MainActor func renderImages() {
+        let ink = UIColor(Color.primary)
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            var red: CGFloat = 0
+            ink.resolvedColor(with: UITraitCollection(userInterfaceStyle: style)).getRed(&red, green: nil, blue: nil, alpha: nil)
+            print("primary red \(Int(red * 255))")
+        }
         let r = ImageRenderer(content: Badge())
         var changes = 0
         bag = r.objectWillChange.sink { changes += 1 }

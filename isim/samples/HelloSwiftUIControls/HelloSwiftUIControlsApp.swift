@@ -284,15 +284,19 @@ struct RichPage: View {
 
 struct EnvPage: View {
     @State var query = ""
+    @State var searching = false
     @State var sheet = false
     var body: some View {
         NavigationStack {
             List {
                 SearchState()
+                if searching {
+                    Button("End search") { query = ""; searching = false }.accessibilityIdentifier("end-search")
+                }
                 Button("Show sheet") { sheet = true }.accessibilityIdentifier("show-sheet")
                 ForEach(["Apple", "Banana", "Cherry"].filter { query.isEmpty || $0.contains(query) }, id: \.self) { Text($0) }
             }
-            .searchable(text: $query)
+            .searchable(text: $query, isPresented: $searching)
             .navigationTitle("Environment")
         }
         .sheet(isPresented: $sheet) { SheetContent() }

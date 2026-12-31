@@ -20,8 +20,8 @@ public struct ProposedViewSize: Equatable, Sendable {
 }
 
 public protocol AlignmentID { static func defaultValue(in context: ViewDimensions) -> CGFloat }
-/// Custom alignment IDs get numbers from 100 on (0-2 are leading/center/trailing, top/center/bottom, 3-4 the first and
-/// last text baseline).
+/// Custom alignment IDs start at 100. IDs 3 and 4 are the horizontal list
+/// separator guides or the vertical text baselines, depending on the axis.
 @MainActor final class _AlignmentRegistry {
     static var ids: [ObjectIdentifier: Int] = [:]
     static var defaults: [Int: (ViewDimensions) -> CGFloat] = [:]
@@ -177,9 +177,9 @@ final class _AlignmentGuideNode: _WrapperNode {
     if let e = _explicitGuide(n, s, horizontal: horizontal, id) { return e }
     let extent = horizontal ? s.width : s.height
     switch id {
-    case 0: return 0
+    case 0, 3: return 0
     case 1: return extent / 2
-    case 2: return extent
+    case 2, 4: return extent
     default: return _AlignmentRegistry.defaults[id]?(ViewDimensions(width: s.width, height: s.height, node: nil)) ?? 0
     }
 }

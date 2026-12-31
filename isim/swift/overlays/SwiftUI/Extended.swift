@@ -645,7 +645,9 @@ public struct ScrollViewProxy {
             while let x = s, !(x is UIScrollView) { s = x.superview }
             guard let sv = s as? UIScrollView else { return }
             let r = v.convert(v.bounds, to: sv)
-            sv.contentOffset = sv._offset(placing: r, at: anchor ?? .center)
+            // A layout correction preserves momentum. An explicit scrollTo
+            // must stop the previous flick at the requested anchor.
+            sv.setContentOffset(sv._offset(placing: r, at: anchor ?? .center), animated: false)
         }
     }
 }

@@ -5,7 +5,8 @@ and searchable with tokens (suggested tokens, searchCompletion with a token, Del
 searchFocused."""
 import re
 
-from isimtest import screen_frames, visible
+import pytest
+from isimtest import parse_views, screen_frames, visible
 
 
 def test_row_flags(launch):
@@ -19,14 +20,35 @@ def test_row_flags(launch):
     app.wait_log(r"^order Cherry,Apple,Banana,Locked")                  # move indices still count the locked row
 
 
+@pytest.mark.os_matrix
 def test_selection_disabled(launch):
     app = launch("HelloSwiftUIScrolling", env={"PAGE": "select"})
+    tree = app.wait_view(visible("pick-Red"))
+    _, _, width, _ = screen_frames(tree)["pick-Red"]
+    dividers = [v.w for v in parse_views(tree) if v.cls == "UIView" and not v.hidden and 0 < v.h <= 1]
+    assert dividers[0] == pytest.approx(width - 8, abs=0.5), "four points inside each end of Red"
     app.wait_tap_id("pick-Red")
     app.wait_log(r"^picked Red")
     app.wait_tap_id("pick-Green")                                       # selectionDisabled: tapping does nothing
     app.wait_tap_id("pick-Blue")
     app.wait_log(r"^picked Blue")
     assert "picked Green" not in app.log
+
+
+@pytest.mark.os_matrix
+def test_bookmark_during_flick(launch):
+    app = launch("HelloSwiftUIScrolling", env={"PAGE": "reader"})
+    _, y, _, _ = screen_frames(app.wait_view(visible("page-strip")))["page-strip"]
+    assert y > 0, "ignoring the keyboard must preserve the top safe area"
+    app.send("drag 335 115 80 115 0.3").tap_text("Go to bookmark")
+    img = app.wait_shot_still()
+    # Horizontal offsets aren't in the view dump. Measure the highlighted page after the flick.
+    red = [x for x in range(img.width) if img.getpixel((x, int(y + 16)))[0] > 200]
+    assert len(red) == 100 and abs(red[0] + 50 - img.width / 2) <= 1, red
+    app.tap_text("Remove bookmark")
+    app.wait_view(r"text=Bookmarked on page 7")
+    app.tap_text("Remove page 7")
+    app.wait_view(r"text=Go to bookmark", gone=True)
 
 
 def test_scroll_position_and_phases(launch):
