@@ -17,6 +17,7 @@
 #import <AdSupport/AdSupport.h>
 #import <StoreKit/StoreKit.h>
 #include <netinet/in.h>
+#include <sys/time.h>
 #include <zlib.h>
 #include <compression.h>
 #include <iostream>
@@ -589,6 +590,10 @@ static void compressionAlgorithms(void) {
 }
 
 static void cxx(void) {
+    struct timeval tv = {};
+    int rc = gettimeofday(&tv, nullptr);
+    suseconds_t us = tv.tv_usec;
+    say([NSString stringWithFormat:@"gettimeofday ok=%d", rc == 0 && tv.tv_sec > 0 && us >= 0 && us < 1000000]);
     std::ostringstream out;
     out << "pi=" << std::fixed << std::setprecision(3) << 3.14159 << " hex=" << std::hex << 255 << std::dec;
     std::istringstream in("12 34.5 word");

@@ -29,6 +29,7 @@ def test_system_objc(launch):
              "uttype png=public.png image=1", "cfstring length=15 text=core foundation", "idfa zero=1",
              "skadnetwork class=SKAdNetwork", r"zlib 1\.\d+(\.\d+)* crc=[0-9a-f]{8} roundtrip=1 compression=1",
              "compression lzfse=1 lz4=1 lzma=1 brotli=1 nsdata=1",
+             "gettimeofday ok=1",
              "c\\+\\+ pi=3\\.142 hex=ff read=12,34\\.500,word regex=42 upper=Q", "c\\+\\+ cerr ok", r"path status=\d ipv4=\d",
              "nw endpoint host=example.com port=443 type=2 address=127.0.0.1 type=1", "nw listener ready port=1",
              "nw context second after first", "nw browse found isim echo _isimecho._tcp batch=1 browsing=_isimecho._tcp", "nw connected type=1 remote port=1", "nw sent error=0",
