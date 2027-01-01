@@ -368,6 +368,7 @@ int main(void) {
         WAIT_FOR(queueRunningChanges >= 2, 5);
         CHECK(queueRunningChanges >= 2);
         CHECK(AudioQueueDispose(queue, true) == noErr);
+        CHECK(AudioQueuePause(queue) == kAudio_ParamError);
 
         // ---- Audio Queues: callbacks as a block on a dispatch queue ----
         dispatch_queue_t cbQueue = dispatch_queue_create("atc.callbacks", NULL);

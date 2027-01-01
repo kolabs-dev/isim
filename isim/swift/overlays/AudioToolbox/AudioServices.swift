@@ -1048,6 +1048,20 @@ public func AudioConverterFillComplexBuffer(_ inAudioConverter: AudioConverterRe
 public typealias AudioQueueOutputCallbackBlock = (AudioQueueRef, AudioQueueBufferRef) -> Void
 public typealias AudioQueueInputCallbackBlock = (AudioQueueRef, AudioQueueBufferRef, UnsafePointer<AudioTimeStamp>, UInt32, UnsafePointer<AudioStreamPacketDescription>?) -> Void
 
+// A late audio session notification can refer to an already disposed queue.
+private let _queueLock = NSLock()
+nonisolated(unsafe) private var _queues: [AudioQueueRef: _AudioQueue] = [:]
+private func _handle(_ q: _AudioQueue) -> AudioQueueRef {
+    let ref = OpaquePointer(Unmanaged.passUnretained(q).toOpaque())
+    _queueLock.lock(); _queues[ref] = q; _queueLock.unlock()
+    return ref
+}
+func _object(_ p: AudioQueueRef?, _ t: _AudioQueue.Type) -> _AudioQueue? {
+    guard let p else { return nil }
+    _queueLock.lock(); defer { _queueLock.unlock() }
+    return _queues[p]
+}
+
 final class _AudioQueue: @unchecked Sendable {
     let input: Bool
     let format: AudioStreamBasicDescription
@@ -1345,12 +1359,12 @@ public func AudioQueueReset(_ inAQ: AudioQueueRef) -> OSStatus {
     return noErr_
 }
 public func AudioQueueDispose(_ inAQ: AudioQueueRef, _ inImmediate: Bool) -> OSStatus {
-    guard let q = _object(inAQ, _AudioQueue.self) else { return kAudio_ParamError }
+    _queueLock.lock(); let queue = _queues.removeValue(forKey: inAQ); _queueLock.unlock()
+    guard let q = queue else { return kAudio_ParamError }
     q.disposed = true
     q.stop()
     for b in q.buffers { b.pointee.mAudioData.deallocate(); b.pointee.mPacketDescriptions?.deallocate(); b.deallocate() }
     q.buffers.removeAll()
-    _release(inAQ)
     return noErr_
 }
 public func AudioQueueSetParameter(_ inAQ: AudioQueueRef, _ inParamID: AudioQueueParameterID, _ inValue: AudioQueueParameterValue) -> OSStatus {
