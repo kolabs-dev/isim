@@ -250,6 +250,7 @@ __attribute__((noinline)) static void test_posix(void) {
     snprintf(t, sizeof t, "%s/dirXXXXXX", tmpdir);
     struct stat st;
     CHECK(mkdtemp(t) == t && stat(t, &st) == 0 && S_ISDIR(st.st_mode) && rmdir(t) == 0);
+    CHECK(S_ISFIFO(S_IFIFO | S_IRUSR) && !S_ISFIFO(S_IFREG));
     char csv[] = "a,b,,c", *rest = csv, *tok;
     int count = 0; while ((tok = strsep(&rest, ","))) count++;
     CHECK(count == 4);

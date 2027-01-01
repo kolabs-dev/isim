@@ -39,6 +39,7 @@ struct stat {
 #define S_ISGID ((mode_t)0002000)
 #define S_ISVTX ((mode_t)0001000)
 #define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
+#define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
 #define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
 #define S_ISLNK(m) (((m) & S_IFMT) == S_IFLNK)
 int stat(const char *path, struct stat *buf);
